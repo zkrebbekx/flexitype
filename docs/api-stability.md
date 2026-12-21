@@ -154,8 +154,9 @@ genproto}`, `googleapis`, `s2a-go`, `opencensus`) and declared a **patch-exact
 to every embedder: a monorepo pinned to a Go 1.25.0–1.25.7 SDK — and
 `rules_go` effectively runs `GOTOOLCHAIN=local` — could not build flexitype at
 all, for an optional publisher it never linked. The core module now requires
-124 modules rather than 271, needs `go 1.25`, and links no
-`cloud.google.com` package.
+124 modules rather than 271, and links no `cloud.google.com` package. It
+needs `go 1.26`: the fixed `golang.org/x/net` (v0.64.0 and later) requires
+it.
 
 The server and adapter modules carry `replace` directives to the repository
 root, so they build from a checkout but are **not `go get`-able**. Build them

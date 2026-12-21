@@ -1,3 +1,27 @@
+## [1.11.0] — 2026-12-21
+
+### Changed — Go 1.26 is the minimum
+
+The core module, the server, the Pub/Sub adapter and the examples now declare
+`go 1.26`. The fix for the advisories below is in `golang.org/x/net` v0.64.0
+and later, which requires Go 1.26. `go.opentelemetry.io/otel` v1.47.0 and
+`github.com/prometheus/client_golang` v1.25.0 also require it. Go 1.25 is out
+of support. The `client` module keeps `go 1.25`, because it uses only the
+standard library. The container image builds on `golang:1.26-alpine`.
+
+### Security
+
+- `golang.org/x/net` v0.58.0 → v0.65.0, for GO-2026-7052, GO-2026-7051 and
+  the other advisories fixed in v0.64.0 (#672).
+
+### Dependencies
+
+- `github.com/getkin/kin-openapi` v0.152.0, `github.com/go-chi/chi/v5`
+  v5.5.0, `github.com/prometheus/client_golang` v1.25.0,
+  `go.opentelemetry.io/otel` v1.47.0 and `otelhttp` v0.72.0 (#672).
+- The web console, TypeScript client and example consoles take their pending
+  npm updates, including `happy-dom` 21 in the test setup (#672).
+
 ## [1.10.0] — 2026-09-10
 
 ### Breaking — Three changes that reject what an earlier release accepted
@@ -3182,7 +3206,8 @@ cross-backend FQL parity corpus). SemVer applies from this release.
 - Quantity `one_of` members and defaults are unit-rebased; equal quantities in
   different units compare equal.
 
-[Unreleased]: https://github.com/zkrebbekx/flexitype/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/zkrebbekx/flexitype/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/zkrebbekx/flexitype/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/zkrebbekx/flexitype/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/zkrebbekx/flexitype/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/zkrebbekx/flexitype/compare/v1.7.1...v1.8.0

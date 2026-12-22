@@ -1,7 +1,7 @@
 package memory
 
 import (
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,12 +38,12 @@ func TestEntityKeyAfterIsMonotonic(t *testing.T) {
 			{"e1", at(365800)}, // trailing-zero microseconds — the poison value
 		}
 		desc := []bool{true, false} // last_updated DESC, entity_id ASC
-		cols := entityKeyset        // the same ordering, as a keyset spec
+		cols := entityKeyset()      // the same ordering, as a keyset spec
 		keyOf := func(r row) []string { return entityKey(r.ts, r.id) }
 
-		Convey("The rows are already in list order", func() {
-			sorted := sort.SliceIsSorted(rows, func(i, j int) bool {
-				return rows[i].ts.After(rows[j].ts)
+		Convey("Then the rows are already in list order", func() {
+			sorted := slices.IsSortedFunc(rows, func(a, b row) int {
+				return b.ts.Compare(a.ts)
 			})
 			So(sorted, ShouldBeTrue)
 		})
@@ -65,7 +65,7 @@ func TestEntityKeyAfterIsMonotonic(t *testing.T) {
 			}
 		})
 
-		Convey("And paging from each cursor yields exactly the rows after it — none skipped", func() {
+		Convey("Then paging from each cursor yields exactly the rows after it — none skipped", func() {
 			for c := range rows {
 				cursor := db.EncodeKeyset(keyOf(rows[c])...)
 				page, _, err := paginate(rows, db.Page{Limit: 10, Cursor: cursor}, cols, keyOf)

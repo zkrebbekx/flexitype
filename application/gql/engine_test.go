@@ -9,10 +9,14 @@ import (
 
 	. "github.com/smartystreets/goconvey/convey"
 
-	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
-
 	"github.com/zkrebbekx/flexitype/application/uow"
+	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/pkg/events"
+)
+
+// Errors that this file's tests inject.
+var (
+	errPqRelationFlexitypeAttributeValue = errors.New("pq: relation \"flexitype_attribute_value\" does not exist")
 )
 
 func TestEngineSubscriberContract(t *testing.T) {
@@ -75,7 +79,7 @@ func TestResultErr(t *testing.T) {
 		e := NewEngine(WithErrorObserver(func(err error) { observed = append(observed, err) }))
 
 		Convey("When an infrastructure error is turned into a GraphQL result", func() {
-			res := e.fail(errors.New("pq: relation \"flexitype_attribute_value\" does not exist"))
+			res := e.fail(errPqRelationFlexitypeAttributeValue)
 
 			Convey("Then the detail is masked, as it is on the REST surface", func() {
 				So(res.Errors, ShouldHaveLength, 1)
@@ -114,14 +118,14 @@ func TestCheckQueryCostFragmentExpansion(t *testing.T) {
 		Convey("When selections are amplified through a fragment spread", func() {
 			var b strings.Builder
 			b.WriteString("fragment F on Product {")
-			for i := 0; i < 60; i++ {
+			for i := range 60 {
 				b.WriteString(" f")
 				b.WriteString(strconv.Itoa(i))
 				b.WriteString(": id")
 			}
 			b.WriteString(" }\n{")
 			// Spreading the fragment many times multiplies the counted selections.
-			for i := 0; i < 60; i++ {
+			for i := range 60 {
 				b.WriteString(" p")
 				b.WriteString(strconv.Itoa(i))
 				b.WriteString(": products { ...F }")

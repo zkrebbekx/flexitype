@@ -60,8 +60,11 @@ func (r revisionRow) toRevision() (revision.Revision, error) {
 }
 
 func (s *revisionStore) Create(ctx context.Context, r revision.Revision) error {
-	vals, _ := json.Marshal(r.Values)
-	_, err := s.q.ExecContext(ctx, bind(
+	vals, err := json.Marshal(r.Values)
+	if err != nil {
+		return fmt.Errorf("encode values: %w", err)
+	}
+	_, err = s.q.ExecContext(ctx, bind(
 		`INSERT INTO flexitype_entity_revision
 		   (id, tenant_id, type_definition_id, entity_id, seq, label, created_at, values)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
@@ -88,15 +91,17 @@ func (s *revisionStore) Get(ctx context.Context, tenant valueobjects.TenantID, i
 
 func (s *revisionStore) List(ctx context.Context, tenant valueobjects.TenantID, entityID string) ([]revision.Revision, error) {
 	var rows []revisionRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT id, tenant_id, type_definition_id, entity_id, seq, label, created_at, values
 		 FROM flexitype_entity_revision
 		 WHERE tenant_id = ? AND entity_id = ?
-		 ORDER BY seq DESC, id DESC`), tenant.String(), entityID); err != nil {
+		 ORDER BY seq DESC, id DESC`), tenant.String(), entityID)
+	if err != nil {
 		return nil, fmt.Errorf("list entity revisions: %w", err)
 	}
 	out := make([]revision.Revision, 0, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		rev, err := row.toRevision()
 		if err != nil {
 			return nil, err

@@ -2,8 +2,10 @@ package flexitype_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +16,7 @@ import (
 )
 
 // The tests in http_api_*_test.go drive the real REST handler
-// (internal/interfaces/http) over an in-memory service: flexitype.NewInMemory
+// (internal/interfaces/httpapi) over an in-memory service: flexitype.NewInMemory
 // -> Service.APIHandler -> httptest.NewServer. That is the whole production
 // stack minus Postgres — chi routing, the auth/rate-limit/interactor
 // middleware chain, JSON decoding, the domain-error-to-status mapping and the
@@ -71,10 +73,7 @@ func (r apiResponse) pageInfo(t *testing.T) map[string]any {
 // contract clients switch on.
 func (r apiResponse) errorCode() string {
 	var body struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error apiErrorBody `json:"error"`
 	}
 	if json.Unmarshal(r.Body, &body) != nil {
 		return ""
@@ -85,9 +84,7 @@ func (r apiResponse) errorCode() string {
 // errorMessage returns the human-readable half of an API error.
 func (r apiResponse) errorMessage() string {
 	var body struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error apiErrorBody `json:"error"`
 	}
 	if json.Unmarshal(r.Body, &body) != nil {
 		return ""
@@ -173,7 +170,7 @@ func (a *api) do(method, path string, body any) apiResponse {
 		}
 		reader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequest(method, a.srv.URL+path, reader)
+	req, err := http.NewRequestWithContext(context.Background(), method, a.srv.URL+path, reader)
 	if err != nil {
 		a.t.Fatalf("build request: %v", err)
 	}
@@ -211,7 +208,7 @@ func (a *api) upload(path, fileField, filename string, content []byte, fields ma
 	if err := mw.Close(); err != nil {
 		a.t.Fatalf("close multipart: %v", err)
 	}
-	req, err := http.NewRequest(http.MethodPost, a.srv.URL+path, &buf)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, a.srv.URL+path, &buf)
 	if err != nil {
 		a.t.Fatalf("build request: %v", err)
 	}
@@ -246,9 +243,7 @@ func (a *api) mustCreateAttr(typeID, internalName, dataType string, extra map[st
 		"display_name":       internalName,
 		"data_type":          dataType,
 	}
-	for k, v := range extra {
-		body[k] = v
-	}
+	maps.Copy(body, extra)
 	resp := a.post("/api/v1/attributes", body)
 	if resp.Status != http.StatusCreated {
 		a.t.Fatalf("seed attribute %s: %d %s", internalName, resp.Status, resp.Body)
@@ -256,7 +251,7 @@ func (a *api) mustCreateAttr(typeID, internalName, dataType string, extra map[st
 	return resp.str(a.t, "id")
 }
 
-func (a *api) mustSetValue(typeID, attrID, entityID string, value any) map[string]any {
+func (a *api) mustSetValue(typeID, attrID, entityID string, value any) {
 	a.t.Helper()
 	resp := a.post("/api/v1/values", map[string]any{
 		"type_definition_id":      typeID,
@@ -267,9 +262,14 @@ func (a *api) mustSetValue(typeID, attrID, entityID string, value any) map[strin
 	if resp.Status != http.StatusOK {
 		a.t.Fatalf("seed value: %d %s", resp.Status, resp.Body)
 	}
-	return resp.object(a.t)
 }
 
 // missingULID is a well-formed ULID that no aggregate will ever have, for
 // exercising the 404 path without tripping id-parse validation first.
 const missingULID = "01J0000000000000000000000Z"
+
+// apiErrorBody is the error object of an API error response.
+type apiErrorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}

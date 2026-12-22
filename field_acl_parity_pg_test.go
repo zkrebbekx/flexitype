@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -47,7 +46,7 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 
 		// Admin seeds both values; each Set is its own unit of work.
 		set := func(ctx context.Context, attrID string, v any) error {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: "p1", TypeDefinitionID: typeID, Value: raw,
 			})
@@ -59,7 +58,7 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 		readonlyCost := uow.WithAccess(admin, uow.Access{Attr: map[string]uow.Perm{"cost": uow.PermRead}})
 		noCost := uow.WithAccess(admin, uow.Access{Attr: map[string]uow.Perm{"cost": uow.PermNone}})
 
-		Convey("A read-only-on-cost principal reads cost but cannot write it", func() {
+		Convey("Then a read-only-on-cost principal reads cost but cannot write it", func() {
 			vals, err := svc.Interactors(readonlyCost).Values().ListByEntity(readonlyCost, typeID, "p1")
 			So(err, ShouldBeNil)
 			So(len(vals), ShouldEqual, 2) // sku + cost both visible
@@ -72,7 +71,7 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 			So(set(readonlyCost, sku.ID.String(), "XYZ"), ShouldBeNil)
 		})
 
-		Convey("Field ACL applies to reading and deleting a value by id", func() {
+		Convey("Then field ACL applies to reading and deleting a value by id", func() {
 			vals, err := svc.Interactors(admin).Values().ListByEntity(admin, typeID, "p1")
 			So(err, ShouldBeNil)
 			var costValueID string
@@ -98,7 +97,7 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 			So(err, ShouldBeNil)
 		})
 
-		Convey("A none-on-cost principal cannot see or query cost", func() {
+		Convey("Then a none-on-cost principal cannot see or query cost", func() {
 			vals, err := svc.Interactors(noCost).Values().ListByEntity(noCost, typeID, "p1")
 			So(err, ShouldBeNil)
 			So(len(vals), ShouldEqual, 1) // only sku
@@ -117,7 +116,7 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 			So(domainerrors.CodeOf(err), ShouldEqual, domainerrors.CodeValidation) // unknown attribute
 		})
 
-		Convey("The admin principal sees and queries everything", func() {
+		Convey("Then the admin principal sees and queries everything", func() {
 			vals, err := svc.Interactors(admin).Values().ListByEntity(admin, typeID, "p1")
 			So(err, ShouldBeNil)
 			So(len(vals), ShouldEqual, 2)
@@ -126,8 +125,8 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 			So(len(out.Items), ShouldEqual, 1)
 		})
 
-		Convey("A none-on-cost principal cannot leak cost via grid, facets, or export", func() {
-			Convey("Grid drops the restricted column and rejects it by name", func() {
+		Convey("When a none-on-cost principal cannot leak cost via grid, facets, or export", func() {
+			Convey("Then grid drops the restricted column and rejects it by name", func() {
 				grid, err := svc.Interactors(noCost).Values().GridRows(noCost, typeID, []string{"sku"}, []string{"p1"})
 				So(err, ShouldBeNil)
 				So(grid.Rows, ShouldHaveLength, 1)
@@ -139,13 +138,13 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 				So(domainerrors.CodeOf(err), ShouldEqual, domainerrors.CodeValidation)
 			})
 
-			Convey("Facets refuse to bucket the restricted attribute", func() {
+			Convey("Then facets refuse to bucket the restricted attribute", func() {
 				_, err := svc.Interactors(noCost).Values().Facets(noCost, typeID, []string{"cost"}, []string{"p1"})
 				So(err, ShouldNotBeNil)
 				So(domainerrors.CodeOf(err), ShouldEqual, domainerrors.CodeValidation)
 			})
 
-			Convey("Export omits the restricted column by default and rejects it by name", func() {
+			Convey("Then export omits the restricted column by default and rejects it by name", func() {
 				out, err := svc.Interactors(noCost).Values().Export(noCost, appvalue.ExportInput{TypeDefinitionID: typeID})
 				So(err, ShouldBeNil)
 				So(out.Columns, ShouldContain, "sku")
@@ -157,7 +156,7 @@ func TestFieldLevelAccessParityPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("The admin principal still sees cost in grid and export", func() {
+		Convey("Then the admin principal still sees cost in grid and export", func() {
 			grid, err := svc.Interactors(admin).Values().GridRows(admin, typeID, []string{"sku", "cost"}, []string{"p1"})
 			So(err, ShouldBeNil)
 			So(grid.Rows[0].Values["cost"], ShouldEqual, "250")

@@ -2,7 +2,6 @@ package memory_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -32,7 +31,7 @@ func TestFacets(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(entity, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: category.ID.String(), EntityID: entity, TypeDefinitionID: typeID, Value: raw,
 			})

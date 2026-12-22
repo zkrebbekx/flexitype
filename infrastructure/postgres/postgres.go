@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/lib/pq"
 
@@ -19,17 +20,24 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
+// SQL fragments that many statements share.
+const (
+	tenantFilter = "tenant_id = ?"
+	notArchived  = "archived_at IS NULL"
+	colEntityID  = "entity_id"
+)
+
 // NewRepositories builds one request-scoped repository set over the pool.
 // Call once per request so dataloader caches die with the request.
 func NewRepositories(pool db.QueryExecer) application.Repositories {
 	// One value repository serves both the aggregate write port (Values) and
 	// the read-model port (ValueReader): the same struct implements both.
-	values := NewAttributeValueRepository(pool)
+	values := newValueRepository(pool)
 	return application.Repositories{
 		TypeDefinitions:         NewTypeDefinitionRepository(pool),
 		Attributes:              NewAttributeDefinitionRepository(pool),
 		Values:                  values,
-		ValueReader:             values.(application.ValueReader),
+		ValueReader:             values,
 		Dependencies:            NewDependencyRepository(pool),
 		RelationshipDefinitions: NewRelationshipDefinitionRepository(pool),
 		Relationships:           NewRelationshipRepository(pool),
@@ -38,15 +46,30 @@ func NewRepositories(pool db.QueryExecer) application.Repositories {
 	}
 }
 
+// rowLock is the locking clause that a single-row read appends to its
+// SELECT.
+type rowLock string
+
+const (
+	// noLock reads the row without a lock.
+	noLock rowLock = ""
+	// lockForUpdate locks the row until the transaction ends.
+	lockForUpdate rowLock = " FOR UPDATE"
+)
+
 // txExecer down-casts the opaque transaction handle a repository or sink is
 // handed back to the SQL executor the PostgreSQL backend runs queries through.
 // The handle is always the sqlx-backed transactor in this backend; db.Tx keeps
 // the domain from executing SQL through it, but the backend that opened the
 // transaction knows its concrete type.
-func txExecer(tx db.Tx) db.QueryExecer { return tx.(db.QueryExecer) }
+func txExecer(tx db.Tx) db.QueryExecer {
+	return tx.(db.QueryExecer) //nolint:errcheck,forcetypeassert,revive // This backend opened the transaction, so the handle is always its executor (see above).
+}
 
 // idKeyset is the single-column ascending keyset used by every id-ordered list.
-var idKeyset = []db.KeysetColumn{{Expr: "id"}}
+func idKeyset() []db.KeysetColumn {
+	return []db.KeysetColumn{{Expr: "id"}}
+}
 
 // entitySummaryKeyset is the newest-first ordering every entity-summary list
 // pages on: last_updated_at descending, with entity_id ascending as the unique
@@ -57,9 +80,11 @@ var idKeyset = []db.KeysetColumn{{Expr: "id"}}
 // The entity browser and the FQL entity query share this spec so both reject
 // the same cursors, even though the FQL query builds its own SQL with
 // table-qualified expressions.
-var entitySummaryKeyset = []db.KeysetColumn{
-	{Expr: "last_updated_at", Desc: true, Cast: "::timestamptz"},
-	{Expr: "entity_id"},
+func entitySummaryKeyset() []db.KeysetColumn {
+	return []db.KeysetColumn{
+		{Expr: "last_updated_at", Desc: true, Cast: "::timestamptz"},
+		{Expr: colEntityID},
+	}
 }
 
 // keysetWhere appends the keyset predicate for the given ordering and cursor to
@@ -71,7 +96,7 @@ var entitySummaryKeyset = []db.KeysetColumn{
 // unchanged, which served page 1 again for a cursor of the wrong arity and let
 // an unparseable timestamp reach the "::timestamptz" cast, where PostgreSQL
 // failed with SQLSTATE 22007 and the service reported an internal error.
-func keysetWhere(where []string, args []any, cols []db.KeysetColumn, cursor string) ([]string, []any, error) {
+func keysetWhere(where []string, args []any, cols []db.KeysetColumn, cursor string) (clauses []string, clauseArgs []any, err error) {
 	pred, pargs, err := db.KeysetPredicate(cols, cursor)
 	if err != nil {
 		return nil, nil, err
@@ -86,13 +111,13 @@ func keysetWhere(where []string, args []any, cols []db.KeysetColumn, cursor stri
 // asked for the total; otherwise it returns 0 without touching the database.
 // The count query is separate from the keyset page so an unbounded list does
 // not pay for a count on every page.
-func countIf(ctx context.Context, q db.QueryExecer, want bool, query func() (string, []any)) (int, error) {
-	if !want {
+func countIf(ctx context.Context, q db.QueryExecer, page db.Page, query func() (string, []any)) (int, error) {
+	if !page.WantTotal {
 		return 0, nil
 	}
-	sql, args := query()
+	stmt, args := query()
 	var n int
-	if err := q.GetContext(ctx, &n, bind(sql), args...); err != nil {
+	if err := q.GetContext(ctx, &n, bind(stmt), args...); err != nil {
 		return 0, fmt.Errorf("count: %w", err)
 	}
 	return n, nil
@@ -112,7 +137,7 @@ type pageKey struct {
 func pageKeyGroups(keys []pageKey) map[[3]string][]string {
 	groups := make(map[[3]string][]string)
 	for _, k := range keys {
-		g := [3]string{fmt.Sprintf("%d", k.Limit), k.Cursor, fmt.Sprintf("%t", k.WantTotal)}
+		g := [3]string{strconv.Itoa(k.Limit), k.Cursor, strconv.FormatBool(k.WantTotal)}
 		groups[g] = append(groups[g], k.Parent)
 	}
 	return groups

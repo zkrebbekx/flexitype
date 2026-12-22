@@ -9,8 +9,14 @@ test and propose changes.
 go build ./...                        # everything compiles without a database
 go test ./...                         # Go suites (goconvey Given/When/Then)
 go vet ./... && golangci-lint run ./... # static analysis
+ast-grep scan                         # project rules (.ast-grep/rules)
+ast-grep test --skip-snapshot-tests   # the rules' own examples
 cd web && npm ci && npm test          # console tests + component guard
 ```
+
+Each nested module (`client`, `cmd/flexitype`, `conformance`,
+`infrastructure/gcppubsub` and the modules in `examples/`) is a separate Go
+module. Run `go vet` and `golangci-lint run ./...` inside each one, as CI does.
 
 Some tests exercise PostgreSQL; CI runs them against a Postgres 16 service.
 Locally, point the DB env vars (see [docs/configuration.md](docs/configuration.md))
@@ -50,9 +56,49 @@ Process wiring and sample code (`cmd/`, `examples/`, `internal/demo`) are
 excluded from the measured set; that list is deliberately short, and adding to
 it needs a real justification rather than being a way to dodge a test.
 
+### Lint
+
+CI runs golangci-lint (pinned version, config in `.golangci.yml`) and
+ast-grep (rules in `.ast-grep/rules`) on Go 1.27. Fix the code, not the
+config. An exception that stays has its reason written next to it:
+
+- In `.golangci.yml`, each exclusion has a comment.
+- In the code, each `//nolint:<linter>` names the rule and the reason.
+- In the code, each `// ast-grep-ignore: <rule>` has a reason comment on the
+  line above it.
+
+golangci-lint builds with the `stress` tag, so it checks the stress harness
+too.
+
+The ast-grep rules for library code (no `os.Getenv`, no `log`, no
+`context.Background`, no `panic`, no `time.Now`) do not apply to these
+paths:
+
+| Path | Reason |
+|---|---|
+| `cmd/`, `examples/` | They are programs, not library code. |
+| `internal/config`, `internal/telemetry` | Only `cmd/flexitype` imports them. They read the binary's environment. |
+| `internal/testdb` | Test support. It reads the test database DSN. |
+
+Library code reads the time from the injected clock (`uow.WithNow`,
+`flexitype.WithClock`). A measurement of elapsed time is the exception: it
+needs the real monotonic clock, so it keeps `time.Now` with an ignore.
+
+A test waits on a channel or a condition, not on `time.Sleep`. To wait until
+a goroutine blocks on a Postgres lock, call `testdb.AwaitBlocked`. A sleep
+that stays is the workload itself (for example, simulated handler latency),
+and it has an ignore with that reason.
+
 ## Conventions
 
-- **Tests** are goconvey `Given / When / Then`.
+- **Tests** are goconvey `Given / When / Then`. The outermost `Convey` block
+  starts with "Given". Each other description starts with "Given", "When" or
+  "Then". There are two exceptions:
+  - The `client` module is a stdlib-only SDK. Its tests use
+    `t.Run("Given ...")` subtests in place of goconvey.
+  - The stress harnesses (`stress*_test.go`, build tag `stress`) measure load
+    and log timings. They assert no behavior, so they use a plain
+    `testing.T`.
 - **Errors** carry stable machine codes (`domain/errors`); don't invent new
   HTTP status mappings ad hoc.
 - **Writes** flow through the unit of work; repositories join the caller's

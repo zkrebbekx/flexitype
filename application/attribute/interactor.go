@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/application/activity"
@@ -21,6 +22,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/events"
 	"github.com/zkrebbekx/flexitype/pkg/formula"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// jsonNull is the JSON text of a null, which marks an absent document.
+const (
+	jsonNull = "null"
 )
 
 // Interactor implements the attribute-definition usecases.
@@ -47,6 +53,410 @@ func NewInteractor(u uow.UnitOfWork, typeDefs domaintypedef.Repository, attrs do
 		uow: u, typeDefs: typeDefs, attrs: attrs, values: values,
 		units: units, relDefs: relDefs, now: uow.UTCNow,
 	}
+}
+
+// CreateInput holds data for creating an attribute definition. Constraints
+// and DefaultValue arrive as raw JSON and are decoded against the data
+// type.
+type CreateInput struct {
+	TypeDefinitionID string
+	InternalName     string
+	DisplayName      string
+	Description      string
+	DataType         string
+	Required         bool
+	MultiValued      bool
+	Unique           bool
+	Localizable      bool
+	Scopable         bool
+	UnitFamilyID     string
+	DisplayUnit      string
+	Computed         json.RawMessage
+	Constraints      json.RawMessage
+	DefaultValue     json.RawMessage
+	Group            string
+	SortOrder        int
+	HelpText         string
+}
+
+// Create creates an attribute definition under a type definition. The
+// parent row is locked so concurrent creates cannot race name uniqueness.
+func (i *Interactor) Create(ctx context.Context, in CreateInput) (*domainattribute.Snapshot, error) {
+	typeDefID, err := valueobjects.ParseTypeDefinitionID(in.TypeDefinitionID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	dataType, err := valueobjects.ParseDataType(in.DataType)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	constraints, defaultValue, err := decodeRules(in.Constraints, in.DefaultValue)
+	if err != nil {
+		return nil, err
+	}
+	err = i.normalizeQuantityConstraints(ctx, dataType, in.UnitFamilyID, constraints, defaultValue)
+	if err != nil {
+		return nil, err
+	}
+	computed, err := decodeComputed(in.Computed)
+	if err != nil {
+		return nil, err
+	}
+
+	input := domainattribute.NewInput{
+		TypeDefinitionID: typeDefID,
+		InternalName:     in.InternalName,
+		DisplayName:      in.DisplayName,
+		Description:      in.Description,
+		DataType:         dataType,
+		Required:         in.Required,
+		MultiValued:      in.MultiValued,
+		Unique:           in.Unique,
+		Localizable:      in.Localizable,
+		Scopable:         in.Scopable,
+		UnitFamilyID:     in.UnitFamilyID,
+		DisplayUnit:      in.DisplayUnit,
+		Computed:         computed,
+		Constraints:      constraints,
+		DefaultValue:     defaultValue,
+		Group:            in.Group,
+		SortOrder:        in.SortOrder,
+		HelpText:         in.HelpText,
+	}
+	var snap domainattribute.Snapshot
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+		var cerr error
+		snap, cerr = i.createWithin(ctx, tx, c, in, input)
+		return cerr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+// UpdateInput holds data for updating an attribute definition.
+type UpdateInput struct {
+	ID           string
+	DisplayName  string
+	Description  string
+	Required     bool
+	MultiValued  bool
+	Unique       bool
+	Localizable  bool
+	Scopable     bool
+	UnitFamilyID string
+	DisplayUnit  string
+	Computed     json.RawMessage
+	Constraints  json.RawMessage
+	DefaultValue json.RawMessage
+	Group        string
+	SortOrder    int
+	HelpText     string
+
+	// Version, when set, is the version the CALLER read. The update is
+	// written only if the stored version still matches, and a conflict is
+	// reported otherwise.
+	//
+	// It is a pointer so that omitting it keeps last-write-wins, the same
+	// contract a saved-view patch offers. This request is a FULL REPLACE of
+	// the editable record, so without it two operators editing one attribute
+	// each write the whole record and the later write silently erases the
+	// earlier one — including fields that operator never looked at.
+	Version *int
+}
+
+// Update mutates an attribute definition, bumping its version.
+func (i *Interactor) Update(ctx context.Context, in UpdateInput) (*domainattribute.Snapshot, error) {
+	id, err := valueobjects.ParseAttributeDefinitionID(in.ID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	constraints, defaultValue, err := decodeRules(in.Constraints, in.DefaultValue)
+	if err != nil {
+		return nil, err
+	}
+	computed, err := decodeComputed(in.Computed)
+	if err != nil {
+		return nil, err
+	}
+
+	fields := domainattribute.UpdateInput{
+		DisplayName:  in.DisplayName,
+		Description:  in.Description,
+		Required:     in.Required,
+		MultiValued:  in.MultiValued,
+		Unique:       in.Unique,
+		Localizable:  in.Localizable,
+		Scopable:     in.Scopable,
+		UnitFamilyID: in.UnitFamilyID,
+		DisplayUnit:  in.DisplayUnit,
+		Computed:     computed,
+		Constraints:  constraints,
+		DefaultValue: defaultValue,
+		Group:        in.Group,
+		SortOrder:    in.SortOrder,
+		HelpText:     in.HelpText,
+	}
+	var snap domainattribute.Snapshot
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+		var uerr error
+		snap, uerr = i.updateWithin(ctx, tx, c, id, in, fields)
+		return uerr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+// Archive soft-deletes an attribute definition.
+func (i *Interactor) Archive(ctx context.Context, rawID string) (*domainattribute.Snapshot, error) {
+	return i.transition(ctx, rawID, activity.ActionArchived)
+}
+
+// Restore reverses an Archive.
+func (i *Interactor) Restore(ctx context.Context, rawID string) (*domainattribute.Snapshot, error) {
+	return i.transition(ctx, rawID, activity.ActionRestored)
+}
+
+// ValidateValue dry-runs a raw JSON value against a saved attribute
+// definition: parse + type check + constraints, nothing persisted. Powers
+// the console's "try a value" tester.
+func (i *Interactor) ValidateValue(ctx context.Context, rawID string, rawValue json.RawMessage) error {
+	id, err := valueobjects.ParseAttributeDefinitionID(rawID)
+	if err != nil {
+		return domainerrors.NewValidation(err.Error())
+	}
+	def, err := i.attrs.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	err = uow.EnsureTenant(ctx, def.TenantID(), domainattribute.AggregateType, rawID)
+	if err != nil {
+		return err
+	}
+	v, err := valueobjects.ParseValue(def.DataType(), rawValue)
+	if err != nil {
+		return domainerrors.NewValidation(err.Error())
+	}
+	return def.ValidateValue(v)
+}
+
+// Get loads one attribute definition by ID.
+func (i *Interactor) Get(ctx context.Context, rawID string) (*domainattribute.Snapshot, error) {
+	id, err := valueobjects.ParseAttributeDefinitionID(rawID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	attr, err := i.attrs.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := uow.EnsureTenant(ctx, attr.TenantID(), domainattribute.AggregateType, rawID); err != nil {
+		return nil, err
+	}
+	snap := attr.Snapshot()
+	return &snap, nil
+}
+
+// ListByTypeDefinition returns one page of a type definition's attributes.
+func (i *Interactor) ListByTypeDefinition(ctx context.Context, rawTypeDefID string, args db.PageArgs) (*ListOutput, error) {
+	typeDefID, err := valueobjects.ParseTypeDefinitionID(rawTypeDefID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	page, err := args.Resolve()
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+
+	td, err := i.typeDefs.Get(ctx, typeDefID)
+	if err != nil {
+		return nil, err
+	}
+	err = uow.EnsureTenant(ctx, td.TenantID(), "type_definition", rawTypeDefID)
+	if err != nil {
+		return nil, err
+	}
+
+	items, total, err := i.attrs.ListByTypeDefinition(ctx, typeDefID, page)
+	if err != nil {
+		return nil, err
+	}
+	return newListOutput(items, page, total), nil
+}
+
+// ListInput holds filter and pagination arguments for List.
+type ListInput struct {
+	TypeDefinitionID string
+	InternalNames    []string
+	DataTypes        []string
+	IncludeArchived  bool
+	Page             db.PageArgs
+}
+
+// ListOutput is one page of attribute definitions.
+type ListOutput struct {
+	Items    []domainattribute.Snapshot
+	PageInfo db.PageInfo
+}
+
+// List returns a filtered, paginated set of attribute definitions.
+func (i *Interactor) List(ctx context.Context, in ListInput) (*ListOutput, error) {
+	page, err := in.Page.Resolve()
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+
+	filter := domainattribute.Filter{
+		TenantID:        uow.TenantFromContext(ctx),
+		InternalNames:   in.InternalNames,
+		IncludeArchived: in.IncludeArchived,
+	}
+	if in.TypeDefinitionID != "" {
+		typeDefID, typeDefIDErr := valueobjects.ParseTypeDefinitionID(in.TypeDefinitionID)
+		if typeDefIDErr != nil {
+			return nil, domainerrors.NewValidation(typeDefIDErr.Error())
+		}
+		filter.TypeDefinitionID = typeDefID
+	}
+	for _, dt := range in.DataTypes {
+		parsed, parsedErr := valueobjects.ParseDataType(dt)
+		if parsedErr != nil {
+			return nil, domainerrors.NewValidation(parsedErr.Error())
+		}
+		filter.DataTypes = append(filter.DataTypes, parsed)
+	}
+
+	items, total, err := i.attrs.List(ctx, filter, page)
+	if err != nil {
+		return nil, err
+	}
+	return newListOutput(items, page, total), nil
+}
+
+// checkEdit runs every check an edit must pass before it is applied.
+func (i *Interactor) checkEdit(ctx context.Context, tx db.Transactor, attr *domainattribute.Definition, before domainattribute.Snapshot, in UpdateInput, computed *domainattribute.Computed) error {
+	typeDefs := i.typeDefs.WithTx(tx)
+	attrs := i.attrs.WithTx(tx)
+	if err := checkVersion(in, before); err != nil {
+		return err
+	}
+	if err := i.assertStructuralChangeIsSafe(ctx, i.values.WithTx(tx), before, in, computed); err != nil {
+		return err
+	}
+	// The reverse of the formula-source guard: an attribute a formula reads
+	// cannot BECOME multi-valued, localizable or scopable, or that formula
+	// would start collapsing members and skipping scoped values with no write
+	// to the formula itself.
+	if err := i.assertNoFormulaReadsScopedSource(ctx, typeDefs, attrs, before, in); err != nil {
+		return err
+	}
+	return i.checkEditedComputed(ctx, typeDefs, attrs, attr, computed)
+}
+
+// updateWithin updates an attribute definition inside the caller's unit of
+// work.
+func (i *Interactor) updateWithin(ctx context.Context, tx db.Transactor, c *uow.Collector, id valueobjects.AttributeDefinitionID, in UpdateInput, fields domainattribute.UpdateInput) (domainattribute.Snapshot, error) {
+	attrs := i.attrs.WithTx(tx)
+	attr, err := attrs.GetForUpdate(ctx, id)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	err = uow.EnsureTenant(ctx, attr.TenantID(), domainattribute.AggregateType, in.ID)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	before := attr.Snapshot()
+	err = i.checkEdit(ctx, tx, attr, before, in, fields.Computed)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	err = i.normalizeQuantityConstraints(ctx, attr.DataType(), in.UnitFamilyID, fields.Constraints, fields.DefaultValue)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+
+	evts, err := attr.Update(fields, i.now())
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	err = attrs.Save(ctx, attr)
+	if err != nil {
+		return domainattribute.Snapshot{}, fmt.Errorf("save attribute definition: %w", err)
+	}
+	snap := attr.Snapshot()
+	c.CollectEvents(evts...)
+	c.RecordChange(activity.Change{
+		Entity:   domainattribute.AggregateType,
+		EntityID: attr.ID().String(),
+		Action:   activity.ActionUpdated,
+		Before:   before,
+		After:    snap,
+	})
+	return snap, nil
+}
+
+// checkNewAttribute runs every hierarchy-wide check a new attribute must
+// pass.
+func (i *Interactor) checkNewAttribute(ctx context.Context, attrs domainattribute.Repository, td *domaintypedef.TypeDefinition, hierarchy []*domaintypedef.TypeDefinition, in CreateInput, computed *domainattribute.Computed) error {
+	if err := i.checkNewComputed(ctx, attrs, td, hierarchy, in.InternalName, computed); err != nil {
+		return err
+	}
+	if err := i.refuseGainForReaders(ctx, attrs, hierarchy, in); err != nil {
+		return err
+	}
+	if err := checkNameFree(ctx, attrs, hierarchy, td, in.InternalName); err != nil {
+		return err
+	}
+	return checkTypeCapacity(ctx, attrs, td.ID())
+}
+
+// createWithin creates an attribute definition inside the caller's unit of
+// work. input carries every field but the tenant, which comes from the type.
+func (i *Interactor) createWithin(ctx context.Context, tx db.Transactor, c *uow.Collector, in CreateInput, input domainattribute.NewInput) (domainattribute.Snapshot, error) {
+	typeDefs := i.typeDefs.WithTx(tx)
+	attrs := i.attrs.WithTx(tx)
+
+	td, err := typeDefs.GetForUpdate(ctx, input.TypeDefinitionID)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	err = uow.EnsureTenant(ctx, td.TenantID(), domaintypedef.AggregateType, in.TypeDefinitionID)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	if td.IsArchived() {
+		return domainattribute.Snapshot{}, domainerrors.NewArchived(domaintypedef.AggregateType, td.ID().String())
+	}
+	hierarchy, err := i.lockHierarchy(ctx, typeDefs, td)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	err = i.checkNewAttribute(ctx, attrs, td, hierarchy, in, input.Computed)
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+
+	input.TenantID = td.TenantID()
+	attr, evts, err := domainattribute.New(input, i.now())
+	if err != nil {
+		return domainattribute.Snapshot{}, err
+	}
+	err = attrs.Save(ctx, attr)
+	if err != nil {
+		return domainattribute.Snapshot{}, fmt.Errorf("save attribute definition: %w", err)
+	}
+	snap := attr.Snapshot()
+	c.CollectEvents(evts...)
+	c.RecordChange(activity.Change{
+		Entity:   domainattribute.AggregateType,
+		EntityID: attr.ID().String(),
+		Action:   activity.ActionCreated,
+		After:    snap,
+	})
+	return snap, nil
 }
 
 // assertStructuralChangeIsSafe refuses a flag flip that would orphan or
@@ -139,437 +549,6 @@ func (i *Interactor) assertStructuralChangeIsSafe(
 	return nil
 }
 
-// CreateInput holds data for creating an attribute definition. Constraints
-// and DefaultValue arrive as raw JSON and are decoded against the data
-// type.
-type CreateInput struct {
-	TypeDefinitionID string
-	InternalName     string
-	DisplayName      string
-	Description      string
-	DataType         string
-	Required         bool
-	MultiValued      bool
-	Unique           bool
-	Localizable      bool
-	Scopable         bool
-	UnitFamilyID     string
-	DisplayUnit      string
-	Computed         json.RawMessage
-	Constraints      json.RawMessage
-	DefaultValue     json.RawMessage
-	Group            string
-	SortOrder        int
-	HelpText         string
-}
-
-// Create creates an attribute definition under a type definition. The
-// parent row is locked so concurrent creates cannot race name uniqueness.
-func (i *Interactor) Create(ctx context.Context, in CreateInput) (*domainattribute.Snapshot, error) {
-	typeDefID, err := valueobjects.ParseTypeDefinitionID(in.TypeDefinitionID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-	dataType, err := valueobjects.ParseDataType(in.DataType)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-	constraints, defaultValue, err := decodeRules(in.Constraints, in.DefaultValue)
-	if err != nil {
-		return nil, err
-	}
-	if err := i.normalizeQuantityConstraints(ctx, dataType, in.UnitFamilyID, constraints, defaultValue); err != nil {
-		return nil, err
-	}
-	computed, err := decodeComputed(in.Computed)
-	if err != nil {
-		return nil, err
-	}
-
-	var snap domainattribute.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
-		typeDefs := i.typeDefs.WithTx(tx)
-		attrs := i.attrs.WithTx(tx)
-
-		td, err := typeDefs.GetForUpdate(ctx, typeDefID)
-		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, td.TenantID(), domaintypedef.AggregateType, in.TypeDefinitionID); err != nil {
-			return err
-		}
-		if td.IsArchived() {
-			return domainerrors.NewArchived(domaintypedef.AggregateType, td.ID().String())
-		}
-
-		// Lock the hierarchy root so concurrent attribute creates on
-		// different levels of one hierarchy serialize, then enforce
-		// no-shadowing across the whole chain (ancestors and descendants —
-		// see docs/design/type-inheritance.md).
-		root, err := apptypedef.Root(ctx, typeDefs, td)
-		if err != nil {
-			return err
-		}
-		if !root.ID().Equals(td.ID()) {
-			if _, err := typeDefs.GetForUpdate(ctx, root.ID()); err != nil {
-				return err
-			}
-		}
-
-		// The uniqueness namespace is the WHOLE hierarchy, not just this
-		// type's chain and its own descendants. The FQL binder flattens the
-		// queried root's chain and every descendant into one name→attribute
-		// map, so two sibling subtypes declaring the same internal name gave
-		// the binder a collision it resolved by list order — the last one
-		// listed won, silently, and which one that was could change with an
-		// unrelated edit. Walking down from the root covers siblings, cousins
-		// and everything else the binder will flatten together.
-		hierarchy, err := apptypedef.Chain(ctx, typeDefs, td)
-		if err != nil {
-			return err
-		}
-		descendants, err := apptypedef.Descendants(ctx, typeDefs, root)
-		if err != nil {
-			return err
-		}
-		hierarchy = appendUnseenTypes(hierarchy, descendants)
-
-		// A computed formula must not create a dependency cycle with the
-		// type's other computed attributes.
-		// A rollup names a relationship and, for an aggregate, an attribute on
-		// the entities it reaches. Both are resolved HERE.
-		//
-		// A rollup naming a relationship that does not exist finds no
-		// counterparts, aggregates nothing and clears its value — silently,
-		// for ever. That is the exact failure the feature was withheld for a
-		// release to avoid, so a typo is a validation error at definition
-		// time instead.
-		if computed != nil && computed.Kind == domainattribute.ComputedRollup {
-			if rerr := i.assertRollupResolves(ctx, td, computed); rerr != nil {
-				return rerr
-			}
-		}
-
-		if computed != nil && computed.Kind == domainattribute.ComputedFormula {
-			refs, verr := computed.Validate()
-			if verr != nil {
-				return verr
-			}
-			deps, derr := i.computedDeps(ctx, attrs, hierarchy)
-			if derr != nil {
-				return derr
-			}
-			if cerr := checkFormulaCycle(in.InternalName, refs, deps); cerr != nil {
-				return cerr
-			}
-			scalarRefs, numericRefs, serr := formulaRefKinds(computed.Formula)
-			if serr != nil {
-				return serr
-			}
-			if serr := assertFormulaSourcesAreScalar(ctx, attrs, hierarchy, refs, scalarRefs, numericRefs); serr != nil {
-				return serr
-			}
-		}
-
-		// The reverse guard runs on CREATE too. It used to run on update
-		// only, so a schema author could write `total = line_total * 2`
-		// before line_total existed — accepted, because the reference is
-		// unresolved — and then create line_total as multi-valued or
-		// localizable. A bare name needs exactly one base-scope value, so the
-		// formula was permanently undefined: an attribute the schema
-		// advertises that never holds a value, with no error at any point.
-		if in.MultiValued || in.Localizable || in.Scopable {
-			deps, derr := i.computedRefs(ctx, attrs, hierarchy)
-			if derr != nil {
-				return derr
-			}
-			if rerr := refuseFormulaReaders(in.InternalName, deps, in.MultiValued,
-				in.Localizable || in.Scopable); rerr != nil {
-				return rerr
-			}
-		}
-
-		for _, link := range hierarchy {
-			existing, err := attrs.GetByInternalName(ctx, link.ID(), in.InternalName)
-			if err != nil && !domainerrors.IsNotFound(err) {
-				return fmt.Errorf("check internal name: %w", err)
-			}
-			if existing != nil {
-				if link.ID().Equals(td.ID()) {
-					return domainerrors.NewConflict("internal name already in use", "internal_name", in.InternalName)
-				}
-				return domainerrors.NewConflict(
-					"internal name is already declared elsewhere in the type hierarchy; "+
-						"one name means one attribute across the whole tree, because a query "+
-						"over the root flattens it into a single namespace",
-					"internal_name", in.InternalName, "declared_in", link.InternalName())
-			}
-		}
-
-		// Cap attributes per type. Every effective-schema walk resolves a
-		// type's attributes in one read; without a cap, a type could hold
-		// more than the walk returns and the tail became invisible to
-		// validation, FQL, import/export, cycle detection and completeness
-		// while remaining writable through its own endpoint.
-		if _, total, terr := attrs.ListByTypeDefinition(ctx, typeDefID, db.Page{Limit: 1, WantTotal: true}); terr != nil {
-			return fmt.Errorf("count type attributes: %w", terr)
-		} else if total >= domainattribute.MaxPerType {
-			return domainerrors.NewValidation(
-				"type already declares the maximum number of attributes",
-				"type_definition_id", typeDefID.String(),
-				"attributes", total, "limit", domainattribute.MaxPerType)
-		}
-
-		attr, evts, err := domainattribute.New(domainattribute.NewInput{
-			TenantID:         td.TenantID(),
-			TypeDefinitionID: typeDefID,
-			InternalName:     in.InternalName,
-			DisplayName:      in.DisplayName,
-			Description:      in.Description,
-			DataType:         dataType,
-			Required:         in.Required,
-			MultiValued:      in.MultiValued,
-			Unique:           in.Unique,
-			Localizable:      in.Localizable,
-			Scopable:         in.Scopable,
-			UnitFamilyID:     in.UnitFamilyID,
-			DisplayUnit:      in.DisplayUnit,
-			Computed:         computed,
-			Constraints:      constraints,
-			DefaultValue:     defaultValue,
-			Group:            in.Group,
-			SortOrder:        in.SortOrder,
-			HelpText:         in.HelpText,
-		}, i.now())
-		if err != nil {
-			return err
-		}
-		if err := attrs.Save(ctx, attr); err != nil {
-			return fmt.Errorf("save attribute definition: %w", err)
-		}
-
-		snap = attr.Snapshot()
-		c.CollectEvents(evts...)
-		c.RecordChange(activity.Change{
-			Entity:   domainattribute.AggregateType,
-			EntityID: attr.ID().String(),
-			Action:   activity.ActionCreated,
-			After:    snap,
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &snap, nil
-}
-
-// UpdateInput holds data for updating an attribute definition.
-type UpdateInput struct {
-	ID           string
-	DisplayName  string
-	Description  string
-	Required     bool
-	MultiValued  bool
-	Unique       bool
-	Localizable  bool
-	Scopable     bool
-	UnitFamilyID string
-	DisplayUnit  string
-	Computed     json.RawMessage
-	Constraints  json.RawMessage
-	DefaultValue json.RawMessage
-	Group        string
-	SortOrder    int
-	HelpText     string
-
-	// Version, when set, is the version the CALLER read. The update is
-	// written only if the stored version still matches, and a conflict is
-	// reported otherwise.
-	//
-	// It is a pointer so that omitting it keeps last-write-wins, the same
-	// contract a saved-view patch offers. This request is a FULL REPLACE of
-	// the editable record, so without it two operators editing one attribute
-	// each write the whole record and the later write silently erases the
-	// earlier one — including fields that operator never looked at.
-	Version *int
-}
-
-// Update mutates an attribute definition, bumping its version.
-func (i *Interactor) Update(ctx context.Context, in UpdateInput) (*domainattribute.Snapshot, error) {
-	id, err := valueobjects.ParseAttributeDefinitionID(in.ID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-	constraints, defaultValue, err := decodeRules(in.Constraints, in.DefaultValue)
-	if err != nil {
-		return nil, err
-	}
-	computed, err := decodeComputed(in.Computed)
-	if err != nil {
-		return nil, err
-	}
-
-	var snap domainattribute.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
-		typeDefs := i.typeDefs.WithTx(tx)
-		attrs := i.attrs.WithTx(tx)
-
-		attr, err := attrs.GetForUpdate(ctx, id)
-		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, attr.TenantID(), domainattribute.AggregateType, in.ID); err != nil {
-			return err
-		}
-		before := attr.Snapshot()
-
-		// COMPARE-AND-SWAP against the version the caller read, before any
-		// other check. A conflict means the record they are replacing is not
-		// the record they loaded, so every validation below would be judging
-		// the wrong baseline.
-		if in.Version != nil && *in.Version != before.Version {
-			return domainerrors.NewConflict(
-				"the attribute definition was modified by someone else; reload it and retry",
-				"attribute_definition_id", in.ID,
-				"expected_version", *in.Version,
-				"actual_version", before.Version)
-		}
-
-		if serr := i.assertStructuralChangeIsSafe(ctx, i.values.WithTx(tx), before, in, computed); serr != nil {
-			return serr
-		}
-		// The reverse of the formula-source guard: an attribute a formula
-		// reads cannot BECOME multi-valued, localizable or scopable, or that
-		// formula would start collapsing members and skipping scoped values
-		// with no write to the formula itself.
-		if serr := i.assertNoFormulaReadsScopedSource(ctx, typeDefs, attrs, before, in); serr != nil {
-			return serr
-		}
-
-		// A rollup names a relationship and, for an aggregate, an attribute on
-		// the entities it reaches. Both are resolved HERE, on update as well
-		// as create: a rollup edited to name a relationship that does not
-		// exist finds no counterparts, aggregates nothing and clears its
-		// value — silently, for ever.
-		if computed != nil && computed.Kind == domainattribute.ComputedRollup {
-			owner, terr := typeDefs.Get(ctx, attr.TypeDefinitionID())
-			if terr != nil {
-				return terr
-			}
-			if rerr := i.assertRollupResolves(ctx, owner, computed); rerr != nil {
-				return rerr
-			}
-		}
-
-		// A computed formula must not introduce a dependency cycle with the
-		// type's other computed attributes — enforced on update as well as
-		// create, otherwise a formula could be edited into a self-reference
-		// and wedge the recompute loop.
-		if computed != nil && computed.Kind == domainattribute.ComputedFormula {
-			refs, verr := computed.Validate()
-			if verr != nil {
-				return verr
-			}
-			td, terr := typeDefs.Get(ctx, attr.TypeDefinitionID())
-			if terr != nil {
-				return terr
-			}
-			// Lock the hierarchy root before reading the other formulas, the
-			// way Create does. Locking only the edited attribute's row let two
-			// concurrent edits — A set to "b + 1" and B set to "a + 1" — each
-			// validate against the other's pre-edit formula and both commit,
-			// so the pair formed a cycle that no write ever reported. The
-			// materializer's cyclic guard then skipped both permanently, and
-			// an operator saw two stale computed attributes with valid-looking
-			// formulas and nothing naming the cause.
-			root, rerr := apptypedef.Root(ctx, typeDefs, td)
-			if rerr != nil {
-				return rerr
-			}
-			if _, lerr := typeDefs.GetForUpdate(ctx, root.ID()); lerr != nil {
-				return lerr
-			}
-			hierarchy, herr := apptypedef.Chain(ctx, typeDefs, td)
-			if herr != nil {
-				return herr
-			}
-			descendants, derr := apptypedef.Descendants(ctx, typeDefs, td)
-			if derr != nil {
-				return derr
-			}
-			hierarchy = append(hierarchy, descendants...)
-			deps, derr := i.computedDeps(ctx, attrs, hierarchy)
-			if derr != nil {
-				return derr
-			}
-			scalarRefs, numericRefs, srerr := formulaRefKinds(computed.Formula)
-			if srerr != nil {
-				return srerr
-			}
-			if serr := assertFormulaSourcesAreScalar(ctx, attrs, hierarchy, refs, scalarRefs, numericRefs); serr != nil {
-				return serr
-			}
-			if cerr := checkFormulaCycle(attr.InternalName(), refs, deps); cerr != nil {
-				return cerr
-			}
-		}
-
-		if err := i.normalizeQuantityConstraints(ctx, attr.DataType(), in.UnitFamilyID, constraints, defaultValue); err != nil {
-			return err
-		}
-
-		evts, err := attr.Update(domainattribute.UpdateInput{
-			DisplayName:  in.DisplayName,
-			Description:  in.Description,
-			Required:     in.Required,
-			MultiValued:  in.MultiValued,
-			Unique:       in.Unique,
-			Localizable:  in.Localizable,
-			Scopable:     in.Scopable,
-			UnitFamilyID: in.UnitFamilyID,
-			DisplayUnit:  in.DisplayUnit,
-			Computed:     computed,
-			Constraints:  constraints,
-			DefaultValue: defaultValue,
-			Group:        in.Group,
-			SortOrder:    in.SortOrder,
-			HelpText:     in.HelpText,
-		}, i.now())
-		if err != nil {
-			return err
-		}
-		if err := attrs.Save(ctx, attr); err != nil {
-			return fmt.Errorf("save attribute definition: %w", err)
-		}
-
-		snap = attr.Snapshot()
-		c.CollectEvents(evts...)
-		c.RecordChange(activity.Change{
-			Entity:   domainattribute.AggregateType,
-			EntityID: attr.ID().String(),
-			Action:   activity.ActionUpdated,
-			Before:   before,
-			After:    snap,
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &snap, nil
-}
-
-// Archive soft-deletes an attribute definition.
-func (i *Interactor) Archive(ctx context.Context, rawID string) (*domainattribute.Snapshot, error) {
-	return i.transition(ctx, rawID, activity.ActionArchived)
-}
-
-// Restore reverses an Archive.
-func (i *Interactor) Restore(ctx context.Context, rawID string) (*domainattribute.Snapshot, error) {
-	return i.transition(ctx, rawID, activity.ActionRestored)
-}
-
 func (i *Interactor) transition(ctx context.Context, rawID string, action activity.Action) (*domainattribute.Snapshot, error) {
 	id, err := valueobjects.ParseAttributeDefinitionID(rawID)
 	if err != nil {
@@ -577,14 +556,15 @@ func (i *Interactor) transition(ctx context.Context, rawID string, action activi
 	}
 
 	var snap domainattribute.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		attrs := i.attrs.WithTx(tx)
 
 		attr, err := attrs.GetForUpdate(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := uow.EnsureTenant(ctx, attr.TenantID(), domainattribute.AggregateType, rawID); err != nil {
+		err = uow.EnsureTenant(ctx, attr.TenantID(), domainattribute.AggregateType, rawID)
+		if err != nil {
 			return err
 		}
 		before := attr.Snapshot()
@@ -666,120 +646,6 @@ func (i *Interactor) assertNameFreeInHierarchy(ctx context.Context, tx db.Transa
 	return nil
 }
 
-// ValidateValue dry-runs a raw JSON value against a saved attribute
-// definition: parse + type check + constraints, nothing persisted. Powers
-// the console's "try a value" tester.
-func (i *Interactor) ValidateValue(ctx context.Context, rawID string, rawValue json.RawMessage) error {
-	id, err := valueobjects.ParseAttributeDefinitionID(rawID)
-	if err != nil {
-		return domainerrors.NewValidation(err.Error())
-	}
-	def, err := i.attrs.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if err := uow.EnsureTenant(ctx, def.TenantID(), domainattribute.AggregateType, rawID); err != nil {
-		return err
-	}
-	v, err := valueobjects.ParseValue(def.DataType(), rawValue)
-	if err != nil {
-		return domainerrors.NewValidation(err.Error())
-	}
-	return def.ValidateValue(v)
-}
-
-// Get loads one attribute definition by ID.
-func (i *Interactor) Get(ctx context.Context, rawID string) (*domainattribute.Snapshot, error) {
-	id, err := valueobjects.ParseAttributeDefinitionID(rawID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-	attr, err := i.attrs.Get(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if err := uow.EnsureTenant(ctx, attr.TenantID(), domainattribute.AggregateType, rawID); err != nil {
-		return nil, err
-	}
-	snap := attr.Snapshot()
-	return &snap, nil
-}
-
-// ListByTypeDefinition returns one page of a type definition's attributes.
-func (i *Interactor) ListByTypeDefinition(ctx context.Context, rawTypeDefID string, args db.PageArgs) (*ListOutput, error) {
-	typeDefID, err := valueobjects.ParseTypeDefinitionID(rawTypeDefID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-	page, err := args.Resolve()
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-
-	td, err := i.typeDefs.Get(ctx, typeDefID)
-	if err != nil {
-		return nil, err
-	}
-	if err := uow.EnsureTenant(ctx, td.TenantID(), "type_definition", rawTypeDefID); err != nil {
-		return nil, err
-	}
-
-	items, total, err := i.attrs.ListByTypeDefinition(ctx, typeDefID, page)
-	if err != nil {
-		return nil, err
-	}
-	return newListOutput(items, page, total), nil
-}
-
-// ListInput holds filter and pagination arguments for List.
-type ListInput struct {
-	TypeDefinitionID string
-	InternalNames    []string
-	DataTypes        []string
-	IncludeArchived  bool
-	Page             db.PageArgs
-}
-
-// ListOutput is one page of attribute definitions.
-type ListOutput struct {
-	Items    []domainattribute.Snapshot
-	PageInfo db.PageInfo
-}
-
-// List returns a filtered, paginated set of attribute definitions.
-func (i *Interactor) List(ctx context.Context, in ListInput) (*ListOutput, error) {
-	page, err := in.Page.Resolve()
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-
-	filter := domainattribute.Filter{
-		TenantID:        uow.TenantFromContext(ctx),
-		InternalNames:   in.InternalNames,
-		IncludeArchived: in.IncludeArchived,
-	}
-	if in.TypeDefinitionID != "" {
-		typeDefID, err := valueobjects.ParseTypeDefinitionID(in.TypeDefinitionID)
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
-		}
-		filter.TypeDefinitionID = typeDefID
-	}
-	for _, dt := range in.DataTypes {
-		parsed, err := valueobjects.ParseDataType(dt)
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
-		}
-		filter.DataTypes = append(filter.DataTypes, parsed)
-	}
-
-	items, total, err := i.attrs.List(ctx, filter, page)
-	if err != nil {
-		return nil, err
-	}
-	return newListOutput(items, page, total), nil
-}
-
 func newListOutput(items []*domainattribute.Definition, page db.Page, total int) *ListOutput {
 	items, info := db.KeysetPage(page, items, db.KeysetTotal(page, total), func(a *domainattribute.Definition) string {
 		return db.EncodeKeyset(a.ID().String())
@@ -797,13 +663,13 @@ func newListOutput(items []*domainattribute.Definition, page db.Page, total int)
 // decodeRules parses raw constraint and default JSON.
 func decodeRules(rawConstraints, rawDefault json.RawMessage) (domainattribute.Constraints, *valueobjects.Default, error) {
 	var constraints domainattribute.Constraints
-	if len(rawConstraints) > 0 && string(rawConstraints) != "null" {
+	if len(rawConstraints) > 0 && string(rawConstraints) != jsonNull {
 		if err := json.Unmarshal(rawConstraints, &constraints); err != nil {
 			return nil, nil, domainerrors.NewValidation("invalid constraints", "error", err.Error())
 		}
 	}
 	var defaultValue *valueobjects.Default
-	if len(rawDefault) > 0 && string(rawDefault) != "null" {
+	if len(rawDefault) > 0 && string(rawDefault) != jsonNull {
 		var d valueobjects.Default
 		if err := json.Unmarshal(rawDefault, &d); err != nil {
 			return nil, nil, domainerrors.NewValidation("invalid default value", "error", err.Error())
@@ -822,14 +688,7 @@ func (i *Interactor) normalizeQuantityConstraints(ctx context.Context, dt valueo
 	if dt != valueobjects.DataTypeQuantity {
 		return nil
 	}
-	needs := def != nil && def.Static != nil
-	for _, c := range constraints {
-		switch c.Kind() {
-		case domainattribute.KindMinValue, domainattribute.KindMaxValue, domainattribute.KindOneOf:
-			needs = true
-		}
-	}
-	if !needs {
+	if !needsUnitFamily(constraints, def) {
 		return nil
 	}
 	if i.units == nil {
@@ -858,30 +717,11 @@ func (i *Interactor) normalizeQuantityConstraints(ctx context.Context, dt valueo
 		return valueobjects.NewQuantityValue(q.Magnitude, q.Unit, base)
 	}
 	for idx, c := range constraints {
-		switch cc := c.(type) {
-		case domainattribute.MinValue:
-			nv, err := rebase(cc.Min)
-			if err != nil {
-				return err
-			}
-			constraints[idx] = domainattribute.MinValue{Min: nv}
-		case domainattribute.MaxValue:
-			nv, err := rebase(cc.Max)
-			if err != nil {
-				return err
-			}
-			constraints[idx] = domainattribute.MaxValue{Max: nv}
-		case domainattribute.OneOf:
-			vals := make([]valueobjects.Value, len(cc.Values))
-			for j, v := range cc.Values {
-				nv, err := rebase(v)
-				if err != nil {
-					return err
-				}
-				vals[j] = nv
-			}
-			constraints[idx] = domainattribute.OneOf{Values: vals}
+		rebased, err := domainattribute.RebaseConstraint(c, rebase)
+		if err != nil {
+			return err
 		}
+		constraints[idx] = rebased
 	}
 	// A static default is validated against the (now base-normalised)
 	// constraints, so it must be rebased to base too.
@@ -893,6 +733,21 @@ func (i *Interactor) normalizeQuantityConstraints(ctx context.Context, dt valueo
 		def.Static = &nv
 	}
 	return nil
+}
+
+// needsUnitFamily reports whether quantity rules carry values that must be
+// rebased to the family's base unit.
+func needsUnitFamily(constraints domainattribute.Constraints, def *valueobjects.Default) bool {
+	if def != nil && def.Static != nil {
+		return true
+	}
+	for _, c := range constraints {
+		switch c.Kind() {
+		case domainattribute.KindMinValue, domainattribute.KindMaxValue, domainattribute.KindOneOf:
+			return true
+		}
+	}
+	return false
 }
 
 // computedDeps maps each computed-formula attribute in the hierarchy to the
@@ -989,9 +844,16 @@ func (i *Interactor) assertNoFormulaReadsScopedSource(
 	if err != nil {
 		return err
 	}
-	gainingMulti := !before.MultiValued && in.MultiValued
-	gainingScope := (!before.Localizable && in.Localizable) || (!before.Scopable && in.Scopable)
-	return refuseFormulaReaders(before.InternalName, deps, gainingMulti, gainingScope)
+	return refuseFormulaReaders(before.InternalName, deps, attrGain{
+		multi: !before.MultiValued && in.MultiValued,
+		scope: (!before.Localizable && in.Localizable) || (!before.Scopable && in.Scopable),
+	})
+}
+
+// attrGain is what an attribute change adds: more than one value, or a
+// locale or channel scope.
+type attrGain struct {
+	multi, scope bool
 }
 
 // refuseFormulaReaders refuses the structural change when a formula reads the
@@ -1008,19 +870,19 @@ func (i *Interactor) assertNoFormulaReadsScopedSource(
 // multi_valued and localizable in ONE request passed the guard entirely — and
 // the materializer then folded only the base-scope members, reporting a
 // subtotal as the total.
-func refuseFormulaReaders(name string, deps map[string]formulaRefs, gainingMulti, gainingScope bool) error {
+func refuseFormulaReaders(name string, deps map[string]formulaRefs, gain attrGain) error {
 	for formulaName, refs := range deps {
 		for _, ref := range refs.all {
 			if ref != name {
 				continue
 			}
-			if gainingScope {
+			if gain.scope {
 				return domainerrors.NewConflict(
 					"cannot make the attribute localizable or scopable: a computed formula reads it, "+
 						"and evaluation reads the base scope only, so the scoped values would be ignored",
 					"attribute", name, "formula", formulaName)
 			}
-			if gainingMulti && !refs.bare[ref] {
+			if gain.multi && !refs.bare[ref] {
 				continue
 			}
 			return domainerrors.NewConflict(
@@ -1067,23 +929,13 @@ func formulaRefKinds(src string) (scalar, numeric []string, err error) {
 // locales is not an aggregate anyone asked for; a schema author who wants one
 // can compute per-locale attributes explicitly.
 func assertFormulaSourcesAreScalar(ctx context.Context, attrs domainattribute.Repository,
-	hierarchy []*domaintypedef.TypeDefinition, refs, scalarRefs, numericRefs []string) error {
+	hierarchy []*domaintypedef.TypeDefinition, refs, scalarRefs, numericRefs []string,
+) error {
 	if len(refs) == 0 {
 		return nil
 	}
 	access := uow.AccessFromContext(ctx)
-	wanted := make(map[string]bool, len(refs))
-	for _, r := range refs {
-		wanted[r] = true
-	}
-	bare := make(map[string]bool, len(scalarRefs))
-	for _, r := range scalarRefs {
-		bare[r] = true
-	}
-	numeric := make(map[string]bool, len(numericRefs))
-	for _, r := range numericRefs {
-		numeric[r] = true
-	}
+	wanted, bare, numeric := nameSet(refs), nameSet(scalarRefs), nameSet(numericRefs)
 	resolved := make(map[string]bool, len(refs))
 	for _, link := range hierarchy {
 		list, err := domainattribute.ListAllForType(ctx, attrs, link.ID())
@@ -1106,23 +958,8 @@ func assertFormulaSourcesAreScalar(ctx context.Context, attrs domainattribute.Re
 			if !access.CanRead(a.InternalName()) {
 				return errUnknownFormulaSource(a.InternalName())
 			}
-			switch {
-			case a.MultiValued() && bare[a.InternalName()]:
-				return domainerrors.NewValidation(
-					"a formula cannot read a multi-valued attribute directly: a bare name must resolve to "+
-						"one value. Wrap it in an aggregate — sum, count, avg, min or max",
-					"attribute", a.InternalName())
-			case a.Localizable() || a.Scopable():
-				return domainerrors.NewValidation(
-					"a formula cannot read a localizable or scopable attribute: evaluation reads the base "+
-						"scope only, so the scoped values would be ignored",
-					"attribute", a.InternalName())
-			case numeric[a.InternalName()] && !isNumericDataType(a.DataType()):
-				return domainerrors.NewValidation(
-					"a formula can only read or fold a numeric attribute: bool, integer, float, "+
-						"decimal or quantity. "+
-						"count() folds members of any type",
-					"attribute", a.InternalName(), "data_type", a.DataType().String())
+			if err := formulaSourceShape(a, bare[a.InternalName()], numeric[a.InternalName()]); err != nil {
+				return err
 			}
 		}
 	}
@@ -1133,14 +970,56 @@ func assertFormulaSourcesAreScalar(ctx context.Context, attrs domainattribute.Re
 	// references — a formula written before its source attribute exists — are
 	// no longer available to field-restricted principals. Unrestricted
 	// principals and admins resolve to Admin access and keep them.
-	if !access.Admin {
-		for _, r := range refs {
-			if !resolved[r] {
-				return errUnknownFormulaSource(r)
-			}
+	if access.Admin {
+		return nil
+	}
+	return firstUnresolved(refs, resolved)
+}
+
+// firstUnresolved refuses the first reference that resolved to no
+// attribute.
+func firstUnresolved(refs []string, resolved map[string]bool) error {
+	for _, r := range refs {
+		if !resolved[r] {
+			return errUnknownFormulaSource(r)
 		}
 	}
 	return nil
+}
+
+// nameSet is the set of the names.
+func nameSet(names []string) map[string]bool {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		set[n] = true
+	}
+	return set
+}
+
+// formulaSourceShape refuses a source attribute whose shape a formula cannot
+// read. bare is true when the formula reads the name without an aggregate;
+// numeric is true when the formula needs a number from it.
+func formulaSourceShape(a *domainattribute.Definition, bare, numeric bool) error {
+	switch {
+	case a.MultiValued() && bare:
+		return domainerrors.NewValidation(
+			"a formula cannot read a multi-valued attribute directly: a bare name must resolve to "+
+				"one value. Wrap it in an aggregate — sum, count, avg, min or max",
+			"attribute", a.InternalName())
+	case a.Localizable() || a.Scopable():
+		return domainerrors.NewValidation(
+			"a formula cannot read a localizable or scopable attribute: evaluation reads the base "+
+				"scope only, so the scoped values would be ignored",
+			"attribute", a.InternalName())
+	case numeric && !isNumericDataType(a.DataType()):
+		return domainerrors.NewValidation(
+			"a formula can only read or fold a numeric attribute: bool, integer, float, "+
+				"decimal or quantity. "+
+				"count() folds members of any type",
+			"attribute", a.InternalName(), "data_type", a.DataType().String())
+	default:
+		return nil
+	}
 }
 
 // errUnknownFormulaSource is the ONE refusal a field-restricted principal sees
@@ -1164,9 +1043,8 @@ func errUnknownFormulaSource(name string) error {
 func isNumericDataType(dt valueobjects.DataType) bool {
 	switch dt {
 	case valueobjects.DataTypeBool, valueobjects.DataTypeInteger,
-		valueobjects.DataTypeFloat, valueobjects.DataTypeDecimal:
-		return true
-	case valueobjects.DataTypeQuantity:
+		valueobjects.DataTypeFloat, valueobjects.DataTypeDecimal,
+		valueobjects.DataTypeQuantity:
 		// A quantity evaluates as its magnitude in the family's BASE unit,
 		// which is what makes `pack_price / pack_size` a price per base unit
 		// whatever unit the pack was entered in.
@@ -1182,8 +1060,8 @@ func isNumericDataType(dt valueobjects.DataType) bool {
 
 // decodeComputed parses the optional computed-attribute spec.
 func decodeComputed(raw json.RawMessage) (*domainattribute.Computed, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
+	if len(raw) == 0 || string(raw) == jsonNull {
+		return nil, nil //nolint:nilnil // An absent spec decodes to nil: the attribute is not computed.
 	}
 	var c domainattribute.Computed
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -1198,9 +1076,7 @@ func decodeComputed(raw json.RawMessage) (*domainattribute.Computed, error) {
 // reads; the candidate (name → refs) is added before the search.
 func checkFormulaCycle(name string, refs []string, deps map[string][]string) error {
 	graph := make(map[string][]string, len(deps)+1)
-	for k, v := range deps {
-		graph[k] = v
-	}
+	maps.Copy(graph, deps)
 	graph[name] = refs
 
 	// A cycle exists iff `name` is reachable from itself following edges.
@@ -1229,7 +1105,7 @@ func checkFormulaCycle(name string, refs []string, deps map[string][]string) err
 // appendUnseenTypes appends the types not already in the list, keyed by id.
 // The chain and the root's descendant set overlap on the declaring type and
 // its ancestors' other branches.
-func appendUnseenTypes(into []*domaintypedef.TypeDefinition, more []*domaintypedef.TypeDefinition) []*domaintypedef.TypeDefinition {
+func appendUnseenTypes(into, more []*domaintypedef.TypeDefinition) []*domaintypedef.TypeDefinition {
 	seen := make(map[string]bool, len(into))
 	for _, t := range into {
 		seen[t.ID().String()] = true
@@ -1307,25 +1183,8 @@ func (i *Interactor) assertRollupResolves(
 	self := td.ID()
 	isParent := snapshot.ParentTypeID == self
 	isChild := snapshot.ChildTypeID == self
-	switch spec.Direction {
-	case "child":
-		if !isParent {
-			return refuse(domainerrors.NewValidation(
-				"a child rollup over "+spec.Relationship+" starts from its parent type, which this is not",
-				"direction", spec.Direction))
-		}
-	case "parent":
-		if !isChild {
-			return refuse(domainerrors.NewValidation(
-				"a parent rollup over "+spec.Relationship+" starts from its child type, which this is not",
-				"direction", spec.Direction))
-		}
-	default: // linked
-		if !isParent && !isChild {
-			return refuse(domainerrors.NewValidation(
-				"this type is not an endpoint of "+spec.Relationship,
-				"relationship", spec.Relationship))
-		}
+	if err := rollupSideError(spec, isParent, isChild); err != nil {
+		return refuse(err)
 	}
 
 	// count needs no target; every other aggregate reads one on the far side.
@@ -1336,6 +1195,13 @@ func (i *Interactor) assertRollupResolves(
 	if spec.Direction == "parent" || (spec.Direction == "linked" && isChild) {
 		counterpart = snapshot.ParentTypeID
 	}
+	return i.checkRollupTarget(ctx, spec, counterpart, refuse)
+}
+
+// checkRollupTarget proves the rollup's target exists on the counterpart
+// type, is readable to the caller and can be aggregated. refuse decides how
+// a refusal is reported to the caller.
+func (i *Interactor) checkRollupTarget(ctx context.Context, spec *domainattribute.Rollup, counterpart valueobjects.TypeDefinitionID, refuse func(error) error) error {
 	target, err := i.attrs.GetByInternalName(ctx, counterpart, spec.Target)
 	if err != nil && !domainerrors.IsNotFound(err) {
 		return err
@@ -1358,7 +1224,7 @@ func (i *Interactor) assertRollupResolves(
 	// Refused with the SAME error as an unresolved rollup, and before the
 	// shape check below, so neither the outcome nor its metadata confirms the
 	// attribute exists. CanRead is always true for an admin.
-	if !access.CanRead(spec.Target) {
+	if !uow.AccessFromContext(ctx).CanRead(spec.Target) {
 		return refuse(domainerrors.NewValidation(
 			"rollup target "+spec.Target+" does not exist on the type "+spec.Relationship+" reaches",
 			"target", spec.Target))
@@ -1367,6 +1233,35 @@ func (i *Interactor) assertRollupResolves(
 		return refuse(domainerrors.NewValidation(
 			"rollup target "+spec.Target+" is not numeric, so it cannot be aggregated",
 			"target", spec.Target))
+	}
+	return nil
+}
+
+// rollupSideError refuses a rollup direction that cannot start from this
+// type. isParent and isChild say which endpoints of the relationship the
+// type is.
+//
+//nolint:revive // flag-parameter: isParent and isChild are facts about the type, not control switches.
+func rollupSideError(spec *domainattribute.Rollup, isParent, isChild bool) error {
+	switch spec.Direction {
+	case "child":
+		if !isParent {
+			return domainerrors.NewValidation(
+				"a child rollup over "+spec.Relationship+" starts from its parent type, which this is not",
+				"direction", spec.Direction)
+		}
+	case "parent":
+		if !isChild {
+			return domainerrors.NewValidation(
+				"a parent rollup over "+spec.Relationship+" starts from its child type, which this is not",
+				"direction", spec.Direction)
+		}
+	default: // linked
+		if !isParent && !isChild {
+			return domainerrors.NewValidation(
+				"this type is not an endpoint of "+spec.Relationship,
+				"relationship", spec.Relationship)
+		}
 	}
 	return nil
 }
@@ -1389,4 +1284,232 @@ func isAggregatable(dt valueobjects.DataType) bool {
 	default:
 		return false
 	}
+}
+
+// lockHierarchy locks the hierarchy root and returns the whole hierarchy of
+// td: its chain, then every type below the root.
+//
+// Locking the root makes concurrent attribute creates on different levels of
+// one hierarchy serialize. The caller then enforces no-shadowing across the
+// whole tree (see docs/design/type-inheritance.md).
+//
+// The uniqueness namespace is the WHOLE hierarchy, not just this type's chain
+// and its own descendants. The FQL binder flattens the queried root's chain
+// and every descendant into one name→attribute map, so two sibling subtypes
+// declaring the same internal name gave the binder a collision it resolved
+// by list order — the last one listed won, silently, and which one that was
+// could change with an unrelated edit. Walking down from the root covers
+// siblings, cousins and everything else the binder will flatten together.
+func (i *Interactor) lockHierarchy(ctx context.Context, typeDefs domaintypedef.Repository, td *domaintypedef.TypeDefinition) ([]*domaintypedef.TypeDefinition, error) {
+	root, err := apptypedef.Root(ctx, typeDefs, td)
+	if err != nil {
+		return nil, err
+	}
+	if !root.ID().Equals(td.ID()) {
+		if _, lerr := typeDefs.GetForUpdate(ctx, root.ID()); lerr != nil {
+			return nil, lerr
+		}
+	}
+	hierarchy, err := apptypedef.Chain(ctx, typeDefs, td)
+	if err != nil {
+		return nil, err
+	}
+	descendants, err := apptypedef.Descendants(ctx, typeDefs, root)
+	if err != nil {
+		return nil, err
+	}
+	return appendUnseenTypes(hierarchy, descendants), nil
+}
+
+// checkNewComputed validates a new attribute's computed definition.
+//
+// A rollup names a relationship and, for an aggregate, an attribute on the
+// entities it reaches. Both are resolved HERE.
+//
+// A rollup naming a relationship that does not exist finds no counterparts,
+// aggregates nothing and clears its value — silently, for ever. That is the
+// exact failure the feature was withheld for a release to avoid, so a typo
+// is a validation error at definition time instead.
+//
+// A computed formula must not create a dependency cycle with the type's
+// other computed attributes.
+func (i *Interactor) checkNewComputed(ctx context.Context, attrs domainattribute.Repository, td *domaintypedef.TypeDefinition, hierarchy []*domaintypedef.TypeDefinition, name string, computed *domainattribute.Computed) error {
+	if computed == nil {
+		return nil
+	}
+	switch computed.Kind {
+	case domainattribute.ComputedRollup:
+		return i.assertRollupResolves(ctx, td, computed)
+	case domainattribute.ComputedFormula:
+		return i.validateFormula(ctx, attrs, hierarchy, name, computed)
+	default:
+		return nil
+	}
+}
+
+// checkEditedComputed validates an edited attribute's computed definition.
+//
+// A rollup names a relationship and, for an aggregate, an attribute on the
+// entities it reaches. Both are resolved HERE, on update as well as create:
+// a rollup edited to name a relationship that does not exist finds no
+// counterparts, aggregates nothing and clears its value — silently, for
+// ever.
+//
+// A computed formula must not introduce a dependency cycle with the type's
+// other computed attributes — enforced on update as well as create, otherwise
+// a formula could be edited into a self-reference and wedge the recompute
+// loop.
+func (i *Interactor) checkEditedComputed(ctx context.Context, typeDefs domaintypedef.Repository, attrs domainattribute.Repository, attr *domainattribute.Definition, computed *domainattribute.Computed) error {
+	if computed == nil {
+		return nil
+	}
+	switch computed.Kind {
+	case domainattribute.ComputedRollup:
+		owner, err := typeDefs.Get(ctx, attr.TypeDefinitionID())
+		if err != nil {
+			return err
+		}
+		return i.assertRollupResolves(ctx, owner, computed)
+	case domainattribute.ComputedFormula:
+		hierarchy, err := i.lockFormulaScope(ctx, typeDefs, attr.TypeDefinitionID())
+		if err != nil {
+			return err
+		}
+		return i.validateFormula(ctx, attrs, hierarchy, attr.InternalName(), computed)
+	default:
+		return nil
+	}
+}
+
+// lockFormulaScope locks the hierarchy root and returns the types whose
+// formulas an edited formula on typeID can meet: its chain and its
+// descendants.
+//
+// Lock the hierarchy root before reading the other formulas, the way Create
+// does. Locking only the edited attribute's row let two concurrent edits — A
+// set to "b + 1" and B set to "a + 1" — each validate against the other's
+// pre-edit formula and both commit, so the pair formed a cycle that no write
+// ever reported. The materializer's cyclic guard then skipped both
+// permanently, and an operator saw two stale computed attributes with
+// valid-looking formulas and nothing naming the cause.
+func (i *Interactor) lockFormulaScope(ctx context.Context, typeDefs domaintypedef.Repository, typeID valueobjects.TypeDefinitionID) ([]*domaintypedef.TypeDefinition, error) {
+	td, err := typeDefs.Get(ctx, typeID)
+	if err != nil {
+		return nil, err
+	}
+	root, err := apptypedef.Root(ctx, typeDefs, td)
+	if err != nil {
+		return nil, err
+	}
+	if _, lerr := typeDefs.GetForUpdate(ctx, root.ID()); lerr != nil {
+		return nil, lerr
+	}
+	hierarchy, err := apptypedef.Chain(ctx, typeDefs, td)
+	if err != nil {
+		return nil, err
+	}
+	descendants, err := apptypedef.Descendants(ctx, typeDefs, td)
+	if err != nil {
+		return nil, err
+	}
+	return append(hierarchy, descendants...), nil
+}
+
+// validateFormula checks a formula's syntax, that it forms no cycle with the
+// other formulas of the hierarchy, and that it reads only scalar sources.
+func (i *Interactor) validateFormula(ctx context.Context, attrs domainattribute.Repository, hierarchy []*domaintypedef.TypeDefinition, name string, computed *domainattribute.Computed) error {
+	refs, err := computed.Validate()
+	if err != nil {
+		return err
+	}
+	deps, err := i.computedDeps(ctx, attrs, hierarchy)
+	if err != nil {
+		return err
+	}
+	if cerr := checkFormulaCycle(name, refs, deps); cerr != nil {
+		return cerr
+	}
+	scalarRefs, numericRefs, err := formulaRefKinds(computed.Formula)
+	if err != nil {
+		return err
+	}
+	return assertFormulaSourcesAreScalar(ctx, attrs, hierarchy, refs, scalarRefs, numericRefs)
+}
+
+// refuseGainForReaders refuses a new attribute that a formula already reads
+// by name when the attribute is multi-valued, localizable or scopable.
+//
+// The reverse guard runs on CREATE too. It used to run on update only, so a
+// schema author could write `total = line_total * 2` before line_total
+// existed — accepted, because the reference is unresolved — and then create
+// line_total as multi-valued or localizable. A bare name needs exactly one
+// base-scope value, so the formula was permanently undefined: an attribute
+// the schema advertises that never holds a value, with no error at any point.
+func (i *Interactor) refuseGainForReaders(ctx context.Context, attrs domainattribute.Repository, hierarchy []*domaintypedef.TypeDefinition, in CreateInput) error {
+	if !in.MultiValued && !in.Localizable && !in.Scopable {
+		return nil
+	}
+	deps, err := i.computedRefs(ctx, attrs, hierarchy)
+	if err != nil {
+		return err
+	}
+	return refuseFormulaReaders(in.InternalName, deps,
+		attrGain{multi: in.MultiValued, scope: in.Localizable || in.Scopable})
+}
+
+// checkNameFree refuses an internal name already declared anywhere in the
+// hierarchy.
+func checkNameFree(ctx context.Context, attrs domainattribute.Repository, hierarchy []*domaintypedef.TypeDefinition, td *domaintypedef.TypeDefinition, name string) error {
+	for _, link := range hierarchy {
+		existing, err := attrs.GetByInternalName(ctx, link.ID(), name)
+		if err != nil && !domainerrors.IsNotFound(err) {
+			return fmt.Errorf("check internal name: %w", err)
+		}
+		if existing == nil {
+			continue
+		}
+		if link.ID().Equals(td.ID()) {
+			return domainerrors.NewConflict("internal name already in use", "internal_name", name)
+		}
+		return domainerrors.NewConflict(
+			"internal name is already declared elsewhere in the type hierarchy; "+
+				"one name means one attribute across the whole tree, because a query "+
+				"over the root flattens it into a single namespace",
+			"internal_name", name, "declared_in", link.InternalName())
+	}
+	return nil
+}
+
+// checkTypeCapacity caps attributes per type. Every effective-schema walk
+// resolves a type's attributes in one read; without a cap, a type could hold
+// more than the walk returns and the tail became invisible to validation,
+// FQL, import/export, cycle detection and completeness while remaining
+// writable through its own endpoint.
+func checkTypeCapacity(ctx context.Context, attrs domainattribute.Repository, typeDefID valueobjects.TypeDefinitionID) error {
+	_, total, err := attrs.ListByTypeDefinition(ctx, typeDefID, db.Page{Limit: 1, WantTotal: true})
+	if err != nil {
+		return fmt.Errorf("count type attributes: %w", err)
+	}
+	if total >= domainattribute.MaxPerType {
+		return domainerrors.NewValidation(
+			"type already declares the maximum number of attributes",
+			"type_definition_id", typeDefID.String(),
+			"attributes", total, "limit", domainattribute.MaxPerType)
+	}
+	return nil
+}
+
+// checkVersion is the COMPARE-AND-SWAP against the version the caller read,
+// before any other check. A conflict means the record they are replacing is
+// not the record they loaded, so every validation after it would be judging
+// the wrong baseline.
+func checkVersion(in UpdateInput, before domainattribute.Snapshot) error {
+	if in.Version == nil || *in.Version == before.Version {
+		return nil
+	}
+	return domainerrors.NewConflict(
+		"the attribute definition was modified by someone else; reload it and retry",
+		"attribute_definition_id", in.ID,
+		"expected_version", *in.Version,
+		"actual_version", before.Version)
 }

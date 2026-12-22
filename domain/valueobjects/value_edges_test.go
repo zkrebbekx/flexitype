@@ -203,13 +203,13 @@ func TestParseValueEdges(t *testing.T) {
 				So(floatErr.Error(), ShouldContainSubstring, "quoted string")
 			})
 
-			Convey("And decimal still accepts its string form, for exact precision", func() {
+			Convey("Then decimal still accepts its string form, for exact precision", func() {
 				d, err := ParseValue(DataTypeDecimal, json.RawMessage(`"12.50"`))
 				So(err, ShouldBeNil)
 				So(d.String(), ShouldEqual, "12.50")
 			})
 
-			Convey("And a quoted non-number is still rejected", func() {
+			Convey("Then a quoted non-number is still rejected", func() {
 				_, err := ParseValue(DataTypeInteger, json.RawMessage(`"five"`))
 				So(err, ShouldNotBeNil)
 			})

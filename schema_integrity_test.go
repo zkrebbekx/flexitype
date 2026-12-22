@@ -42,7 +42,7 @@ func TestStructuralFlagFlips(t *testing.T) {
 			return a.ID.String()
 		}
 		set := func(attrID, entity, v string, scope appvalue.SetInput) error {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			scope.AttributeDefinitionID = attrID
 			scope.EntityID = entity
 			scope.TypeDefinitionID = product.ID.String()
@@ -99,7 +99,7 @@ func TestStructuralFlagFlips(t *testing.T) {
 
 		Convey("When an attribute already holds written values", func() {
 			total := attr(appattribute.CreateInput{InternalName: "total", DataType: "integer"})
-			raw, _ := json.Marshal(5)
+			raw := mustJSON(5)
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: total, EntityID: "p1",
 				TypeDefinitionID: product.ID.String(), Value: raw,
@@ -203,7 +203,7 @@ func TestArchivedTypeRefusesWrites(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		write := func(entity string) error {
-			raw, _ := json.Marshal("ABC")
+			raw := mustJSON("ABC")
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: sku.ID.String(), EntityID: entity,
 				TypeDefinitionID: product.ID.String(), Value: raw,
@@ -230,6 +230,65 @@ func TestArchivedTypeRefusesWrites(t *testing.T) {
 
 			Convey("Then writes are accepted again", func() {
 				So(write("p2"), ShouldBeNil)
+			})
+		})
+	})
+}
+
+// TestArchivedTypeAdmitsMaterializerWrites covers the materializer exemption
+// from the archived-type write guard.
+//
+// The guard read the resolved internal flag before the write resolved it, so
+// the flag was always false there. A materializer write of a derived value
+// under an archived type was then refused, and the stale computed value that
+// the archive is meant to retire stayed in place.
+func TestArchivedTypeAdmitsMaterializerWrites(t *testing.T) {
+	Convey("Given an archived type with a computed attribute", t, func() {
+		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
+		svc := flexitype.NewInMemory()
+		ia := svc.Interactors(ctx)
+
+		product, err := ia.TypeDefinitions().Create(ctx, apptypedef.CreateInput{
+			InternalName: "product", DisplayName: "Product",
+		})
+		So(err, ShouldBeNil)
+		price, err := ia.Attributes().Create(ctx, appattribute.CreateInput{
+			TypeDefinitionID: product.ID.String(), InternalName: "price",
+			DisplayName: "Price", DataType: "float",
+		})
+		So(err, ShouldBeNil)
+		doubled, err := ia.Attributes().Create(ctx, appattribute.CreateInput{
+			TypeDefinitionID: product.ID.String(), InternalName: "doubled",
+			DisplayName: "Doubled", DataType: "float",
+			Computed: json.RawMessage(`{"kind":"formula","formula":"price * 2"}`),
+		})
+		So(err, ShouldBeNil)
+
+		_, err = ia.TypeDefinitions().Archive(ctx, product.ID.String())
+		So(err, ShouldBeNil)
+
+		write := func(attr string) error {
+			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
+				AttributeDefinitionID: attr, EntityID: "p1",
+				TypeDefinitionID: product.ID.String(), Value: mustJSON(4.0),
+				Internal: true,
+			})
+			return serr
+		}
+
+		Convey("When the materializer writes the derived value", func() {
+			err := write(doubled.ID.String())
+
+			Convey("Then the write is accepted", func() {
+				So(err, ShouldBeNil)
+			})
+		})
+
+		Convey("When a caller sets Internal on an ordinary attribute", func() {
+			err := write(price.ID.String())
+
+			Convey("Then the archived guard still refuses it", func() {
+				So(domainerrors.IsArchived(err), ShouldBeTrue)
 			})
 		})
 	})

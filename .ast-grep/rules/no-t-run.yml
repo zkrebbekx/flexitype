@@ -1,0 +1,12 @@
+id: no-t-run
+language: go
+severity: error
+message: Use a nested Convey block, not t.Run.
+note: Sub-benchmarks (b.Run) are allowed.
+files:
+  - "**/*_test.go"
+ignores:
+  # The client module is a stdlib-only SDK, so its tests use t.Run, not goconvey.
+  - "client/**"
+rule:
+  pattern: $T.Run($NAME, func($P *testing.T) { $$$ })

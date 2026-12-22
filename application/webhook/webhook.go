@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,12 +64,7 @@ func (s Subscription) Matches(eventType string) bool {
 	if len(s.EventTypes) == 0 {
 		return true
 	}
-	for _, t := range s.EventTypes {
-		if t == eventType {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.EventTypes, eventType)
 }
 
 // URLPolicy governs which subscription URLs are accepted. The zero value
@@ -89,24 +85,32 @@ func (s Subscription) Validate(policy URLPolicy) error {
 	if err != nil || u.Host == "" {
 		return domainerrors.NewValidation("subscription url must be an absolute URL")
 	}
+	if err := policy.checkTarget(u); err != nil {
+		return err
+	}
+	if slices.Contains(s.EventTypes, "") {
+		return domainerrors.NewValidation("event_types must not contain empty entries")
+	}
+	return nil
+}
+
+// checkTarget applies the URL policy to a subscription's target. A policy
+// that allows private hosts accepts http and https; otherwise the target
+// must be https on a host that is not literally private.
+func (policy URLPolicy) checkTarget(u *url.URL) error {
 	if policy.AllowPrivate {
 		if u.Scheme != "https" && u.Scheme != "http" {
 			return domainerrors.NewValidation("subscription url must be http or https")
 		}
-	} else {
-		if u.Scheme != "https" {
-			return domainerrors.NewValidation("subscription url must be https")
-		}
-		if host := hostOnly(u.Host); isLiteralPrivateHost(host) {
-			return domainerrors.NewValidation(
-				"subscription url must target a public host; private, loopback and link-local addresses are not allowed",
-				"host", host)
-		}
+		return nil
 	}
-	for _, t := range s.EventTypes {
-		if t == "" {
-			return domainerrors.NewValidation("event_types must not contain empty entries")
-		}
+	if u.Scheme != "https" {
+		return domainerrors.NewValidation("subscription url must be https")
+	}
+	if host := hostOnly(u.Host); isLiteralPrivateHost(host) {
+		return domainerrors.NewValidation(
+			"subscription url must target a public host; private, loopback and link-local addresses are not allowed",
+			"host", host)
 	}
 	return nil
 }
@@ -170,6 +174,7 @@ type Delivery struct {
 // needed to POST without further reads.
 type ClaimedDelivery struct {
 	Delivery
+
 	Envelope events.Envelope
 	// Endpoint is the subscription's URL/secret snapshot at claim time.
 	URL    string

@@ -16,10 +16,9 @@ import (
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // These suites drive the schema read ports — type definitions, attribute
@@ -32,15 +31,12 @@ import (
 func seedTypeDefinitionFull(pool *sqlx.DB, tenant, name string, archived bool) ulid.ID {
 	id := ulid.New()
 	now := time.Now().UTC()
-	var archivedAt any
-	if archived {
-		archivedAt = now
-	}
 	pool.MustExec(
 		`INSERT INTO flexitype_type_definition
 		   (id, tenant_id, internal_name, display_name, description, version, created_at, updated_at, archived_at)
-		 VALUES ($1, $2, $3, $3, '', 1, $4, $4, $5)`,
-		id.String(), tenant, name, now, archivedAt)
+		 VALUES ($1, $2, $3, $3, '', 1, $4, $4,
+		         CASE WHEN $5::boolean THEN $4::timestamptz END)`,
+		id.String(), tenant, name, now, archived)
 	return id
 }
 
@@ -49,16 +45,13 @@ func seedTypeDefinitionFull(pool *sqlx.DB, tenant, name string, archived bool) u
 func seedAttributeDefinitionFull(pool *sqlx.DB, tenant string, typeID ulid.ID, name, dataType string, archived bool) ulid.ID {
 	id := ulid.New()
 	now := time.Now().UTC()
-	var archivedAt any
-	if archived {
-		archivedAt = now
-	}
 	pool.MustExec(
 		`INSERT INTO flexitype_attribute_definition
 		   (id, tenant_id, type_definition_id, internal_name, display_name, data_type,
 		    required, multi_valued, is_unique, constraints, version, created_at, updated_at, archived_at)
-		 VALUES ($1, $2, $3, $4, $4, $5, FALSE, FALSE, FALSE, '[]'::jsonb, 1, $6, $6, $7)`,
-		id.String(), tenant, typeID.String(), name, dataType, now, archivedAt)
+		 VALUES ($1, $2, $3, $4, $4, $5, FALSE, FALSE, FALSE, '[]'::jsonb, 1, $6, $6,
+		         CASE WHEN $7::boolean THEN $6::timestamptz END)`,
+		id.String(), tenant, typeID.String(), name, dataType, now, archived)
 	return id
 }
 
@@ -66,16 +59,13 @@ func seedAttributeDefinitionFull(pool *sqlx.DB, tenant string, typeID ulid.ID, n
 func seedTextValue(pool *sqlx.DB, tenant string, typeID, attrID ulid.ID, entityID, text string, archived bool) ulid.ID {
 	id := ulid.New()
 	now := time.Now().UTC()
-	var archivedAt any
-	if archived {
-		archivedAt = now
-	}
 	pool.MustExec(
 		`INSERT INTO flexitype_attribute_value
 		   (id, tenant_id, type_definition_id, attribute_definition_id, entity_id,
 		    data_type, value_text, definition_version, created_at, updated_at, archived_at)
-		 VALUES ($1, $2, $3, $4, $5, 'string', $6, 1, $7, $7, $8)`,
-		id.String(), tenant, typeID.String(), attrID.String(), entityID, text, now, archivedAt)
+		 VALUES ($1, $2, $3, $4, $5, 'string', $6, 1, $7, $7,
+		         CASE WHEN $8::boolean THEN $7::timestamptz END)`,
+		id.String(), tenant, typeID.String(), attrID.String(), entityID, text, now, archived)
 	return id
 }
 
@@ -356,7 +346,7 @@ func TestAttributeValueRepositoryListIntegration(t *testing.T) {
 		otherAttr := seedAttributeDefinitionFull(pool, "other", otherType, "colour", "string", false)
 		foreign := seedTextValue(pool, "other", otherType, otherAttr, "entity-9", "black", false)
 
-		repo := postgres.NewAttributeValueRepository(pool).(appctx.ValueReader)
+		repo := as[appctx.ValueReader](postgres.NewAttributeValueRepository(pool))
 
 		Convey("When a tenant's values are listed with a total", func() {
 			got, total, err := repo.List(ctx,
@@ -460,13 +450,13 @@ func TestAttributeValueRepositoryListIntegration(t *testing.T) {
 		})
 
 		Convey("When the list is paged with a keyset cursor", func() {
-			first, _, err := postgres.NewAttributeValueRepository(pool).(appctx.ValueReader).List(ctx,
+			first, _, err := as[appctx.ValueReader](postgres.NewAttributeValueRepository(pool)).List(ctx,
 				domainvalue.Filter{TenantID: "default"}, db.Page{Limit: 2})
 			So(err, ShouldBeNil)
 			// FetchLimit is Limit+1, so a limit of 2 fetches 3 rows.
 			So(first, ShouldHaveLength, 3)
 			cursor := db.EncodeKeyset(first[1].Snapshot().ID.String())
-			second, _, err := postgres.NewAttributeValueRepository(pool).(appctx.ValueReader).List(ctx,
+			second, _, err := as[appctx.ValueReader](postgres.NewAttributeValueRepository(pool)).List(ctx,
 				domainvalue.Filter{TenantID: "default"}, db.Page{Limit: 20, Cursor: cursor})
 
 			Convey("Then the second page continues strictly after the cursor with no overlap", func() {
@@ -486,7 +476,7 @@ func TestAttributeValueRepositoryListIntegration(t *testing.T) {
 			So(transactor.InTransaction(ctx, func(tx db.Transactor) error {
 				// Reads bound to the unit of work go through the aggregate
 				// repository's ValueReader view, so they see uncommitted writes.
-				reader := aggregate.WithTx(tx).(appctx.ValueReader)
+				reader := as[appctx.ValueReader](aggregate.WithTx(tx))
 				var err error
 				got, total, err = reader.List(ctx,
 					domainvalue.Filter{TenantID: "default"}, db.Page{Limit: 20, WantTotal: true})
@@ -537,7 +527,7 @@ func TestAttributeValueRepositoryListIntegration(t *testing.T) {
 	Convey("Given a closed pool", t, func() {
 		closed := openIntegrationDB(t)
 		So(closed.Close(), ShouldBeNil)
-		broken := postgres.NewAttributeValueRepository(closed).(appctx.ValueReader)
+		broken := as[appctx.ValueReader](postgres.NewAttributeValueRepository(closed))
 
 		Convey("When each direct read path runs", func() {
 			_, _, listErr := broken.List(ctx,

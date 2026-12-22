@@ -69,7 +69,7 @@ func TestComputedFormulaCannotReadRestrictedSource(t *testing.T) {
 				So(err.Error(), ShouldNotContainSubstring, "restricted")
 			})
 
-			Convey("And the refusal matches an unresolved reference exactly, name aside", func() {
+			Convey("Then the refusal matches an unresolved reference exactly, name aside", func() {
 				unknownErr := formula(restricted, "leak2", "no_such_attribute * 1")
 				So(domainerrors.CodeOf(unknownErr), ShouldEqual, domainerrors.CodeValidation)
 				normalize := func(e error, name string) string {
@@ -136,7 +136,7 @@ func TestComputedFormulaCannotReadRestrictedSource(t *testing.T) {
 
 // jsonQuote JSON-quotes a formula for embedding in a computed spec literal.
 func jsonQuote(s string) string {
-	b, _ := json.Marshal(s)
+	b := mustJSON(s)
 	return string(b)
 }
 
@@ -220,7 +220,7 @@ func TestComputedMaterializationIgnoresWriterACL(t *testing.T) {
 				So(score, ShouldEqual, "20")
 			})
 
-			Convey("And the writer still cannot read the restricted input itself", func() {
+			Convey("Then the writer still cannot read the restricted input itself", func() {
 				_, visible := readAs(writer, "cost")
 				So(visible, ShouldBeFalse)
 				_, tagsVisible := readAs(writer, "tags")

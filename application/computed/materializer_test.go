@@ -157,7 +157,7 @@ func TestMaterializerHandleBatchCoalescing(t *testing.T) {
 			// reaching the assertions at all proves the batch collapsed to the
 			// one (unparseable-tenant) key that fails before the factory is used.
 			envs := []events.Envelope{}
-			for i := 0; i < 10; i++ {
+			for range 10 {
 				envs = append(envs, valueEnv("BAD TENANT!", "t1", "e1", "a1"))
 			}
 			err := m.HandleBatch(context.Background(), envs)

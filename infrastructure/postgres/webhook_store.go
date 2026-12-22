@@ -101,12 +101,14 @@ func (s *subscriptionStore) GetByName(ctx context.Context, tenant valueobjects.T
 
 func (s *subscriptionStore) List(ctx context.Context, tenant valueobjects.TenantID) ([]webhook.Subscription, error) {
 	var rows []subscriptionRow
-	if err := s.q.SelectContext(ctx, &rows, bind(`SELECT `+subscriptionCols+`
-	 FROM flexitype_webhook_subscription WHERE tenant_id = ? ORDER BY name`), tenant.String()); err != nil {
+	err := s.q.SelectContext(ctx, &rows, bind(`SELECT `+subscriptionCols+`
+	 FROM flexitype_webhook_subscription WHERE tenant_id = ? ORDER BY name`), tenant.String())
+	if err != nil {
 		return nil, fmt.Errorf("list subscriptions: %w", err)
 	}
 	out := make([]webhook.Subscription, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, r.toSubscription())
 	}
 	return out, nil
@@ -114,12 +116,14 @@ func (s *subscriptionStore) List(ctx context.Context, tenant valueobjects.Tenant
 
 func (s *subscriptionStore) ListActive(ctx context.Context) ([]webhook.Subscription, error) {
 	var rows []subscriptionRow
-	if err := s.q.SelectContext(ctx, &rows, bind(`SELECT `+subscriptionCols+`
-	 FROM flexitype_webhook_subscription WHERE active ORDER BY id`)); err != nil {
+	err := s.q.SelectContext(ctx, &rows, bind(`SELECT `+subscriptionCols+`
+	 FROM flexitype_webhook_subscription WHERE active ORDER BY id`))
+	if err != nil {
 		return nil, fmt.Errorf("list active subscriptions: %w", err)
 	}
 	out := make([]webhook.Subscription, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, r.toSubscription())
 	}
 	return out, nil
@@ -158,9 +162,10 @@ func (s *subscriptionStore) Update(ctx context.Context, sub webhook.Subscription
 }
 
 func (s *subscriptionStore) Delete(ctx context.Context, tenant valueobjects.TenantID, id ulid.ID) error {
-	if _, err := s.q.ExecContext(ctx, bind(
+	_, err := s.q.ExecContext(ctx, bind(
 		`DELETE FROM flexitype_webhook_subscription WHERE tenant_id = ? AND id = ?`),
-		tenant.String(), id); err != nil {
+		tenant.String(), id)
+	if err != nil {
 		return fmt.Errorf("delete subscription: %w", err)
 	}
 	return nil
@@ -258,6 +263,7 @@ func (s *deliveryStore) ClaimDue(ctx context.Context, limit int, leaseFor time.D
 
 	var rows []struct {
 		deliveryRow
+
 		Payload       string    `db:"payload"`
 		Actor         string    `db:"actor"`
 		AggregateType string    `db:"aggregate_type"`
@@ -272,7 +278,7 @@ func (s *deliveryStore) ClaimDue(ctx context.Context, limit int, leaseFor time.D
 		Secret           string         `db:"secret"`
 		LeaseExpiresAt   time.Time      `db:"lease_expires_at"`
 	}
-	if err := s.q.SelectContext(ctx, &rows, bind(`SELECT
+	err = s.q.SelectContext(ctx, &rows, bind(`SELECT
 	    d.id, d.subscription_id, d.envelope_id, d.tenant_id, d.event_type, d.feed_seq, d.status,
 	    d.attempts, d.next_attempt_at, d.last_error, d.response_code, d.created_at, d.updated_at,
 	    o.payload::text AS payload, o.actor, o.aggregate_type, o.aggregate_id, o.occurred_at, o.recorded_at,
@@ -282,12 +288,14 @@ func (s *deliveryStore) ClaimDue(ctx context.Context, limit int, leaseFor time.D
 	 JOIN flexitype_event_outbox o ON o.id = d.envelope_id
 	 JOIN flexitype_webhook_subscription s ON s.id = d.subscription_id
 	 WHERE d.id = ANY(?)
-	 ORDER BY d.feed_seq`), pq.Array(ids)); err != nil {
+	 ORDER BY d.feed_seq`), pq.Array(ids))
+	if err != nil {
 		return nil, fmt.Errorf("load claimed deliveries: %w", err)
 	}
 
 	out := make([]webhook.ClaimedDelivery, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, webhook.ClaimedDelivery{
 			Delivery: r.toDelivery(),
 			Envelope: events.Envelope{
@@ -366,7 +374,7 @@ func (s *deliveryStore) ReleaseExpired(ctx context.Context, now time.Time) (int,
 }
 
 func (s *deliveryStore) List(ctx context.Context, filter webhook.DeliveryFilter, page db.Page) ([]webhook.Delivery, int, error) {
-	where := "tenant_id = ?"
+	where := tenantFilter
 	args := []any{filter.TenantID.String()}
 	if !filter.SubscriptionID.IsZero() {
 		where += " AND subscription_id = ?"
@@ -396,13 +404,15 @@ func (s *deliveryStore) List(ctx context.Context, filter webhook.DeliveryFilter,
 	}
 
 	out := make([]webhook.Delivery, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, r.toDelivery())
 	}
 	total := 0
 	if page.WantTotal {
-		if err := s.q.GetContext(ctx, &total, bind(
-			`SELECT count(*) FROM flexitype_webhook_delivery WHERE `+filterClause), filterArgs...); err != nil {
+		err := s.q.GetContext(ctx, &total, bind(
+			`SELECT count(*) FROM flexitype_webhook_delivery WHERE `+filterClause), filterArgs...)
+		if err != nil {
 			return nil, 0, fmt.Errorf("count deliveries: %w", err)
 		}
 	}
@@ -446,7 +456,7 @@ const (
 // fresh retry budget, so an endpoint that was down for a day does not exhaust
 // its attempts again on the first failure after recovery.
 func (s *deliveryStore) RedeliverMatching(ctx context.Context, filter webhook.DeliveryFilter, now time.Time) (int, error) {
-	where := []string{"tenant_id = ?", "status = ?"}
+	where := []string{tenantFilter, "status = ?"}
 	args := []any{filter.TenantID.String(), webhook.StatusDead}
 	if !filter.SubscriptionID.IsZero() {
 		where = append(where, "subscription_id = ?")
@@ -484,7 +494,7 @@ func (s *deliveryStore) RedeliverMatching(ctx context.Context, filter webhook.De
 		if int(n) < redeliverBatch {
 			break
 		}
-		if err := ctx.Err(); err != nil {
+		if done(ctx) {
 			return total, nil
 		}
 	}

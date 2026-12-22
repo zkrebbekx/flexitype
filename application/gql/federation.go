@@ -1,8 +1,9 @@
 package gql
 
 import (
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/graphql-go/graphql"
@@ -11,6 +12,11 @@ import (
 	"github.com/zkrebbekx/flexitype/application"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errNoInteractorsOnContext = errors.New("no interactors on context")
 )
 
 // Federation turns the endpoint into an Apollo-Federation-compatible subgraph.
@@ -54,7 +60,7 @@ func federationSDL(metas map[string]typeMeta) string {
 	for name := range metas {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	var b strings.Builder
 	b.WriteString("type PageInfo {\n")
@@ -108,6 +114,7 @@ func sdlType(am attrMeta) string {
 		base = "Int"
 	case valueobjects.DataTypeFloat:
 		base = "Float"
+	case valueobjects.DataTypeString, valueobjects.DataTypeText, valueobjects.DataTypeDecimal, valueobjects.DataTypeDate, valueobjects.DataTypeTime, valueobjects.DataTypeDateTime, valueobjects.DataTypeEnum, valueobjects.DataTypeURL, valueobjects.DataTypeEmail, valueobjects.DataTypeJSON, valueobjects.DataTypeMedia, valueobjects.DataTypeQuantity:
 	}
 	if am.multi {
 		return "[" + base + "]"
@@ -120,19 +127,21 @@ func sortedKeys[V any](m map[string]V) []string {
 	for k := range m {
 		out = append(out, k)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
-// anyScalar is federation's `_Any`: an untyped map carrying at least
+// newAnyScalar builds federation's `_Any`: an untyped map carrying at least
 // `__typename` and the key fields.
-var anyScalar = graphql.NewScalar(graphql.ScalarConfig{
-	Name:         "_Any",
-	Description:  "An entity representation: __typename plus the key fields.",
-	Serialize:    func(v any) any { return v },
-	ParseValue:   func(v any) any { return v },
-	ParseLiteral: parseAnyLiteral,
-})
+func newAnyScalar() *graphql.Scalar {
+	return graphql.NewScalar(graphql.ScalarConfig{
+		Name:         "_Any",
+		Description:  "An entity representation: __typename plus the key fields.",
+		Serialize:    func(v any) any { return v },
+		ParseValue:   func(v any) any { return v },
+		ParseLiteral: parseAnyLiteral,
+	})
+}
 
 // parseAnyLiteral converts an inline object literal into a map. A gateway
 // normally sends representations as a variable, which never reaches this path,
@@ -230,7 +239,7 @@ func addFederationFields(
 		Description: "Federation: resolve entities from another subgraph's representations.",
 		Args: graphql.FieldConfigArgument{
 			"representations": &graphql.ArgumentConfig{
-				Type: graphql.NewNonNull(graphql.NewList(graphql.NewNonNull(anyScalar))),
+				Type: graphql.NewNonNull(graphql.NewList(graphql.NewNonNull(newAnyScalar()))),
 			},
 		},
 		Resolve: resolveEntities(metas, byName),
@@ -253,7 +262,7 @@ func resolveEntities(metas map[string]typeMeta, byName map[string]string) graphq
 	return func(p graphql.ResolveParams) (any, error) {
 		inter := application.FromContext(p.Context)
 		if inter == nil {
-			return nil, fmt.Errorf("no interactors on context")
+			return nil, errNoInteractorsOnContext
 		}
 		raw, _ := p.Args["representations"].([]any)
 		// These are caller mistakes, so they are raised as domain validation
@@ -265,31 +274,9 @@ func resolveEntities(metas map[string]typeMeta, byName map[string]string) graphq
 				len(raw), maxRepresentations))
 		}
 
-		type slot struct {
-			internal string
-			entityID string
-		}
-		slots := make([]slot, len(raw))
-		idsByType := map[string][]string{}
-		for i, item := range raw {
-			rep, ok := item.(map[string]any)
-			if !ok {
-				return nil, domainerrors.NewValidation(fmt.Sprintf(
-					"representation %d is not an object", i))
-			}
-			name, _ := rep["__typename"].(string)
-			internal, known := byName[name]
-			if !known {
-				return nil, domainerrors.NewValidation(fmt.Sprintf(
-					"representation %d names unknown type %q", i, name))
-			}
-			id, _ := rep["entityId"].(string)
-			if id == "" {
-				return nil, domainerrors.NewValidation(fmt.Sprintf(
-					"representation %d is missing entityId", i))
-			}
-			slots[i] = slot{internal: internal, entityID: id}
-			idsByType[internal] = append(idsByType[internal], id)
+		slots, idsByType, err := parseRepresentations(raw, byName)
+		if err != nil {
+			return nil, err
 		}
 
 		sels := selectionsFromInfo(p.Info)
@@ -303,21 +290,66 @@ func resolveEntities(metas map[string]typeMeta, byName map[string]string) graphq
 			if err != nil {
 				return nil, err
 			}
-			byID := make(map[string]map[string]any, len(nodes))
-			for _, n := range nodes {
-				n["__typename"] = typeName(internal)
-				byID[n["entityId"].(string)] = n
-			}
-			for i, s := range slots {
-				if s.internal != internal {
-					continue
-				}
-				if node, ok := byID[s.entityID]; ok {
-					out[i] = node
-				}
-			}
+			placeNodes(out, slots, internal, nodes)
 		}
 		return out, nil
+	}
+}
+
+// entitySlot is the type and entity one representation asks for, at its
+// position in the answer.
+type entitySlot struct {
+	internal string
+	entityID string
+}
+
+// parseRepresentations validates the gateway's representations. It returns
+// one slot per representation and the entity ids grouped by type.
+//
+// These are caller mistakes, so they are raised as domain validation errors:
+// the sanitizer masks anything else as "internal error", and a gateway
+// debugging its own representations would learn nothing.
+func parseRepresentations(raw []any, byName map[string]string) ([]entitySlot, map[string][]string, error) {
+	slots := make([]entitySlot, len(raw))
+	idsByType := map[string][]string{}
+	for i, item := range raw {
+		rep, ok := item.(map[string]any)
+		if !ok {
+			return nil, nil, domainerrors.NewValidation(fmt.Sprintf(
+				"representation %d is not an object", i))
+		}
+		name, _ := rep["__typename"].(string)
+		internal, known := byName[name]
+		if !known {
+			return nil, nil, domainerrors.NewValidation(fmt.Sprintf(
+				"representation %d names unknown type %q", i, name))
+		}
+		id, _ := rep["entityId"].(string)
+		if id == "" {
+			return nil, nil, domainerrors.NewValidation(fmt.Sprintf(
+				"representation %d is missing entityId", i))
+		}
+		slots[i] = entitySlot{internal: internal, entityID: id}
+		idsByType[internal] = append(idsByType[internal], id)
+	}
+	return slots, idsByType, nil
+}
+
+// placeNodes puts each built node of one type at every slot that asked for
+// it. A slot whose entity has no node stays nil.
+func placeNodes(out []any, slots []entitySlot, internal string, nodes []map[string]any) {
+	byID := make(map[string]map[string]any, len(nodes))
+	for _, n := range nodes {
+		n["__typename"] = typeName(internal)
+		byID[nodeID(n)] = n
+	}
+	for i, s := range slots {
+		if s.internal != internal {
+			continue
+		}
+		if node, ok := byID[s.entityID]; ok {
+			out[i] = node
+		}
 	}
 }
 

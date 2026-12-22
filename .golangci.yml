@@ -2,31 +2,358 @@ version: "2"
 
 run:
   timeout: 5m
+  # The stress harness builds only with this tag. Lint it too, so it does
+  # not rot between the runs that use it.
+  build-tags:
+    - stress
 
 linters:
+  default: none
   enable:
+    # Correctness.
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - containedctx
+    - contextcheck
+    - copyloopvar
+    - dogsled
+    - durationcheck
+    - err113
     - errcheck
+    - errchkjson
+    - errname
+    - errorlint
+    - exhaustive
+    - fatcontext
+    - forcetypeassert
+    - gocheckcompilerdirectives
+    - gochecksumtype
+    - gosec
     - govet
     - ineffassign
+    - makezero
+    - musttag
+    - nilerr
+    - nilnesserr
+    - nilnil
+    - noctx
+    - nolintlint
+    - reassign
+    - recvcheck
+    - rowserrcheck
+    - sqlclosecheck
     - staticcheck
+    - testableexamples
+    - thelper
     - unused
-    - misspell
-    - revive
+    - usetesting
+    # Consistency and modern Go.
+    - canonicalheader
+    - decorder
+    - depguard
+    - dupword
+    - embeddedstructfieldcheck
+    - exptostd
+    - forbidigo
+    - funcorder
+    - gochecknoglobals
+    - gochecknoinits
     - gocritic
+    - godoclint
+    - godot
+    - gomoddirectives
+    - goprintffuncname
+    - iface
+    - importas
+    - inamedparam
+    - interfacebloat
+    - iotamixing
+    - mirror
+    - misspell
+    - modernize
+    - nakedret
+    - nosprintfhostport
+    - perfsprint
+    - predeclared
+    - revive
     - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+    # Complexity. gocognit, not cyclop: a flat dispatch switch is easy to read.
+    - dupl
+    - funlen
+    - gocognit
+    - goconst
+    - maintidx
+    - nestif
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+    exhaustive:
+      check:
+        # Map literals keyed by an enum are often sets, not full mappings.
+        - switch
+        - typeswitch
+      # A default clause handles the members that share its result. Listing
+      # them again would repeat the default body, which revive's
+      # identical-switch-branches refuses. A switch with no default must
+      # still name every member.
+      default-signifies-exhaustive: true
+      # The graphql-go AST interfaces have dozens of node types; a switch over
+      # them handles the few that a schema or a value can hold.
+      ignore-types:
+        - github\.com/graphql-go/graphql/language/ast\..*
+        # Constraint is an open interface: tests implement it, and both value
+        # and pointer receivers satisfy it, so it has no fixed member list.
+        - github\.com/zkrebbekx/flexitype/domain/attribute\.Constraint
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    staticcheck:
+      checks:
+        - all
+    gocritic:
+      enable-all: true
+      disabled-checks:
+        # Passing a config struct by pointer makes it mutable for no gain.
+        - hugeParam
+        # %q is Go quoting; SVG attributes need XML escaping, not %q.
+        - sprintfQuotedString
+        # exhaustive needs every enum value named. A value that shares the
+        # default's handling is written "case X: fallthrough" into default.
+        - emptyFallthrough
+    gomoddirectives:
+      # The nested modules (client, cmd, conformance, gcppubsub, examples)
+      # build against the code in this repository through a local replace.
+      replace-local: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    modernize:
+      disable:
+        # omitzero changes JSON output: an empty non-nil slice is kept.
+        - omitzero
+    depguard:
+      rules:
+        # Non-test code may import only the modules it imports today. A new
+        # dependency is a deliberate change to this list.
+        main:
+          list-mode: strict
+          files:
+            - $all
+            - "!$test"
+          allow:
+            - $gostd
+            - flexitype-conformance
+            - github.com/zkrebbekx/flexitype
+            - github.com/zkrebbekx/flexitype/client
+            - github.com/zkrebbekx/flexitype/cmd/flexitype
+            - github.com/zkrebbekx/flexitype/examples/kitchen/api
+            - github.com/zkrebbekx/flexitype/examples/marketplace/platform
+            - github.com/zkrebbekx/flexitype/examples/marketplace/storefront
+            - github.com/zkrebbekx/flexitype/infrastructure/gcppubsub
+            - cloud.google.com/go/pubsub/v2
+            - github.com/go-chi/chi/v5
+            - github.com/graph-gophers/dataloader/v7
+            - github.com/graphql-go/graphql
+            - github.com/jmoiron/sqlx
+            - github.com/lib/pq
+            - github.com/oklog/ulid/v2
+            - github.com/prometheus/client_golang
+            - github.com/rs/zerolog
+            - go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp
+            - go.opentelemetry.io/otel
+            - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp
+            - go.opentelemetry.io/otel/sdk
+            - sigs.k8s.io/yaml
+        tests:
+          list-mode: strict
+          files:
+            - $test
+          allow:
+            - $gostd
+            - flexitype-conformance
+            - github.com/zkrebbekx/flexitype
+            - github.com/zkrebbekx/flexitype/client
+            - github.com/zkrebbekx/flexitype/cmd/flexitype
+            - github.com/zkrebbekx/flexitype/examples/kitchen/api
+            - github.com/zkrebbekx/flexitype/examples/marketplace/platform
+            - github.com/zkrebbekx/flexitype/examples/marketplace/storefront
+            - github.com/zkrebbekx/flexitype/infrastructure/gcppubsub
+            - cloud.google.com/go/pubsub/v2
+            - github.com/DATA-DOG/go-sqlmock
+            - github.com/getkin/kin-openapi
+            - github.com/go-chi/chi/v5
+            - github.com/graph-gophers/dataloader/v7
+            - github.com/graphql-go/graphql
+            - github.com/jmoiron/sqlx
+            - github.com/lib/pq
+            - github.com/oklog/ulid/v2
+            - github.com/prometheus/client_golang
+            - github.com/rs/zerolog
+            - github.com/smartystreets/goconvey
+            - go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp
+            - go.opentelemetry.io/otel
+            - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp
+            - go.opentelemetry.io/otel/sdk
+            - go.opentelemetry.io/otel/trace
+            - sigs.k8s.io/yaml
+    forbidigo:
+      forbid:
+        - pattern: ^fmt\.Print(f|ln)?$
+          msg: libraries return values or errors; they do not print
+        - pattern: ^(os\.Exit|log\.Fatal(f|ln)?)$
+          msg: only package main may exit the process
+    revive:
+      enable-all-rules: true
+      rules:
+        # goconst does this with a threshold; add-constant flags every 2 and
+        # 0.5 in geometry code.
+        - name: add-constant
+          disabled: true
+        # gofumpt owns layout; long SVG format strings read better unbroken.
+        - name: line-length-limit
+          disabled: true
+        # gocognit, nestif and funlen measure these, with the limits below.
+        - name: cognitive-complexity
+          disabled: true
+        - name: cyclomatic
+          disabled: true
+        - name: function-length
+          disabled: true
+        # Each diagram package exports one model; the count says nothing.
+        - name: max-public-structs
+          disabled: true
+        # "v, _ := x.(T)" asks for the zero value when the type differs;
+        # that is a handled result, so only a bare x.(T) is flagged.
+        - name: unchecked-type-assertion
+          arguments:
+            - acceptIgnoredAssertionResult: true
+        # No banned characters are configured.
+        - name: banned-characters
+          disabled: true
+        # The repository has one LICENSE file, not per-file headers.
+        - name: file-header
+          disabled: true
+        # A method keeps its receiver name for consistency even when unused.
+        - name: unused-receiver
+          disabled: true
+        # exhaustive checks switches; a default case would hide a missing one.
+        - name: enforce-switch-style
+          disabled: true
+        - name: unhandled-error
+          arguments:
+            - ^strings\.Builder\.Write.*$
+            - ^bytes\.Buffer\.Write.*$
+            - ^fmt\.Print.*$
+            - ^fmt\.Fprint.*$
+    gocognit:
+      min-complexity: 20
+    nestif:
+      min-complexity: 4
+    funlen:
+      lines: 80
+      statements: 50
+      ignore-comments: true
+
   exclusions:
+    # npm installs Go sources from some packages; they are not this repo's code.
+    paths:
+      - node_modules
     rules:
+      # A storage port lists the operations of one aggregate, and each backend
+      # implements the whole port in one type. These ports are released API:
+      # a split would break every backend outside this repository.
+      - path: (^|/)(domain/[a-z]+/repository|application/admin/admin)\.go$
+        linters:
+          - interfacebloat
+      # Test fakes return zero values from the interface methods that a test
+      # does not call.
+      - path: _test\.go
+        linters:
+          - nilnil
+      # Tests read fixture files that the test names, write under
+      # t.TempDir(), set permissions on purpose to test permission failures,
+      # use placeholder secrets, and run the go tool. None of these paths,
+      # modes, secrets or commands comes from outside the test.
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "^G(101|204|301|302|304|306):"
+      # The marketplace example stores quote their schema name with
+      # pq.QuoteIdentifier in NewStore, and every value goes in as a
+      # placeholder. The passthrough sends requests only to the configured
+      # flexitype base URL, with a cleaned path under /api/v1/. The admin
+      # token file is a path from the operator's configuration. The taint
+      # analysis does not see these sanitizers and sources.
+      - path: (^|/)examples/marketplace/platform/(store|passthrough|admintoken)\.go$|(^|/)examples/marketplace/storefront/store\.go$
+        linters:
+          - gosec
+        text: "^G(201|701|703|704):"
+      # The in-memory backend keeps snapshots by value in maps and hands out
+      # copies, so a caller cannot change stored state. A map value has no
+      # address, and a pointer map would share state. Test fakes do the same.
+      - path: (infrastructure/memory/|_test\.go)
+        linters:
+          - gocritic
+        text: rangeValCopy
+      # contextcheck reports a test at the call site of a library path that
+      # starts a detached context on purpose (the schema-change rebuild).
+      # Tests build their own contexts; production paths stay checked.
+      - path: _test\.go
+        linters:
+          - contextcheck
+      # A test fixture holds the tenant-scoped context that every step of one
+      # scenario shares, and it lives for one test. One fake records the
+      # context it received, so the test can check it.
+      - path: _test\.go
+        linters:
+          - containedctx
       # goconvey is conventionally dot-imported in tests.
       - path: _test\.go
         linters:
           - revive
         text: dot-imports
+      # Test bodies are long Given/When/Then trees and table data.
+      - path: _test\.go
+        linters:
+          - funlen
+          - dupl
+          - goconst
+          - maintidx
+          - gocognit
+      - path: _test\.go
+        linters:
+          - dupword
+          - exhaustive
+      # Commands print to the terminal and set the exit status. Each
+      # example's main.go is the main package of a runnable program.
+      - path: (^cmd/|/cmd/|(^|/)examples/.*/main\.go$)
+        linters:
+          - forbidigo
 
 formatters:
   enable:
-    - gofmt
-    - goimports
+    - gci
+    - gofumpt
+  settings:
+    gci:
+      # A prefix, not localmodule: the nested modules (client, cmd, examples
+      # ...) then group flexitype imports the same way as the root does,
+      # whichever directory the formatter runs from.
+      sections:
+        - standard
+        - default
+        - prefix(github.com/zkrebbekx/flexitype)
 
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0
+  # Report every finding on a line, so one linter cannot hide another.
+  uniq-by-line: false

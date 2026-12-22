@@ -23,8 +23,8 @@ func TestFlexitypePassthrough(t *testing.T) {
 	Convey("Given an onboarded merchant and the console credential", t, func() {
 		ft := newFlexitype(t)
 		store := newTestStore(t)
-		sf := newFakeStorefront(t, "internal-token")
-		onboarder := newOnboarder(t, store, sf, ft)
+		sf := newFakeStorefront(t)
+		onboarder := onboarderFixture(t, store, sf, ft)
 		ctx := context.Background()
 
 		tenant := newTenant("through")
@@ -91,7 +91,7 @@ func TestFlexitypePassthrough(t *testing.T) {
 				So(message, ShouldContainSubstring, "read-only")
 			})
 
-			Convey("And nothing was created", func() {
+			Convey("Then nothing was created", func() {
 				_, listed, _ := call(handler, http.MethodGet, base+"/type-definitions?limit=100", "")
 				So(listed["items"], ShouldNotBeNil)
 				items, _ := listed["items"].([]any)
@@ -120,7 +120,7 @@ func TestFlexitypePassthrough(t *testing.T) {
 		})
 
 		Convey("When a caller presents no console credential", func() {
-			req := httptest.NewRequest(http.MethodGet, base+"/type-definitions", nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, base+"/type-definitions", http.NoBody)
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 
@@ -134,7 +134,7 @@ func TestFlexitypePassthrough(t *testing.T) {
 			// The console credential authenticates the request; the merchant is
 			// taken from the PATH. A caller cannot swap tenants by sending a
 			// different bearer token, because this one is replaced.
-			req := httptest.NewRequest(http.MethodGet, base+"/type-definitions?limit=1", nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, base+"/type-definitions?limit=1", http.NoBody)
 			req.Header.Set("Authorization", "Bearer console-token")
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
@@ -181,7 +181,7 @@ func TestPassthroughDoesNotLogTheToken(t *testing.T) {
 		through := newPassthrough(store, "http://127.0.0.1:1", captureLogger(&captured))
 
 		Convey("When a read is forwarded and the connection fails", func() {
-			req := httptest.NewRequest(http.MethodGet, "/api/merchants/alpine/flexitype/api/v1/type-definitions", nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/merchants/alpine/flexitype/api/v1/type-definitions", http.NoBody)
 			req.SetPathValue("id", "alpine")
 			req.SetPathValue("path", "type-definitions")
 			rec := httptest.NewRecorder()
@@ -191,7 +191,7 @@ func TestPassthroughDoesNotLogTheToken(t *testing.T) {
 				So(rec.Code, ShouldEqual, http.StatusBadGateway)
 			})
 
-			Convey("And neither the log nor the response carries the token", func() {
+			Convey("Then neither the log nor the response carries the token", func() {
 				So(captured.String(), ShouldNotContainSubstring, "sa_secret_token_value")
 				So(rec.Body.String(), ShouldNotContainSubstring, "sa_secret_token_value")
 			})

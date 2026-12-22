@@ -41,7 +41,7 @@ func TestValidateKeysetRejectsUnusableCursors(t *testing.T) {
 				So(values, ShouldBeNil)
 			})
 
-			Convey("And the message does not repeat the cursor's contents", func() {
+			Convey("Then the message does not repeat the cursor's contents", func() {
 				So(err.Error(), ShouldEqual, "invalid cursor")
 				So(err.Error(), ShouldNotContainSubstring, "not-a-time")
 			})

@@ -14,10 +14,9 @@ import (
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // errNotDurable is the sentinel a test returns from inside a transaction to
@@ -161,7 +160,7 @@ func TestSubscriptionStoreIntegration(t *testing.T) {
 				So(got.UpdatedAt.UTC(), ShouldHappenWithin, time.Second, updated.UpdatedAt)
 			})
 
-			Convey("And it drops out of the active listing", func() {
+			Convey("Then it drops out of the active listing", func() {
 				subs, err := store.ListActive(ctx)
 				So(err, ShouldBeNil)
 				for _, s := range subs {

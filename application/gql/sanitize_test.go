@@ -12,6 +12,16 @@ import (
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 )
 
+// errMissingColumn is a driver error whose text names a column.
+var (
+	errMissingColumn = errors.New(`pq: column "value_txt" does not exist (42703)`)
+)
+
+// Errors that this file's tests inject.
+var (
+	errPqBoom = errors.New("pq: boom")
+)
+
 // TestSanitize covers the asymmetry between the two API surfaces.
 //
 // REST maps a domain error to its client message and collapses everything else
@@ -25,7 +35,7 @@ func TestSanitize(t *testing.T) {
 		var observed []error
 		onError := func(err error) { observed = append(observed, err) }
 
-		infra := errors.New(`pq: column "value_txt" does not exist (42703)`)
+		infra := errMissingColumn
 		domain := domainerrors.NewNotFound("type_definition", "01ABC")
 
 		res := &graphql.Result{Errors: []gqlerrors.FormattedError{
@@ -90,7 +100,7 @@ func TestSanitize(t *testing.T) {
 
 	Convey("Given no observer is configured", t, func() {
 		res := &graphql.Result{Errors: []gqlerrors.FormattedError{
-			gqlerrors.FormatError(errors.New("pq: boom")),
+			gqlerrors.FormatError(errPqBoom),
 		}}
 		res.Errors[0].Path = []any{"products"}
 
@@ -128,7 +138,7 @@ func TestSanitizeUnwrapsLocatedError(t *testing.T) {
 	})
 
 	Convey("Given an infrastructure error returned from a resolver", t, func() {
-		infra := errors.New(`pq: column "value_txt" does not exist (42703)`)
+		infra := errMissingColumn
 		located := gqlerrors.NewErrorWithPath(
 			infra.Error(), nil, "", nil, nil, []any{"product"}, infra)
 

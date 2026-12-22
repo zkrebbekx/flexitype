@@ -25,6 +25,7 @@ import (
 
 type fakeTransactor struct {
 	db.TxMarker
+
 	pre, post, rollback []db.Hook
 }
 
@@ -230,12 +231,12 @@ func TestSubscriptionInteractor(t *testing.T) {
 				So(string(log.entries[0].After), ShouldNotContainSubstring, "s3cret")
 			})
 
-			Convey("And a duplicate name conflicts", func() {
+			Convey("Then a duplicate name conflicts", func() {
 				_, err := i.Create(ctx, CreateInput{Name: "billing", URL: "https://other.example"})
 				So(domainerrors.IsConflict(err), ShouldBeTrue)
 			})
 
-			Convey("And rotating the secret does not keep a copy of the old one", func() {
+			Convey("Then rotating the secret does not keep a copy of the old one", func() {
 				// A delivery carries one signature, computed with Secret, so
 				// the stored previous secret was never consulted when signing:
 				// it promised a grace window that did not exist, and left a
@@ -248,7 +249,7 @@ func TestSubscriptionInteractor(t *testing.T) {
 				So(updated.PreviousSecret, ShouldBeEmpty)
 			})
 
-			Convey("And Ensure upserts by name", func() {
+			Convey("Then Ensure upserts by name", func() {
 				ensured, err := i.Ensure(ctx, CreateInput{
 					Name: "billing", URL: "https://billing.internal/v2", Secret: "s3cret",
 				})

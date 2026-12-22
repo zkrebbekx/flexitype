@@ -75,7 +75,7 @@ func newEnforcementFixture(t *testing.T, svc *flexitype.Service, mode string) *e
 }
 
 func (f *enforcementFixture) set(attrID, entity string, v any) error {
-	raw, _ := json.Marshal(v)
+	raw := mustJSON(v)
 	_, err := f.svc.Interactors(f.ctx).Values().Set(f.ctx, appvalue.SetInput{
 		AttributeDefinitionID: attrID, EntityID: entity,
 		TypeDefinitionID: f.dish, Value: raw,
@@ -91,9 +91,10 @@ func (f *enforcementFixture) setBatch(items ...appvalue.SetInput) error {
 	return err
 }
 
-func (f *enforcementFixture) item(attrID, entity string, v any) appvalue.SetInput {
-	raw, _ := json.Marshal(v)
-	return appvalue.SetInput{AttributeDefinitionID: attrID, EntityID: entity, Value: raw}
+// item is a value for the fixture's one entity, "tart".
+func (f *enforcementFixture) item(attrID string, v any) appvalue.SetInput {
+	raw := mustJSON(v)
+	return appvalue.SetInput{AttributeDefinitionID: attrID, EntityID: "tart", Value: raw}
 }
 
 // TestRequiredEnforcementOnWrite covers the mode that refuses a write.
@@ -127,8 +128,8 @@ func TestRequiredEnforcementOnWrite(t *testing.T) {
 
 		Convey("When the flag and the allergens are written in one batch", func() {
 			err := f.setBatch(
-				f.item(f.flag, "tart", true),
-				f.item(f.allergens, "tart", "gluten"),
+				f.item(f.flag, true),
+				f.item(f.allergens, "gluten"),
 			)
 
 			Convey("Then it is accepted", func() {
@@ -138,8 +139,8 @@ func TestRequiredEnforcementOnWrite(t *testing.T) {
 
 		Convey("When the batch writes them in the WRONG order", func() {
 			err := f.setBatch(
-				f.item(f.allergens, "tart", "gluten"),
-				f.item(f.flag, "tart", true),
+				f.item(f.allergens, "gluten"),
+				f.item(f.flag, true),
 			)
 
 			Convey("Then it is still accepted", func() {
@@ -162,8 +163,8 @@ func TestRequiredEnforcementOnWrite(t *testing.T) {
 
 		Convey("When the allergens are removed from a dish that declares them", func() {
 			So(f.setBatch(
-				f.item(f.flag, "tart", true),
-				f.item(f.allergens, "tart", "gluten"),
+				f.item(f.flag, true),
+				f.item(f.allergens, "gluten"),
 			), ShouldBeNil)
 
 			values, err := f.svc.Interactors(f.ctx).Values().ListByEntity(f.ctx, f.dish, "tart")
@@ -196,8 +197,8 @@ func TestRequiredEnforcementOnWrite(t *testing.T) {
 
 		Convey("When the whole dish is deleted", func() {
 			So(f.setBatch(
-				f.item(f.flag, "tart", true),
-				f.item(f.allergens, "tart", "gluten"),
+				f.item(f.flag, true),
+				f.item(f.allergens, "gluten"),
 			), ShouldBeNil)
 			_, err := f.svc.Interactors(f.ctx).Values().RemoveEntity(f.ctx, f.dish, "tart")
 
@@ -305,7 +306,7 @@ func TestRequiredEnforcementDoesNotBlockCreation(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		Convey("When the first value of a new entity is written", func() {
-			raw, _ := json.Marshal("Bread")
+			raw := mustJSON("Bread")
 			_, werr := ia.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: name.ID.String(), EntityID: "loaf",
 				TypeDefinitionID: dish.ID.String(), Value: raw,
@@ -353,8 +354,8 @@ func TestRequiredEnforcementPostgres(t *testing.T) {
 
 		Convey("When one batch supplies both values", func() {
 			err := f.setBatch(
-				f.item(f.allergens, "tart", "gluten"),
-				f.item(f.flag, "tart", true),
+				f.item(f.allergens, "gluten"),
+				f.item(f.flag, true),
 			)
 
 			Convey("Then it commits", func() {
@@ -458,8 +459,8 @@ func TestRequiredEnforcementAcrossWritePaths(t *testing.T) {
 		svc := flexitype.NewInMemory()
 		f := newEnforcementFixture(t, svc, "on_write")
 		So(f.setBatch(
-			f.item(f.flag, "tart", true),
-			f.item(f.allergens, "tart", "gluten"),
+			f.item(f.flag, true),
+			f.item(f.allergens, "gluten"),
 		), ShouldBeNil)
 
 		ia := f.svc.Interactors(f.ctx)
@@ -593,7 +594,7 @@ func TestRequiredEnforcementImportScope(t *testing.T) {
 			// succeeds together sits at 100/101 — the split the old fixed-size
 			// chunking made fatal.
 			rows := make([][]string, 0, 101)
-			for k := 0; k < 99; k++ {
+			for k := range 99 {
 				rows = append(rows, []string{fmt.Sprintf("filler-%03d", k), "false", "", "Filler"})
 			}
 			rows = append(rows,
@@ -676,7 +677,7 @@ func TestRequiredEnforcementAndFieldACL(t *testing.T) {
 		})
 
 		Convey("When that caller writes the source on its own", func() {
-			raw, _ := json.Marshal(true)
+			raw := mustJSON(true)
 			_, err := f.svc.Interactors(restricted).Values().Set(restricted, appvalue.SetInput{
 				AttributeDefinitionID: f.flag, EntityID: "tart",
 				TypeDefinitionID: f.dish, Value: raw,
@@ -703,8 +704,8 @@ func TestRequiredEnforcementAndFieldACL(t *testing.T) {
 			})
 			So(f.set(f.flag, "tart", true), ShouldNotBeNil) // admin cannot either, yet
 			So(f.setBatch(
-				f.item(f.flag, "tart", true),
-				f.item(f.allergens, "tart", "gluten"),
+				f.item(f.flag, true),
+				f.item(f.allergens, "gluten"),
 			), ShouldBeNil)
 
 			values, err := f.svc.Interactors(f.ctx).Values().ListByEntity(f.ctx, f.dish, "tart")
@@ -757,8 +758,8 @@ func TestRequiredEnforcementRemainingPaths(t *testing.T) {
 			before, err := ia.Revisions().Create(f.ctx, f.dish, "tart", "before")
 			So(err, ShouldBeNil)
 			So(f.setBatch(
-				f.item(f.flag, "tart", true),
-				f.item(f.allergens, "tart", "gluten"),
+				f.item(f.flag, true),
+				f.item(f.allergens, "gluten"),
 			), ShouldBeNil)
 
 			_, rerr := ia.Revisions().Restore(f.ctx, before.ID.String())
@@ -773,8 +774,8 @@ func TestRequiredEnforcementRemainingPaths(t *testing.T) {
 
 		Convey("When applying defaults to an entity that already violates the rule", func() {
 			So(f.setBatch(
-				f.item(f.flag, "tart", true),
-				f.item(f.allergens, "tart", "gluten"),
+				f.item(f.flag, true),
+				f.item(f.allergens, "gluten"),
 			), ShouldBeNil)
 			_, err := ia.Values().ApplyDefaults(f.ctx, f.dish, "tart")
 
@@ -884,8 +885,8 @@ func TestRestrictedPrincipalCannotWedgeAnEntity(t *testing.T) {
 		svc := flexitype.NewInMemory()
 		f := newEnforcementFixture(t, svc, "on_write")
 		So(f.setBatch(
-			f.item(f.flag, "tart", true),
-			f.item(f.allergens, "tart", "gluten"),
+			f.item(f.flag, true),
+			f.item(f.allergens, "gluten"),
 		), ShouldBeNil)
 
 		values, err := f.svc.Interactors(f.ctx).Values().ListByEntity(f.ctx, f.dish, "tart")
@@ -930,7 +931,7 @@ func TestInternalWriteNeedsSystemAccess(t *testing.T) {
 	Convey("Given a blocking rule", t, func() {
 		svc := flexitype.NewInMemory()
 		f := newEnforcementFixture(t, svc, "on_write")
-		raw, _ := json.Marshal(true)
+		raw := mustJSON(true)
 
 		Convey("When an ordinary caller sets Internal on the write", func() {
 			_, err := f.svc.Interactors(f.ctx).Values().Set(f.ctx, appvalue.SetInput{
@@ -1034,8 +1035,8 @@ func TestRemovalGateIsNotAValueOracle(t *testing.T) {
 		svc := flexitype.NewInMemory()
 		f := newEnforcementFixture(t, svc, "on_write")
 		So(f.setBatch(
-			f.item(f.flag, "tart", true),
-			f.item(f.allergens, "tart", "gluten"),
+			f.item(f.flag, true),
+			f.item(f.allergens, "gluten"),
 		), ShouldBeNil)
 
 		Convey("When the demanded value is removed", func() {

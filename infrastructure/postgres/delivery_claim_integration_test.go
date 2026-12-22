@@ -11,11 +11,10 @@ import (
 	"github.com/zkrebbekx/flexitype/application/webhook"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/events"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // TestDeliveryClaimIntegration exercises the delivery worker's claim/lease/
@@ -76,13 +75,13 @@ func TestDeliveryClaimIntegration(t *testing.T) {
 				So(inflight, ShouldEqual, 1)
 			})
 
-			Convey("And a second claim returns nothing while the first is inflight", func() {
+			Convey("Then a second claim returns nothing while the first is inflight", func() {
 				again, err := deliveries.ClaimDue(ctx, 10, time.Minute, now)
 				So(err, ShouldBeNil)
 				So(again, ShouldBeEmpty)
 			})
 
-			Convey("And an expired inflight lease is released back to pending and reclaimable", func() {
+			Convey("Then an expired inflight lease is released back to pending and reclaimable", func() {
 				released, err := deliveries.ReleaseExpired(ctx, now.Add(2*time.Minute))
 				So(err, ShouldBeNil)
 				So(released, ShouldEqual, 1)

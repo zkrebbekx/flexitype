@@ -34,7 +34,8 @@ func (l *activityLog) Write(ctx context.Context, tx db.Tx, entries []activity.En
 	const cols = 9
 	args := make([]any, 0, len(entries)*cols)
 	rows := make([]string, 0, len(entries))
-	for _, e := range entries {
+	for i := range entries {
+		e := &entries[i]
 		rows = append(rows, "(?, ?, ?, ?, ?, ?, ?, ?, ?)")
 		args = append(args,
 			e.ID.String(), e.TenantID.String(), e.Actor, e.Entity, e.EntityID,
@@ -52,10 +53,12 @@ func (l *activityLog) Write(ctx context.Context, tx db.Tx, entries []activity.En
 }
 
 // activityKeyset orders newest-first with the id as a unique tiebreaker.
-var activityKeyset = []db.KeysetColumn{{Expr: "occurred_at", Desc: true, Cast: "::timestamptz"}, {Expr: "id", Desc: true}}
+func activityKeyset() []db.KeysetColumn {
+	return []db.KeysetColumn{{Expr: "occurred_at", Desc: true, Cast: "::timestamptz"}, {Expr: "id", Desc: true}}
+}
 
 func (l *activityLog) List(ctx context.Context, filter activity.Filter, page db.Page) ([]activity.Entry, int, error) {
-	where := []string{"tenant_id = ?"}
+	where := []string{tenantFilter}
 	args := []any{filter.TenantID.String()}
 	if filter.Entity != "" {
 		where = append(where, "entity = ?")
@@ -72,7 +75,7 @@ func (l *activityLog) List(ctx context.Context, filter activity.Filter, page db.
 	filterClause := strings.Join(where, " AND ")
 	filterArgs := append([]any(nil), args...)
 
-	pageWhere, pageArgs, err := keysetWhere(where, args, activityKeyset, page.Cursor)
+	pageWhere, pageArgs, err := keysetWhere(where, args, activityKeyset(), page.Cursor)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -94,13 +97,15 @@ func (l *activityLog) List(ctx context.Context, filter activity.Filter, page db.
 	}
 
 	entries := make([]activity.Entry, 0, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		entries = append(entries, row.entry())
 	}
 	total := 0
 	if page.WantTotal {
-		if err := l.pool.GetContext(ctx, &total, bind(
-			`SELECT count(*) FROM flexitype_activity_log WHERE `+filterClause), filterArgs...); err != nil {
+		err := l.pool.GetContext(ctx, &total, bind(
+			`SELECT count(*) FROM flexitype_activity_log WHERE `+filterClause), filterArgs...)
+		if err != nil {
 			return nil, 0, fmt.Errorf("count activity log: %w", err)
 		}
 	}

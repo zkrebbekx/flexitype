@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +26,10 @@ type outboxStore struct {
 	maxAttempts int
 	// retryCeiling caps the exponential backoff between attempts.
 	retryCeiling time.Duration
+	// now stamps the deliveries that expansion fans out. The delivery
+	// worker claims them against its own clock, so this is the app clock,
+	// not the database's.
+	now func() time.Time
 }
 
 // Default retry scheduling for the outbox lane, matching the delivery lane's
@@ -34,12 +39,20 @@ const (
 	defaultOutboxRetryCeiling = 15 * time.Minute
 )
 
+// OutboxStore is the PostgreSQL outbox: the store the relay drains and the
+// recovery surface that lists and redrives parked envelopes.
+type OutboxStore interface {
+	outbox.Store
+	outbox.OpsStore
+}
+
 // NewOutboxStore builds the outbox adapter over the pool transactor.
-func NewOutboxStore(tx db.Transactor, opts ...OutboxStoreOption) outbox.Store {
+func NewOutboxStore(tx db.Transactor, opts ...OutboxStoreOption) OutboxStore {
 	s := &outboxStore{
 		tx:           tx,
 		maxAttempts:  defaultOutboxMaxAttempts,
 		retryCeiling: defaultOutboxRetryCeiling,
+		now:          time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -79,7 +92,8 @@ func (s *outboxStore) Write(ctx context.Context, tx db.Tx, envs []events.Envelop
 	const cols = 11
 	rows := make([]string, 0, len(envs))
 	args := make([]any, 0, len(envs)*cols)
-	for _, env := range envs {
+	for i := range envs {
+		env := &envs[i]
 		rows = append(rows, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 		args = append(args,
 			env.ID, env.TenantID, env.Actor, env.Type.String(), env.AggregateType,
@@ -170,8 +184,9 @@ func (s *outboxStore) Claim(ctx context.Context, relayID string, limit int, leas
 	}
 
 	envs := make([]events.Envelope, 0, len(rows))
-	for _, row := range rows {
-		envs = append(envs, envelopeFrom(row))
+	for i := range rows {
+		row := &rows[i]
+		envs = append(envs, envelopeFrom(*row))
 	}
 	return envs, nil
 }
@@ -202,8 +217,9 @@ func (s *outboxStore) Finalize(ctx context.Context, results []outbox.Result) err
 		q := txExecer(tx)
 		// Serialize feed_seq assignment across relays. Blocking (not
 		// try): we already dispatched and must finalize.
-		if _, err := q.ExecContext(ctx,
-			`SELECT pg_advisory_xact_lock(hashtext('flexitype_outbox_expansion'))`); err != nil {
+		_, err := q.ExecContext(ctx,
+			`SELECT pg_advisory_xact_lock(hashtext('flexitype_outbox_expansion'))`)
+		if err != nil {
 			return fmt.Errorf("acquire expansion lock: %w", err)
 		}
 
@@ -222,7 +238,7 @@ func (s *outboxStore) Finalize(ctx context.Context, results []outbox.Result) err
 			// The backoff is the delivery lane's shape: 1s, 4s, 16s, 64s,
 			// 256s, then a ceiling. Computed in SQL from the incremented
 			// attempt count, so two relays racing on the same row converge.
-			if _, err := q.ExecContext(ctx, bind(
+			_, err := q.ExecContext(ctx, bind(
 				`UPDATE flexitype_event_outbox
 				 SET attempts = attempts + 1,
 				     last_error = ?,
@@ -232,113 +248,13 @@ func (s *outboxStore) Finalize(ctx context.Context, results []outbox.Result) err
 				         least(power(4, least(attempts, 10))::float8, ?)),
 				     parked_at = CASE WHEN attempts + 1 >= ? THEN now() ELSE NULL END
 				 WHERE id = ? AND dispatched_at IS NULL`),
-				lastErrs[i], s.retryCeiling.Seconds(), s.maxAttempts, id); err != nil {
+				lastErrs[i], s.retryCeiling.Seconds(), s.maxAttempts, id)
+			if err != nil {
 				return fmt.Errorf("mark outbox failure: %w", err)
 			}
 		}
 		return nil
 	})
-}
-
-// expand stamps feed_seq on successful envelopes (claim order) and fans
-// out one webhook-delivery row per matching active subscription.
-func (s *outboxStore) expand(ctx context.Context, q db.QueryExecer, done []string) error {
-	// Re-read the still-pending rows in id order. Filtering on
-	// dispatched_at IS NULL makes expansion idempotent: if a lease expired
-	// and another relay already dispatched one of these, it is skipped
-	// here (no duplicate feed_seq, no duplicate delivery rows).
-	type expandRow struct {
-		ID        ulid.ID `db:"id"`
-		TenantID  string  `db:"tenant_id"`
-		EventType string  `db:"event_type"`
-	}
-	var rows []expandRow
-	if err := q.SelectContext(ctx, &rows, bind(
-		`SELECT id, tenant_id, event_type
-		 FROM flexitype_event_outbox
-		 WHERE id = ANY(?) AND dispatched_at IS NULL
-		 ORDER BY id
-		 FOR UPDATE`), pq.Array(done)); err != nil {
-		return fmt.Errorf("reread claimed rows: %w", err)
-	}
-	if len(rows) == 0 {
-		return nil
-	}
-
-	ids := make([]string, len(rows))
-	for i, r := range rows {
-		ids[i] = r.ID.String()
-	}
-
-	seqs := make([]int64, 0, len(rows))
-	if err := q.SelectContext(ctx, &seqs, bind(
-		`SELECT nextval('flexitype_event_feed_seq') FROM generate_series(1, ?)`), len(rows)); err != nil {
-		return fmt.Errorf("allocate feed sequence: %w", err)
-	}
-
-	if _, err := q.ExecContext(ctx, bind(
-		`UPDATE flexitype_event_outbox o
-		 SET feed_seq = v.seq, dispatched_at = now(), attempts = o.attempts + 1
-		 FROM (SELECT unnest(?::text[]) AS id, unnest(?::bigint[]) AS seq) v
-		 WHERE o.id = v.id`), pq.Array(ids), pq.Array(seqs)); err != nil {
-		return fmt.Errorf("stamp feed sequence: %w", err)
-	}
-
-	// Only the claimed batch's tenants, and only the three columns matching
-	// needs. Loading every active subscription in the database made expansion
-	// cost a function of total tenant count rather than of the events being
-	// dispatched — onboarding a tenant slowed delivery for every existing one,
-	// invisibly to any per-tenant metric — and it ran inside the global
-	// expansion lock every other relay replica waits on. It also put every
-	// tenant's webhook signing secret on the wire on every pass, for a decision
-	// that never reads them.
-	tenants := make([]string, 0, len(rows))
-	seenTenant := make(map[string]bool, len(rows))
-	for _, r := range rows {
-		if !seenTenant[r.TenantID] {
-			seenTenant[r.TenantID] = true
-			tenants = append(tenants, r.TenantID)
-		}
-	}
-	var subs []matchingSubscription
-	if err := q.SelectContext(ctx, &subs, bind(
-		`SELECT id, tenant_id, event_types
-		   FROM flexitype_webhook_subscription
-		  WHERE active AND tenant_id = ANY(?)`), pq.Array(tenants)); err != nil {
-		return fmt.Errorf("load active subscriptions: %w", err)
-	}
-	if len(subs) == 0 {
-		return nil
-	}
-
-	byTenant := make(map[string][]matchingSubscription, len(tenants))
-	for _, sub := range subs {
-		byTenant[sub.TenantID] = append(byTenant[sub.TenantID], sub)
-	}
-
-	var valueRows []string
-	var args []any
-	now := time.Now().UTC()
-	for i, r := range rows {
-		for _, sub := range byTenant[r.TenantID] {
-			if !sub.matches(r.EventType) {
-				continue
-			}
-			valueRows = append(valueRows, "(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)")
-			args = append(args,
-				ulid.New(), sub.ID, r.ID.String(), r.TenantID, r.EventType, seqs[i], now, now, now)
-		}
-	}
-	if len(valueRows) == 0 {
-		return nil
-	}
-
-	if _, err := q.ExecContext(ctx, bind(`INSERT INTO flexitype_webhook_delivery
-	   (id, subscription_id, envelope_id, tenant_id, event_type, feed_seq, status, next_attempt_at, created_at, updated_at)
-	 VALUES `+strings.Join(valueRows, ", ")), args...); err != nil {
-		return fmt.Errorf("fan out deliveries: %w", err)
-	}
-	return nil
 }
 
 // Compile-time check: the outbox adapter also serves the parked-envelope
@@ -349,8 +265,8 @@ var _ outbox.OpsStore = (*outboxStore)(nil)
 // parkedWhere builds the WHERE clause selecting the filter's parked rows.
 // Every predicate keeps the partial parked index applicable: tenant_id and id
 // are its key columns and parked_at IS NOT NULL is its predicate.
-func parkedWhere(filter outbox.ParkedFilter) ([]string, []any) {
-	where := []string{"tenant_id = ?", "parked_at IS NOT NULL"}
+func parkedWhere(filter outbox.ParkedFilter) (clauses []string, clauseArgs []any) {
+	where := []string{tenantFilter, "parked_at IS NOT NULL"}
 	args := []any{filter.TenantID.String()}
 	if filter.EventType != "" {
 		where = append(where, "event_type = ?")
@@ -370,7 +286,7 @@ func (s *outboxStore) ListParked(ctx context.Context, filter outbox.ParkedFilter
 	filterClause := strings.Join(where, " AND ")
 	filterArgs := append([]any(nil), args...)
 
-	where, args, err := keysetWhere(where, args, idKeyset, page.Cursor)
+	where, args, err := keysetWhere(where, args, idKeyset(), page.Cursor)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -392,12 +308,14 @@ func (s *outboxStore) ListParked(ctx context.Context, filter outbox.ParkedFilter
 	 WHERE ` + strings.Join(where, " AND ") + `
 	 ORDER BY id
 	 LIMIT ?`
-	if err := txExecer(s.tx).SelectContext(ctx, &rows, bind(query), args...); err != nil {
+	err = txExecer(s.tx).SelectContext(ctx, &rows, bind(query), args...)
+	if err != nil {
 		return nil, 0, fmt.Errorf("list parked envelopes: %w", err)
 	}
 
 	out := make([]outbox.ParkedEnvelope, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, outbox.ParkedEnvelope{
 			ID:            r.ID.String(),
 			EventType:     r.EventType,
@@ -410,7 +328,7 @@ func (s *outboxStore) ListParked(ctx context.Context, filter outbox.ParkedFilter
 		})
 	}
 
-	total, err := countIf(ctx, txExecer(s.tx), page.WantTotal, func() (string, []any) {
+	total, err := countIf(ctx, txExecer(s.tx), page, func() (string, []any) {
 		return `SELECT count(*) FROM flexitype_event_outbox WHERE ` + filterClause, filterArgs
 	})
 	if err != nil {
@@ -449,6 +367,128 @@ func (s *outboxStore) Redrive(ctx context.Context, tx db.Transactor, filter outb
 	return int(n), nil
 }
 
+// expand stamps feed_seq on successful envelopes (claim order) and fans
+// out one webhook-delivery row per matching active subscription.
+func (s *outboxStore) expand(ctx context.Context, q db.QueryExecer, done []string) error {
+	rows, seqs, err := stampFeedSeq(ctx, q, done)
+	if err != nil || len(rows) == 0 {
+		return err
+	}
+	return fanOutDeliveries(ctx, q, rows, seqs, s.now().UTC())
+}
+
+// expandRow is one claimed envelope that expansion stamps and fans out.
+type expandRow struct {
+	ID        ulid.ID `db:"id"`
+	TenantID  string  `db:"tenant_id"`
+	EventType string  `db:"event_type"`
+}
+
+// stampFeedSeq stamps feed_seq on the still-pending envelopes of done, in id
+// order. It returns the envelopes and their sequence numbers, index for index.
+func stampFeedSeq(ctx context.Context, q db.QueryExecer, done []string) ([]expandRow, []int64, error) {
+	// Re-read the still-pending rows in id order. Filtering on
+	// dispatched_at IS NULL makes expansion idempotent: if a lease expired
+	// and another relay already dispatched one of these, it is skipped
+	// here (no duplicate feed_seq, no duplicate delivery rows).
+	var rows []expandRow
+	err := q.SelectContext(ctx, &rows, bind(
+		`SELECT id, tenant_id, event_type
+		 FROM flexitype_event_outbox
+		 WHERE id = ANY(?) AND dispatched_at IS NULL
+		 ORDER BY id
+		 FOR UPDATE`), pq.Array(done))
+	if err != nil {
+		return nil, nil, fmt.Errorf("reread claimed rows: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil, nil, nil
+	}
+
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID.String()
+	}
+
+	seqs := make([]int64, 0, len(rows))
+	err = q.SelectContext(ctx, &seqs, bind(
+		`SELECT nextval('flexitype_event_feed_seq') FROM generate_series(1, ?)`), len(rows))
+	if err != nil {
+		return nil, nil, fmt.Errorf("allocate feed sequence: %w", err)
+	}
+
+	_, err = q.ExecContext(ctx, bind(
+		`UPDATE flexitype_event_outbox o
+		 SET feed_seq = v.seq, dispatched_at = now(), attempts = o.attempts + 1
+		 FROM (SELECT unnest(?::text[]) AS id, unnest(?::bigint[]) AS seq) v
+		 WHERE o.id = v.id`), pq.Array(ids), pq.Array(seqs))
+	if err != nil {
+		return nil, nil, fmt.Errorf("stamp feed sequence: %w", err)
+	}
+	return rows, seqs, nil
+}
+
+// fanOutDeliveries writes one webhook-delivery row per envelope and matching
+// active subscription.
+func fanOutDeliveries(ctx context.Context, q db.QueryExecer, rows []expandRow, seqs []int64, now time.Time) error {
+	// Only the claimed batch's tenants, and only the three columns matching
+	// needs. Loading every active subscription in the database made expansion
+	// cost a function of total tenant count rather than of the events being
+	// dispatched — onboarding a tenant slowed delivery for every existing one,
+	// invisibly to any per-tenant metric — and it ran inside the global
+	// expansion lock every other relay replica waits on. It also put every
+	// tenant's webhook signing secret on the wire on every pass, for a decision
+	// that never reads them.
+	tenants := make([]string, 0, len(rows))
+	seenTenant := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		if !seenTenant[r.TenantID] {
+			seenTenant[r.TenantID] = true
+			tenants = append(tenants, r.TenantID)
+		}
+	}
+	var subs []matchingSubscription
+	err := q.SelectContext(ctx, &subs, bind(
+		`SELECT id, tenant_id, event_types
+		   FROM flexitype_webhook_subscription
+		  WHERE active AND tenant_id = ANY(?)`), pq.Array(tenants))
+	if err != nil {
+		return fmt.Errorf("load active subscriptions: %w", err)
+	}
+	if len(subs) == 0 {
+		return nil
+	}
+
+	byTenant := make(map[string][]matchingSubscription, len(tenants))
+	for _, sub := range subs {
+		byTenant[sub.TenantID] = append(byTenant[sub.TenantID], sub)
+	}
+
+	var valueRows []string
+	var args []any
+	for i, r := range rows {
+		for _, sub := range byTenant[r.TenantID] {
+			if !sub.matches(r.EventType) {
+				continue
+			}
+			valueRows = append(valueRows, "(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)")
+			args = append(args,
+				ulid.New(), sub.ID, r.ID.String(), r.TenantID, r.EventType, seqs[i], now, now, now)
+		}
+	}
+	if len(valueRows) == 0 {
+		return nil
+	}
+
+	_, err = q.ExecContext(ctx, bind(`INSERT INTO flexitype_webhook_delivery
+	   (id, subscription_id, envelope_id, tenant_id, event_type, feed_seq, status, next_attempt_at, created_at, updated_at)
+	 VALUES `+strings.Join(valueRows, ", ")), args...)
+	if err != nil {
+		return fmt.Errorf("fan out deliveries: %w", err)
+	}
+	return nil
+}
+
 // matchingSubscription is the projection expansion needs: which subscription,
 // for which tenant, and which event types it wants. The subscription's URL and
 // signing secrets are deliberately absent — the delivery worker loads those
@@ -466,10 +506,5 @@ func (s matchingSubscription) matches(eventType string) bool {
 	if len(s.EventTypes) == 0 {
 		return true
 	}
-	for _, t := range s.EventTypes {
-		if t == eventType {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.EventTypes, eventType)
 }

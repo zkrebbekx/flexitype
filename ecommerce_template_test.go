@@ -34,8 +34,8 @@ func TestEcommerceTemplate(t *testing.T) {
 
 				attrs := map[string]string{}
 				for _, raw := range a.get("/api/v1/type-definitions/" + typeID + "/effective-attributes").items(t) {
-					entry := raw.(map[string]any)["attribute"].(map[string]any)
-					attrs[entry["internal_name"].(string)] = entry["data_type"].(string)
+					entry := as[map[string]any](as[map[string]any](raw)["attribute"])
+					attrs[as[string](entry["internal_name"])] = as[string](entry["data_type"])
 				}
 				So(attrs, ShouldResemble, map[string]string{
 					"name":        "string",
@@ -56,11 +56,11 @@ func TestEcommerceTemplate(t *testing.T) {
 				})
 				So(sub.Status, ShouldEqual, http.StatusCreated)
 
-				Convey("And the subtype inherits every product field", func() {
+				Convey("Then the subtype inherits every product field", func() {
 					names := map[string]bool{}
 					for _, raw := range a.get("/api/v1/type-definitions/" + sub.str(t, "id") + "/effective-attributes").items(t) {
-						entry := raw.(map[string]any)["attribute"].(map[string]any)
-						names[entry["internal_name"].(string)] = true
+						entry := as[map[string]any](as[map[string]any](raw)["attribute"])
+						names[as[string](entry["internal_name"])] = true
 					}
 					So(names["name"], ShouldBeTrue)
 					So(names["price"], ShouldBeTrue)
@@ -109,7 +109,7 @@ func (a *api) typeIDByName(internalName string) string {
 func (a *api) attrIDByName(typeID, internalName string) string {
 	a.t.Helper()
 	for _, raw := range a.get("/api/v1/type-definitions/" + typeID + "/effective-attributes").items(a.t) {
-		entry := raw.(map[string]any)["attribute"].(map[string]any)
+		entry := as[map[string]any](as[map[string]any](raw)["attribute"])
 		if entry["internal_name"] == internalName {
 			id, _ := entry["id"].(string)
 			return id

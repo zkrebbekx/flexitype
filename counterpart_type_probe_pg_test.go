@@ -43,14 +43,17 @@ func TestCounterpartTypeProbeIsDeterministic(t *testing.T) {
 		it := svc.Interactors(ctx)
 
 		product, err := it.TypeDefinitions().Create(ctx, apptypedef.CreateInput{
-			InternalName: "product", DisplayName: "Product"})
+			InternalName: "product", DisplayName: "Product",
+		})
 		So(err, ShouldBeNil)
 		part, err := it.TypeDefinitions().Create(ctx, apptypedef.CreateInput{
-			InternalName: "part", DisplayName: "Part"})
+			InternalName: "part", DisplayName: "Part",
+		})
 		So(err, ShouldBeNil)
 		mkAttr := func(typeID, name string) string {
 			a, aerr := it.Attributes().Create(ctx, appattribute.CreateInput{
-				TypeDefinitionID: typeID, InternalName: name, DisplayName: name, DataType: "string"})
+				TypeDefinitionID: typeID, InternalName: name, DisplayName: name, DataType: "string",
+			})
 			So(aerr, ShouldBeNil)
 			return a.ID.String()
 		}
@@ -58,24 +61,27 @@ func TestCounterpartTypeProbeIsDeterministic(t *testing.T) {
 		codeID := mkAttr(part.ID.String(), "code")
 		contains, err := it.Relationships().CreateDefinition(ctx, apprelationship.CreateDefinitionInput{
 			InternalName: "contains", DisplayName: "Contains",
-			ParentTypeID: product.ID.String(), ChildTypeID: part.ID.String()})
+			ParentTypeID: product.ID.String(), ChildTypeID: part.ID.String(),
+		})
 		So(err, ShouldBeNil)
 
 		set := func(attrID, entity, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := it.Values().Set(ctx, appvalue.SetInput{
-				AttributeDefinitionID: attrID, EntityID: entity, Value: json.RawMessage(raw)})
+				AttributeDefinitionID: attrID, EntityID: entity, Value: json.RawMessage(raw),
+			})
 			So(serr, ShouldBeNil)
 		}
 		set(nameID, "p1", "P1")
 		set(codeID, "c1", "C1")
 		_, err = it.Relationships().Link(ctx, apprelationship.LinkInput{
-			DefinitionID: contains.ID.String(), ParentEntity: "p1", ChildEntity: "c1"})
+			DefinitionID: contains.ID.String(), ParentEntity: "p1", ChildEntity: "c1",
+		})
 		So(err, ShouldBeNil)
 
 		// The mid-reanchor artifact: an EARLIER-created live row of c1 under
 		// a different type. The probe must anchor on it, deterministically.
-		_, err = pool.Exec(`INSERT INTO flexitype_attribute_value
+		_, err = pool.ExecContext(context.Background(), `INSERT INTO flexitype_attribute_value
 			(id, tenant_id, type_definition_id, attribute_definition_id, entity_id,
 			 data_type, value_text, definition_version, created_at, updated_at, locale, channel)
 			VALUES ($1, $2, $3, $4, 'c1', 'string', 'ghost', 1, $5, $5, '', '')`,
@@ -86,7 +92,8 @@ func TestCounterpartTypeProbeIsDeterministic(t *testing.T) {
 		Convey("When the same type-conditioned traversal runs many times", func() {
 			run := func() []string {
 				out, qerr := svc.Interactors(ctx).Query().Execute(ctx, appquery.ExecuteInput{
-					Type: "product", Query: `child(contains){ type != part }`, Page: db.PageArgs{}})
+					Type: "product", Query: `child(contains){ type != part }`, Page: db.PageArgs{},
+				})
 				So(qerr, ShouldBeNil)
 				ids := make([]string, 0, len(out.Items))
 				for _, r := range out.Items {
@@ -98,7 +105,7 @@ func TestCounterpartTypeProbeIsDeterministic(t *testing.T) {
 
 			Convey("Then every execution anchors on the earliest-created row", func() {
 				So(first, ShouldResemble, []string{"p1"})
-				for i := 0; i < 19; i++ {
+				for range 19 {
 					So(run(), ShouldResemble, first)
 				}
 			})

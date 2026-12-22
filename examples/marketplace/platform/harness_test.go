@@ -57,11 +57,12 @@ type testFlexitype struct {
 	adminToken string
 }
 
+// The tests share one booted service, so its state lives at package level.
 var (
-	flexitypeOnce sync.Once
-	sharedService testFlexitype
-	flexitypeErr  error
-	tenantCounter atomic.Int64
+	flexitypeOnce    sync.Once     //nolint:gochecknoglobals // Shared test service; see testFlexitype.
+	sharedService    testFlexitype //nolint:gochecknoglobals // Shared test service; see testFlexitype.
+	errBootFlexitype error         //nolint:gochecknoglobals // Shared test service; see testFlexitype.
+	tenantCounter    atomic.Int64  //nolint:gochecknoglobals // Gives each test its own tenant.
 )
 
 // newFlexitype boots the shared Postgres-backed flexitype with provisioning on.
@@ -69,10 +70,10 @@ func newFlexitype(t *testing.T) testFlexitype {
 	t.Helper()
 	dsn := testDSN(t)
 	flexitypeOnce.Do(func() {
-		sharedService, flexitypeErr = bootFlexitype(dsn)
+		sharedService, errBootFlexitype = bootFlexitype(dsn)
 	})
-	if flexitypeErr != nil {
-		t.Fatalf("boot flexitype: %v", flexitypeErr)
+	if errBootFlexitype != nil {
+		t.Fatalf("boot flexitype: %v", errBootFlexitype)
 	}
 	return sharedService
 }
@@ -82,14 +83,17 @@ func bootFlexitype(dsn string) (testFlexitype, error) {
 	if err != nil {
 		return testFlexitype{}, err
 	}
-	if _, err := admin.Exec("DROP SCHEMA IF EXISTS " + flexitypeSchema + " CASCADE"); err != nil {
+	_, err = admin.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+flexitypeSchema+" CASCADE")
+	if err != nil {
 		return testFlexitype{}, err
 	}
-	if _, err := admin.Exec("CREATE SCHEMA " + flexitypeSchema); err != nil {
+	_, err = admin.ExecContext(context.Background(), "CREATE SCHEMA "+flexitypeSchema)
+	if err != nil {
 		return testFlexitype{}, err
 	}
-	_, _ = admin.Exec("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
-	if err := admin.Close(); err != nil {
+	_, _ = admin.ExecContext(context.Background(), "CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
+	err = admin.Close()
+	if err != nil {
 		return testFlexitype{}, err
 	}
 
@@ -102,7 +106,8 @@ func bootFlexitype(dsn string) (testFlexitype, error) {
 	// relay is deliberately NOT started, so nothing is delivered during a test.
 	svc := flexitype.New(pool, flexitype.WithOutbox(), flexitype.WithWebhookAllowPrivate())
 	ctx := context.Background()
-	if err := svc.Migrate(ctx); err != nil {
+	err = svc.Migrate(ctx)
+	if err != nil {
 		return testFlexitype{}, err
 	}
 	token, err := svc.BootstrapAdmin(ctx, "default", "bootstrap-admin")
@@ -136,7 +141,7 @@ func newTestStore(t *testing.T) *Store {
 		t.Fatalf("open database: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if _, err := db.Exec("DROP SCHEMA IF EXISTS " + appSchema + " CASCADE"); err != nil {
+	if _, err := db.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+appSchema+" CASCADE"); err != nil {
 		t.Fatalf("drop test schema: %v", err)
 	}
 	store := NewStore(db, appSchema)
@@ -165,18 +170,21 @@ type fakeStorefront struct {
 }
 
 type storefrontRegistration struct {
-	Tenant        string
+	Tenant        string `json:"-"` // From the URL path, not the body.
 	DisplayName   string `json:"display_name"`
 	Token         string `json:"token"`
 	WebhookSecret string `json:"webhook_secret"`
 }
 
-func newFakeStorefront(t *testing.T, internalToken string) *fakeStorefront {
+// fakeInternalToken is the token that the fake storefront accepts.
+const fakeInternalToken = "internal-token"
+
+func newFakeStorefront(t *testing.T) *fakeStorefront {
 	t.Helper()
 	f := &fakeStorefront{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /internal/merchants/{tenant}", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Internal-Token") != internalToken {
+		if r.Header.Get("X-Internal-Token") != fakeInternalToken {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -189,7 +197,7 @@ func newFakeStorefront(t *testing.T, internalToken string) *fakeStorefront {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /internal/merchants/{tenant}/backfill", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Internal-Token") != internalToken {
+		if r.Header.Get("X-Internal-Token") != fakeInternalToken {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}

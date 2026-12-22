@@ -9,11 +9,27 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errServiceAccount = errors.New("service account")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errMalformedToken        = errors.New("malformed token")
+	errInvalidCredentials    = errors.New("invalid credentials")
+	errUnknownServiceAccount = errors.New("unknown service account")
 )
 
 // Scope gates what an account may do.
@@ -129,7 +145,7 @@ func NewStore(accounts []Account) *Store {
 
 // LoadFile reads a JSON array of accounts from disk.
 func LoadFile(path string) (*Store, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, fmt.Errorf("read service accounts: %w", err)
 	}
@@ -139,7 +155,7 @@ func LoadFile(path string) (*Store, error) {
 	}
 	for _, a := range accounts {
 		if a.ID == "" || a.SecretHash == "" {
-			return nil, fmt.Errorf("service account %q missing id or secret_hash", a.Name)
+			return nil, xerr.New(errServiceAccount, "service account %q missing id or secret_hash", a.Name)
 		}
 	}
 	return NewStore(accounts), nil
@@ -167,11 +183,11 @@ func HashSecret(secret string) string {
 func SplitToken(token string) (id, secret string, err error) {
 	rest, ok := strings.CutPrefix(token, TokenPrefix)
 	if !ok {
-		return "", "", fmt.Errorf("malformed token")
+		return "", "", errMalformedToken
 	}
 	id, secret, ok = strings.Cut(rest, "_")
 	if !ok || id == "" || secret == "" {
-		return "", "", fmt.Errorf("malformed token")
+		return "", "", errMalformedToken
 	}
 	return id, secret, nil
 }
@@ -180,7 +196,7 @@ func SplitToken(token string) (id, secret string, err error) {
 // time.
 func VerifySecret(secret, storedHash string) error {
 	if subtle.ConstantTimeCompare([]byte(HashSecret(secret)), []byte(storedHash)) != 1 {
-		return fmt.Errorf("invalid credentials")
+		return errInvalidCredentials
 	}
 	return nil
 }
@@ -190,7 +206,7 @@ func VerifySecret(secret, storedHash string) error {
 // unknown.
 func VerifyOnlyTiming(secret string) error {
 	subtle.ConstantTimeCompare([]byte(HashSecret(secret)), []byte(HashSecret(secret)))
-	return fmt.Errorf("unknown service account")
+	return errUnknownServiceAccount
 }
 
 // Authenticate resolves a bearer token to its account using constant-time
@@ -219,7 +235,17 @@ func (s *Store) AuthenticateCtx(_ context.Context, token string) (Account, error
 
 // permissionRank orders the field-permission levels. An unknown or empty
 // level ranks lowest, so a typo denies rather than grants.
-var permissionRank = map[string]int{"none": 1, "read": 2, "write": 3}
+func permissionRank(level string) int {
+	switch level {
+	case "none":
+		return 1
+	case "read":
+		return 2
+	case "write":
+		return 3
+	}
+	return 0
+}
 
 // MorePermissive reports whether level a allows strictly more than b.
 //
@@ -227,7 +253,7 @@ var permissionRank = map[string]int{"none": 1, "read": 2, "write": 3}
 // so a merge takes the most permissive level each role grants. An unknown
 // level ranks below "none", which is the safe direction: a typo in a role
 // definition must not out-rank a real grant.
-func MorePermissive(a, b string) bool { return permissionRank[a] > permissionRank[b] }
+func MorePermissive(a, b string) bool { return permissionRank(a) > permissionRank(b) }
 
 // RoleGrant is one role's contribution to an account's permissions, as the
 // resolver needs it: the storage layer supplies these, and the admin API
@@ -289,9 +315,7 @@ func Resolve(base Account, names []string, grants []RoleGrant) Account {
 			}
 		}
 	}
-	for attr, level := range base.FieldPermissions {
-		merged[attr] = level
-	}
+	maps.Copy(merged, base.FieldPermissions)
 	if len(merged) > 0 {
 		base.FieldPermissions = merged
 	}

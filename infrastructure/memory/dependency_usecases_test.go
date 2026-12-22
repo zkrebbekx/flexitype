@@ -215,7 +215,7 @@ func TestDependencyUpdateAndArchive(t *testing.T) {
 				So(got.Effect.AllowedValues[0].Text(), ShouldEqual, "sedan")
 			})
 
-			Convey("And the effective schema follows the new rule", func() {
+			Convey("Then the effective schema follows the new rule", func() {
 				f.setEnum(f.category, "p1", "car")
 				out, err := f.it.Dependencies().EffectiveSchema(f.ctx, f.subcategory, "p1")
 				So(err, ShouldBeNil)
@@ -267,12 +267,12 @@ func TestDependencyUpdateAndArchive(t *testing.T) {
 				So(snap.ArchivedAt, ShouldNotBeNil)
 			})
 
-			Convey("And archiving twice is refused", func() {
+			Convey("Then archiving twice is refused", func() {
 				_, err := f.it.Dependencies().Archive(f.ctx, f.depID)
 				So(errors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And updating an archived dependency is refused", func() {
+			Convey("Then updating an archived dependency is refused", func() {
 				_, err := f.it.Dependencies().Update(f.ctx, appdependency.UpdateInput{
 					ID:         f.depID,
 					Conditions: json.RawMessage(`[{"kind":"equals","value":{"type":"enum","value":"car"}}]`),
@@ -281,14 +281,14 @@ func TestDependencyUpdateAndArchive(t *testing.T) {
 				So(errors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And it no longer narrows the target attribute", func() {
+			Convey("Then it no longer narrows the target attribute", func() {
 				f.setEnum(f.category, "p1", "bike")
 				out, err := f.it.Dependencies().EffectiveSchema(f.ctx, f.subcategory, "p1")
 				So(err, ShouldBeNil)
 				So(out.Restricted, ShouldBeFalse)
 			})
 
-			Convey("And it is hidden from the default listing but visible when asked for", func() {
+			Convey("Then it is hidden from the default listing but visible when asked for", func() {
 				out, err := f.it.Dependencies().List(f.ctx, appdependency.ListInput{})
 				So(err, ShouldBeNil)
 				So(out.Items, ShouldBeEmpty)
@@ -441,7 +441,7 @@ func TestDependencyEffectiveSchema(t *testing.T) {
 				So(out.Required, ShouldBeFalse)
 			})
 
-			Convey("And a value outside the narrowed set is refused on write", func() {
+			Convey("Then a value outside the narrowed set is refused on write", func() {
 				raw, err := json.Marshal("sedan")
 				So(err, ShouldBeNil)
 				_, err = f.it.Values().Set(f.ctx, appvalue.SetInput{
@@ -451,7 +451,7 @@ func TestDependencyEffectiveSchema(t *testing.T) {
 				So(errors.IsDependencyViolation(err), ShouldBeTrue)
 			})
 
-			Convey("And a value inside the narrowed set is accepted", func() {
+			Convey("Then a value inside the narrowed set is accepted", func() {
 				raw, err := json.Marshal("mountain")
 				So(err, ShouldBeNil)
 				_, err = f.it.Values().Set(f.ctx, appvalue.SetInput{

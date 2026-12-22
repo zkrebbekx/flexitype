@@ -60,8 +60,10 @@ func TestCSVRoundTrip(t *testing.T) {
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, in)
 			So(serr, ShouldBeNil)
 		}
-		set(appvalue.SetInput{AttributeDefinitionID: weight,
-			Value: json.RawMessage(`{"magnitude":"10","unit":"kg"}`)})
+		set(appvalue.SetInput{
+			AttributeDefinitionID: weight,
+			Value:                 json.RawMessage(`{"magnitude":"10","unit":"kg"}`),
+		})
 		set(appvalue.SetInput{AttributeDefinitionID: tags, Value: json.RawMessage(`"sale"`)})
 		set(appvalue.SetInput{AttributeDefinitionID: tags, Value: json.RawMessage(`"clearance"`)})
 		set(appvalue.SetInput{AttributeDefinitionID: title, Locale: "en", Value: json.RawMessage(`"Widget"`)})
@@ -300,7 +302,7 @@ func TestCSVRoundTripOfLegacyShapedText(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		const literal = `[{"value":"a"},{"value":"b"}]`
-		raw, _ := json.Marshal(literal)
+		raw := mustJSON(literal)
 		_, err = svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: notes.ID.String(), EntityID: "p1",
 			TypeDefinitionID: product.ID.String(), Value: raw,

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
-	"fmt"
 	"io"
 	"iter"
 	"net/http"
@@ -13,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zkrebbekx/flexitype/client/internal/xerr"
 )
 
 // EntitiesService operates at the entity level: browsing, the faceted grid,
@@ -23,6 +24,7 @@ type EntitiesService struct{ c *Client }
 // subtype rows.
 type ListEntitiesOptions struct {
 	ListOptions
+
 	IncludeDescendants bool
 }
 
@@ -175,8 +177,9 @@ func (s *EntitiesService) Import(ctx context.Context, typeID string, in ImportIn
 		return nil, err
 	}
 	var out ImportReport
-	if err := s.c.doMultipart(ctx, "/entities/"+typeID+"/import",
-		map[string]string{"mapping": string(mapping)}, "file", "import.csv", "text/csv", in.CSV, &out); err != nil {
+	err = s.c.doMultipart(ctx, "/entities/"+typeID+"/import",
+		map[string]string{"mapping": string(mapping)}, "file", "import.csv", "text/csv", in.CSV, &out)
+	if err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -227,9 +230,10 @@ func (s *EntitiesService) Export(ctx context.Context, typeID string, opts ...Exp
 // value. mimeType may be empty (the server sniffs it).
 func (s *EntitiesService) UploadMedia(ctx context.Context, typeID, entityID, attributeID, filename, mimeType string, file io.Reader) (*AttributeValue, error) {
 	var out AttributeValue
-	if err := s.c.doMultipart(ctx,
+	err := s.c.doMultipart(ctx,
 		"/entities/"+typeID+"/"+url.PathEscape(entityID)+"/attributes/"+attributeID+"/media",
-		nil, "file", filename, mimeType, file, &out); err != nil {
+		nil, "file", filename, mimeType, file, &out)
+	if err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -254,15 +258,16 @@ func (s *EntitiesService) AsOfRevision(ctx context.Context, typeID, entityID, at
 		// The server answers 422 for a missing at, which reads as though the
 		// caller's data is wrong. Say what is actually missing, without a
 		// round trip.
-		return nil, fmt.Errorf("flexitype: AsOf requires a timestamp (RFC3339)")
+		return nil, xerr.New(ErrMissingArgument, "flexitype: AsOf requires a timestamp (RFC3339)")
 	}
 	// The endpoint returns one revision object, not an {"items":[...]} list.
 	// Decoding it through the list helper found no "items" key, so it
 	// returned an empty slice and a nil error for every call.
 	var out EntityRevision
 	q := url.Values{"at": {at}}
-	if err := s.c.do(ctx, http.MethodGet,
-		"/entities/"+typeID+"/"+url.PathEscape(entityID)+"/as-of", q, nil, &out); err != nil {
+	err := s.c.do(ctx, http.MethodGet,
+		"/entities/"+typeID+"/"+url.PathEscape(entityID)+"/as-of", q, nil, &out)
+	if err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -284,7 +289,7 @@ func (s *EntitiesService) CreateRevision(ctx context.Context, typeID, entityID, 
 
 // DownloadMedia streams a stored media object by its key, returning the bytes
 // and content type.
-func (c *Client) DownloadMedia(ctx context.Context, objectKey string) ([]byte, string, error) {
+func (c *Client) DownloadMedia(ctx context.Context, objectKey string) (body []byte, contentType string, err error) {
 	return c.doRaw(ctx, "/media/"+url.PathEscape(objectKey), nil)
 }
 
@@ -319,8 +324,9 @@ func (c *Client) SignMediaURL(ctx context.Context, objectKey string, ttl time.Du
 	}
 
 	var out SignedMediaURL
-	if err := c.do(ctx, http.MethodGet,
-		"/media/"+url.PathEscape(objectKey)+"/signed-url", q, nil, &out); err != nil {
+	err := c.do(ctx, http.MethodGet,
+		"/media/"+url.PathEscape(objectKey)+"/signed-url", q, nil, &out)
+	if err != nil {
 		return nil, err
 	}
 	return &out, nil

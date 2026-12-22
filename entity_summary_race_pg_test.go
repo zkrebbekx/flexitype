@@ -12,6 +12,7 @@ import (
 	apptypedef "github.com/zkrebbekx/flexitype/application/typedef"
 	"github.com/zkrebbekx/flexitype/application/uow"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
@@ -63,7 +64,7 @@ func TestEntitySummaryCountsAfterLockPostgres(t *testing.T) {
 		Convey("When two transactions insert a value each, overlapping on the summary lock", func() {
 			tx1, err := pool.Beginx()
 			So(err, ShouldBeNil)
-			_, err = tx1.Exec(insertValue, ulid.New().String(), tenant, typeID, attr1, "e1")
+			_, err = tx1.ExecContext(context.Background(), insertValue, ulid.New().String(), tenant, typeID, attr1, "e1")
 			So(err, ShouldBeNil) // T1's trigger ran; T1 holds the summary row lock.
 
 			done := make(chan error, 1)
@@ -74,7 +75,7 @@ func TestEntitySummaryCountsAfterLockPostgres(t *testing.T) {
 					return
 				}
 				// Blocks inside the trigger until T1 commits.
-				if _, terr = tx2.Exec(insertValue, ulid.New().String(), tenant, typeID, attr2, "e1"); terr != nil {
+				if _, terr = tx2.ExecContext(context.Background(), insertValue, ulid.New().String(), tenant, typeID, attr2, "e1"); terr != nil {
 					_ = tx2.Rollback()
 					done <- terr
 					return
@@ -82,8 +83,10 @@ func TestEntitySummaryCountsAfterLockPostgres(t *testing.T) {
 				done <- tx2.Commit()
 			}()
 
-			// Give T2 time to reach the lock wait, then release it.
-			time.Sleep(300 * time.Millisecond)
+			// Wait until T2 is blocked on T1's lock, then release it.
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			So(testdb.AwaitBlocked(waitCtx, tx1), ShouldBeNil)
+			waitCancel()
 			So(tx1.Commit(), ShouldBeNil)
 			So(<-done, ShouldBeNil)
 

@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -59,7 +58,7 @@ func TestLinkedRefusesAnAmbiguousName(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(attrID, typeID, entity, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: entity,
 				TypeDefinitionID: typeID, Value: raw,

@@ -15,7 +15,7 @@ import (
 
 	"github.com/zkrebbekx/flexitype"
 	"github.com/zkrebbekx/flexitype/internal/demo"
-	httpapi "github.com/zkrebbekx/flexitype/internal/interfaces/http"
+	"github.com/zkrebbekx/flexitype/internal/interfaces/httpapi"
 	"github.com/zkrebbekx/flexitype/pkg/health"
 	"github.com/zkrebbekx/flexitype/pkg/logger"
 )
@@ -49,7 +49,7 @@ func main() {
 			// A goroutine keeps the JS event loop free: handlers may yield
 			// (timers, channels) and blocking the callback would deadlock.
 			go func() {
-				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req := httptest.NewRequestWithContext(context.Background(), method, path, strings.NewReader(body))
 				if body != "" {
 					req.Header.Set("Content-Type", "application/json")
 				}

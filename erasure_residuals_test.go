@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -47,7 +46,7 @@ func TestErasureRedactsResiduals(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		write := func(entity, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: name.ID.String(), EntityID: entity,
 				TypeDefinitionID: product.ID.String(), Value: raw,

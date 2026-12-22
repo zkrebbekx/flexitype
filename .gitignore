@@ -44,3 +44,4 @@ examples/marketplace/shop/tsconfig.tsbuildinfo
 examples/kitchen/console/node_modules/
 examples/kitchen/console/dist/
 examples/kitchen/console/tsconfig.tsbuildinfo
+/examples/kitchen/api/api

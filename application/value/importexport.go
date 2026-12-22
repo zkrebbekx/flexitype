@@ -14,6 +14,7 @@ import (
 	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
 	domaindependency "github.com/zkrebbekx/flexitype/domain/dependency"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
+	domaintypedef "github.com/zkrebbekx/flexitype/domain/typedef"
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
@@ -209,6 +210,10 @@ type mappedColumn struct {
 // RowsValid is the number of rows that produced no error; RowsWritten the
 // number persisted.
 func (i *Interactor) Import(ctx context.Context, in ImportInput) (*ImportReport, error) {
+	cells := scopedCell
+	if in.AllowLegacyMultiValueCells {
+		cells = scopedCellOrLegacy
+	}
 	if len(in.Rows) > maxImportRows {
 		return nil, domainerrors.NewValidation("import exceeds the maximum row count", "max", maxImportRows)
 	}
@@ -234,7 +239,7 @@ func (i *Interactor) Import(ctx context.Context, in ImportInput) (*ImportReport,
 	valid := make([]preparedRow, 0, len(in.Rows))
 	for r, row := range in.Rows {
 		rowNum := r + 1 // 1-based; header is row 0 for humans
-		inputs, cellErrs := i.rowInputs(in.TypeDefinitionID, cols, keyIdx, rowNum, row, in.AllowLegacyMultiValueCells)
+		inputs, cellErrs := i.rowInputs(in.TypeDefinitionID, cols, keyIdx, rowNum, row, cells)
 		if len(cellErrs) > 0 {
 			report.Errors = append(report.Errors, cellErrs...)
 			erroredRows[rowNum] = true
@@ -248,7 +253,7 @@ func (i *Interactor) Import(ctx context.Context, in ImportInput) (*ImportReport,
 		// rollback unit of work, exactly as before, so the preview is
 		// independent per row and writes nothing.
 		for _, p := range valid {
-			if err := i.applyRow(ctx, p.inputs, false); err != nil {
+			if err := i.previewRow(ctx, p.inputs); err != nil {
 				report.Errors = append(report.Errors, importErrorFrom(p.row, err))
 				erroredRows[p.row] = true
 			}
@@ -280,7 +285,11 @@ func (i *Interactor) importTransactional(ctx context.Context, tenant valueobject
 	err := i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
 		cache := newImportCache()
 		cctx := withImportCache(ctx, cache)
-		if err := cache.prefetch(cctx, i.values.WithTx(tx).(appctx.ValueReader), tenant, preparedEntityIDs(valid)); err != nil {
+		reads, err := appctx.ReaderOf(i.values.WithTx(tx))
+		if err != nil {
+			return err
+		}
+		if err := cache.prefetch(cctx, reads, tenant, preparedEntityIDs(valid)); err != nil {
 			return err
 		}
 		// Canonical entity order (see lockorder.go): CSV rows arrive in
@@ -357,7 +366,7 @@ func (i *Interactor) importBestEffort(ctx context.Context, tenant valueobjects.T
 			for _, p := range rows {
 				inputs = append(inputs, p.inputs...)
 			}
-			if err := i.applyRow(ctx, inputs, true); err != nil {
+			if err := i.applyRow(ctx, inputs); err != nil {
 				for _, p := range rows {
 					report.Errors = append(report.Errors, importErrorFrom(p.row, err))
 					erroredRows[p.row] = true
@@ -408,7 +417,11 @@ func (i *Interactor) writeChunk(ctx context.Context, tenant valueobjects.TenantI
 	return i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
 		cache := newImportCache()
 		cctx := withImportCache(ctx, cache)
-		if err := cache.prefetch(cctx, i.values.WithTx(tx).(appctx.ValueReader), tenant, preparedEntityIDs(chunk)); err != nil {
+		reads, err := appctx.ReaderOf(i.values.WithTx(tx))
+		if err != nil {
+			return err
+		}
+		if err := cache.prefetch(cctx, reads, tenant, preparedEntityIDs(chunk)); err != nil {
 			return err
 		}
 		// Canonical entity order, as in importTransactional.
@@ -454,31 +467,17 @@ func (i *Interactor) resolveMapping(ctx context.Context, in ImportInput) ([]mapp
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", in.TypeDefinitionID); err != nil {
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", in.TypeDefinitionID)
+	if err != nil {
 		return nil, 0, err
 	}
 	if in.KeyColumn == "" {
 		return nil, 0, domainerrors.NewValidation("key_column is required")
 	}
 
-	// Attribute internal name -> (id, data type) across the inheritance chain.
-	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
+	byName, err := i.importableAttributes(ctx, t)
 	if err != nil {
 		return nil, 0, err
-	}
-	byName := map[string]mappedColumn{}
-	for _, link := range chain {
-		attrs, err := domainattribute.ListAllForType(ctx, i.attrs, link.ID())
-		if err != nil {
-			return nil, 0, err
-		}
-		for _, a := range attrs {
-			s := a.Snapshot()
-			if _, seen := byName[s.InternalName]; seen {
-				continue
-			}
-			byName[s.InternalName] = mappedColumn{attrID: s.ID.String(), attrName: s.InternalName, dataType: s.DataType, required: s.Required}
-		}
 	}
 
 	colIndex := map[string]int{}
@@ -514,10 +513,34 @@ func (i *Interactor) resolveMapping(ctx context.Context, in ImportInput) ([]mapp
 	return cols, keyIdx, nil
 }
 
+// importableAttributes maps each attribute internal name to its column
+// mapping, across the inheritance chain. The nearest declaration wins.
+func (i *Interactor) importableAttributes(ctx context.Context, t *domaintypedef.TypeDefinition) (map[string]mappedColumn, error) {
+	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
+	if err != nil {
+		return nil, err
+	}
+	byName := map[string]mappedColumn{}
+	for _, link := range chain {
+		attrs, err := domainattribute.ListAllForType(ctx, i.attrs, link.ID())
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range attrs {
+			s := a.Snapshot()
+			if _, seen := byName[s.InternalName]; seen {
+				continue
+			}
+			byName[s.InternalName] = mappedColumn{attrID: s.ID.String(), attrName: s.InternalName, dataType: s.DataType, required: s.Required}
+		}
+	}
+	return byName, nil
+}
+
 // rowInputs turns one CSV row into value SetInputs. Empty cells are skipped
 // (no value written). Cell-conversion failures return per-cell errors and no
 // inputs, so the row is reported without a database round-trip.
-func (i *Interactor) rowInputs(typeID string, cols []mappedColumn, keyIdx, rowNum int, row []string, allowLegacy bool) ([]SetInput, []ImportError) {
+func (i *Interactor) rowInputs(typeID string, cols []mappedColumn, keyIdx, rowNum int, row []string, cells cellParser) ([]SetInput, []ImportError) {
 	entityID := ""
 	if keyIdx < len(row) {
 		entityID = row[keyIdx]
@@ -542,38 +565,9 @@ func (i *Interactor) rowInputs(typeID string, cols []mappedColumn, keyIdx, rowNu
 			}
 			continue
 		}
-		// A cell holding several values — a multi-valued attribute, or scoped
-		// variants — arrives as the JSON array the export writes. Each member
-		// becomes its own write, with its own scope.
-		if entries, ok := scopedCell(cell, c.dataType, allowLegacy); ok {
-			for _, e := range entries {
-				raw, err := cellToRaw(c.dataType, e.text())
-				if err != nil {
-					errs = append(errs, ImportError{Row: rowNum, Column: c.column, Attribute: c.attrName, Reason: err.Error()})
-					continue
-				}
-				inputs = append(inputs, SetInput{
-					AttributeDefinitionID: c.attrID,
-					EntityID:              entityID,
-					TypeDefinitionID:      typeID,
-					Locale:                e.Locale,
-					Channel:               e.Channel,
-					Value:                 raw,
-				})
-			}
-			continue
-		}
-		raw, err := cellToRaw(c.dataType, cell)
-		if err != nil {
-			errs = append(errs, ImportError{Row: rowNum, Column: c.column, Attribute: c.attrName, Reason: err.Error()})
-			continue
-		}
-		inputs = append(inputs, SetInput{
-			AttributeDefinitionID: c.attrID,
-			EntityID:              entityID,
-			TypeDefinitionID:      typeID,
-			Value:                 raw,
-		})
+		in, cellErrs := cellInputs(c, typeID, entityID, rowNum, cell, cells)
+		inputs = append(inputs, in...)
+		errs = append(errs, cellErrs...)
 	}
 	if len(errs) > 0 {
 		return nil, errs
@@ -581,36 +575,79 @@ func (i *Interactor) rowInputs(typeID string, cols []mappedColumn, keyIdx, rowNu
 	return inputs, nil
 }
 
+// cellInputs is the writes one non-blank cell asks for.
+func cellInputs(c mappedColumn, typeID, entityID string, rowNum int, cell string, cells cellParser) ([]SetInput, []ImportError) {
+	var (
+		inputs []SetInput
+		errs   []ImportError
+	)
+	add := func(text string, scope valueobjects.Scope) {
+		raw, err := cellToRaw(c.dataType, text)
+		if err != nil {
+			errs = append(errs, ImportError{Row: rowNum, Column: c.column, Attribute: c.attrName, Reason: err.Error()})
+			return
+		}
+		inputs = append(inputs, SetInput{
+			AttributeDefinitionID: c.attrID,
+			EntityID:              entityID,
+			TypeDefinitionID:      typeID,
+			Locale:                scope.Locale,
+			Channel:               scope.Channel,
+			Value:                 raw,
+		})
+	}
+	// A cell holding several values — a multi-valued attribute, or scoped
+	// variants — arrives as the JSON array the export writes. Each member
+	// becomes its own write, with its own scope.
+	if entries, ok := cells(cell, c.dataType); ok {
+		for _, e := range entries {
+			add(e.text(), valueobjects.Scope{Locale: e.Locale, Channel: e.Channel})
+		}
+		return inputs, errs
+	}
+	add(cell, valueobjects.Scope{})
+	return inputs, errs
+}
+
 // applyRow writes a row's cells in one unit of work. When commit is false it
 // validates then rolls back (dry run). A nil return with commit==false means
 // the row is valid.
-func (i *Interactor) applyRow(ctx context.Context, inputs []SetInput, commit bool) error {
+func (i *Interactor) applyRow(ctx context.Context, inputs []SetInput) error {
+	return i.runRow(ctx, inputs, func(*uow.Collector) error { return nil })
+}
+
+// previewRow validates one row in a transaction that it then rolls back.
+func (i *Interactor) previewRow(ctx context.Context, inputs []SetInput) error {
+	err := i.runRow(ctx, inputs, func(c *uow.Collector) error {
+		// A dry run rolls back by returning a sentinel, and Execute runs
+		// the end-of-transaction checks only when the usecase SUCCEEDS. So
+		// the preview skipped them and reported a row as valid that the
+		// real import refuses — the one answer a preview exists to give.
+		// Ask for the verdict first, then roll back.
+		if cerr := c.RunChecks(ctx); cerr != nil {
+			return cerr
+		}
+		return errRowValid
+	})
+	if errors.Is(err, errRowValid) {
+		return nil
+	}
+	return err
+}
+
+// runRow writes one row's inputs in one unit of work and then calls finish.
+func (i *Interactor) runRow(ctx context.Context, inputs []SetInput, finish func(*uow.Collector) error) error {
 	if len(inputs) == 0 {
 		return nil
 	}
-	err := i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	return i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
 		for _, in := range inputs {
 			if _, err := i.setWithin(ctx, tx, c, in); err != nil {
 				return err
 			}
 		}
-		if !commit {
-			// A dry run rolls back by returning a sentinel, and Execute runs
-			// the end-of-transaction checks only when the usecase SUCCEEDS. So
-			// the preview skipped them and reported a row as valid that the
-			// real import refuses — the one answer a preview exists to give.
-			// Ask for the verdict first, then roll back.
-			if cerr := c.RunChecks(ctx); cerr != nil {
-				return cerr
-			}
-			return errRowValid
-		}
-		return nil
+		return finish(c)
 	})
-	if err != nil && !errors.Is(err, errRowValid) {
-		return err
-	}
-	return nil
 }
 
 // importErrorFrom labels an error with its row for the report.
@@ -667,7 +704,12 @@ const multiValueCellPrefix = "#flexitype-values:"
 // NEITHER form is looked for on a json column. See below: that is what makes
 // the exclusion effective, rather than leaving it behind a branch the tagged
 // form never reaches.
-func scopedCell(cell string, dt valueobjects.DataType, allowLegacy bool) ([]cellEntry, bool) {
+// cellParser reads a multi-value cell. It reports false for a cell that
+// holds one plain value.
+type cellParser func(cell string, dt valueobjects.DataType) ([]cellEntry, bool)
+
+// scopedCell reads a cell in the out-of-band multi-value format only.
+func scopedCell(cell string, _ valueobjects.DataType) ([]cellEntry, bool) {
 	// A json cell is ALWAYS exactly one value, so the multi-value format has
 	// no meaning there and is not looked for. Any in-band sentinel drawn from
 	// the JSON grammar can be forged by a JSON payload: the first format was
@@ -677,21 +719,27 @@ func scopedCell(cell string, dt valueobjects.DataType, allowLegacy bool) ([]cell
 	// enough to reproduce it. One document became two writes to a
 	// single-valued attribute, the second overwrote the first, and the report
 	// said one row written with zero errors.
-	trimmed := strings.TrimSpace(cell)
-	if rest, found := strings.CutPrefix(trimmed, multiValueCellPrefix); found {
+	if rest, found := strings.CutPrefix(strings.TrimSpace(cell), multiValueCellPrefix); found {
 		return decodeCellEntries(rest)
 	}
+	return nil, false
+}
+
+// scopedCellOrLegacy reads a cell in the out-of-band format, or else in a
+// legacy in-band form.
+func scopedCellOrLegacy(cell string, dt valueobjects.DataType) ([]cellEntry, bool) {
+	if entries, ok := scopedCell(cell, dt); ok {
+		return entries, ok
+	}
+	trimmed := strings.TrimSpace(cell)
 	// Below here are the LEGACY in-band forms. They are OFF unless the caller
 	// asks for them, because the reasoning that excluded them from a json
 	// column applies to every type: both forms are shapes an ordinary value
 	// can have. A string attribute holding the literal text
 	// `[{"value":"a"},{"value":"b"}]` was read as two values, so this tool's
 	// own export did not round-trip — and the report called it one valid row
-	// with no errors. Only the out-of-band prefix above marks a multi-value
-	// cell now, and no JSON document can carry it.
-	if !allowLegacy {
-		return nil, false
-	}
+	// with no errors. Only the out-of-band prefix marks a multi-value cell
+	// by default, and no JSON document can carry it.
 	// Even opted in, a json column never takes an in-band form: a json
 	// document IS the value, and reading one as a member list is exactly the
 	// corruption the prefix exists to end.
@@ -814,61 +862,15 @@ func (i *Interactor) Export(ctx context.Context, in ExportInput) (*ExportOutput,
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", in.TypeDefinitionID); err != nil {
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", in.TypeDefinitionID)
+	if err != nil {
 		return nil, err
 	}
 	tenant := t.TenantID()
 
-	// Resolve the attribute columns (internal name -> id), in the requested
-	// order or the full effective schema.
-	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
+	cols, err := i.exportColumns(ctx, t, in.Attributes)
 	if err != nil {
 		return nil, err
-	}
-	type attrCol struct {
-		name string
-		id   valueobjects.AttributeDefinitionID
-	}
-	byName := map[string]valueobjects.AttributeDefinitionID{}
-	var order []string
-	for _, link := range chain {
-		attrs, err := domainattribute.ListAllForType(ctx, i.attrs, link.ID())
-		if err != nil {
-			return nil, err
-		}
-		for _, a := range attrs {
-			s := a.Snapshot()
-			if _, seen := byName[s.InternalName]; seen {
-				continue
-			}
-			byName[s.InternalName] = s.ID
-			order = append(order, s.InternalName)
-		}
-	}
-	// Enforce field-level read permissions: drop attributes the principal may
-	// not read so they are neither exported by default nor addressable by name
-	// (an explicit unreadable column resolves as "not in the type schema").
-	i.dropUnreadable(ctx, byName)
-	readableOrder := order[:0]
-	for _, name := range order {
-		if _, ok := byName[name]; ok {
-			readableOrder = append(readableOrder, name)
-		}
-	}
-	order = readableOrder
-	var cols []attrCol
-	if len(in.Attributes) > 0 {
-		for _, name := range in.Attributes {
-			id, ok := byName[name]
-			if !ok {
-				return nil, domainerrors.NewValidation("attribute not in the type schema", "attribute", name)
-			}
-			cols = append(cols, attrCol{name: name, id: id})
-		}
-	} else {
-		for _, name := range order {
-			cols = append(cols, attrCol{name: name, id: byName[name]})
-		}
 	}
 
 	entityIDs, err := i.exportEntityIDs(ctx, tenant, typeID, in.EntityIDs)
@@ -886,32 +888,8 @@ func (i *Interactor) Export(ctx context.Context, in ExportInput) (*ExportOutput,
 		out.Columns = append(out.Columns, c.name)
 	}
 
-	// Batch the value load: one query per chunk instead of one per entity (up
-	// to 10000). Group results by entity id, then emit rows in request order.
-	ids := make([]valueobjects.EntityID, 0, len(entityIDs))
-	for _, eid := range entityIDs {
-		id, err := valueobjects.ParseEntityID(eid)
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
-		}
-		ids = append(ids, id)
-	}
-	// Collect EVERY value per (entity, attribute), not one.
-	//
-	// The cell used to be assigned rather than accumulated, so a multi-valued
-	// attribute kept whichever row came last and every locale/channel variant
-	// overwrote the others. The export silently dropped data while its doc
-	// promised the output re-imports unchanged.
-	byEntity := make(map[string]map[valueobjects.AttributeDefinitionID][]*domainvalue.AttributeValue, len(entityIDs))
-	if err := i.forEachValueBatched(ctx, tenant, ids, func(av *domainvalue.AttributeValue) {
-		eid := av.EntityID().String()
-		cells := byEntity[eid]
-		if cells == nil {
-			cells = map[valueobjects.AttributeDefinitionID][]*domainvalue.AttributeValue{}
-			byEntity[eid] = cells
-		}
-		cells[av.AttributeDefinitionID()] = append(cells[av.AttributeDefinitionID()], av)
-	}); err != nil {
+	byEntity, err := i.exportValues(ctx, tenant, entityIDs)
+	if err != nil {
 		return nil, err
 	}
 	for _, eid := range entityIDs {
@@ -924,6 +902,108 @@ func (i *Interactor) Export(ctx context.Context, in ExportInput) (*ExportOutput,
 		out.Rows = append(out.Rows, row)
 	}
 	return out, nil
+}
+
+// exportColumn is one attribute column of an export.
+type exportColumn struct {
+	name string
+	id   valueobjects.AttributeDefinitionID
+}
+
+// exportColumns resolves the attribute columns (internal name -> id), in the
+// requested order or the full effective schema.
+func (i *Interactor) exportColumns(ctx context.Context, t *domaintypedef.TypeDefinition, requested []string) ([]exportColumn, error) {
+	schema, err := i.schemaColumns(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]valueobjects.AttributeDefinitionID, len(schema))
+	for _, c := range schema {
+		byName[c.name] = c.id
+	}
+	// Enforce field-level read permissions: drop attributes the principal may
+	// not read so they are neither exported by default nor addressable by name
+	// (an explicit unreadable column resolves as "not in the type schema").
+	i.dropUnreadable(ctx, byName)
+	if len(requested) == 0 {
+		cols := schema[:0]
+		for _, c := range schema {
+			if _, ok := byName[c.name]; ok {
+				cols = append(cols, c)
+			}
+		}
+		return cols, nil
+	}
+	cols := make([]exportColumn, 0, len(requested))
+	for _, name := range requested {
+		id, ok := byName[name]
+		if !ok {
+			return nil, domainerrors.NewValidation("attribute not in the type schema", "attribute", name)
+		}
+		cols = append(cols, exportColumn{name: name, id: id})
+	}
+	return cols, nil
+}
+
+// schemaColumns is the type's attributes across the inheritance chain, in
+// schema order. The nearest declaration of a name wins.
+func (i *Interactor) schemaColumns(ctx context.Context, t *domaintypedef.TypeDefinition) ([]exportColumn, error) {
+	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var cols []exportColumn
+	for _, link := range chain {
+		attrs, err := domainattribute.ListAllForType(ctx, i.attrs, link.ID())
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range attrs {
+			s := a.Snapshot()
+			if seen[s.InternalName] {
+				continue
+			}
+			seen[s.InternalName] = true
+			cols = append(cols, exportColumn{name: s.InternalName, id: s.ID})
+		}
+	}
+	return cols, nil
+}
+
+// exportValues loads every value of the entities, grouped by entity id and
+// attribute.
+func (i *Interactor) exportValues(ctx context.Context, tenant valueobjects.TenantID, entityIDs []string) (map[string]map[valueobjects.AttributeDefinitionID][]*domainvalue.AttributeValue, error) {
+	// Batch the value load: one query per chunk instead of one per entity (up
+	// to 10000). Group results by entity id, then emit rows in request order.
+	ids := make([]valueobjects.EntityID, 0, len(entityIDs))
+	for _, eid := range entityIDs {
+		id, ierr := valueobjects.ParseEntityID(eid)
+		if ierr != nil {
+			return nil, domainerrors.NewValidation(ierr.Error())
+		}
+		ids = append(ids, id)
+	}
+	// Collect EVERY value per (entity, attribute), not one.
+	//
+	// The cell used to be assigned rather than accumulated, so a multi-valued
+	// attribute kept whichever row came last and every locale/channel variant
+	// overwrote the others. The export silently dropped data while its doc
+	// promised the output re-imports unchanged.
+	byEntity := make(map[string]map[valueobjects.AttributeDefinitionID][]*domainvalue.AttributeValue, len(entityIDs))
+	err := i.forEachValueBatched(ctx, tenant, ids, func(av *domainvalue.AttributeValue) {
+		eid := av.EntityID().String()
+		cells := byEntity[eid]
+		if cells == nil {
+			cells = map[valueobjects.AttributeDefinitionID][]*domainvalue.AttributeValue{}
+			byEntity[eid] = cells
+		}
+		cells[av.AttributeDefinitionID()] = append(cells[av.AttributeDefinitionID()], av)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return byEntity, nil
 }
 
 // exportCell renders one (entity, attribute) cell so that importing it back

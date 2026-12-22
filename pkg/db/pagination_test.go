@@ -6,8 +6,6 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 )
 
-func intp(n int) *int { return &n }
-
 func TestPageArgsResolve(t *testing.T) {
 	Convey("Given raw client pagination args", t, func() {
 		Convey("When no limit is given", func() {
@@ -19,7 +17,7 @@ func TestPageArgsResolve(t *testing.T) {
 		})
 
 		Convey("When the limit exceeds the maximum", func() {
-			p, err := PageArgs{Limit: intp(9999)}.Resolve()
+			p, err := PageArgs{Limit: new(9999)}.Resolve()
 			Convey("Then it is clamped", func() {
 				So(err, ShouldBeNil)
 				So(p.Limit, ShouldEqual, maxPageSize)
@@ -27,8 +25,8 @@ func TestPageArgsResolve(t *testing.T) {
 		})
 
 		Convey("When the limit is zero or negative", func() {
-			_, errZero := PageArgs{Limit: intp(0)}.Resolve()
-			_, errNeg := PageArgs{Limit: intp(-3)}.Resolve()
+			_, errZero := PageArgs{Limit: new(0)}.Resolve()
+			_, errNeg := PageArgs{Limit: new(-3)}.Resolve()
 			Convey("Then it is rejected rather than silently defaulted", func() {
 				So(errZero, ShouldNotBeNil)
 				So(errNeg, ShouldNotBeNil)

@@ -181,7 +181,7 @@ func (p *parser) parsePrimary() (Node, error) {
 	return p.parseComparisonOrIn()
 }
 
-// parseTraversal: (child|parent|linked) "(" ident ")" "{" expr "}"
+// parseTraversal: (child|parent|linked) "(" ident ")" "{" expr "}".
 func (p *parser) parseTraversal() (Node, error) {
 	kw := p.next()
 	direction := Direction(strings.ToLower(kw.Text))
@@ -193,10 +193,12 @@ func (p *parser) parseTraversal() (Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expect(TokenRParen, "')'"); err != nil {
+	_, err = p.expect(TokenRParen, "')'")
+	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expect(TokenLBrace, "'{' opening the traversal expression"); err != nil {
+	_, err = p.expect(TokenLBrace, "'{' opening the traversal expression")
+	if err != nil {
 		return nil, err
 	}
 	inner, err := p.parseOr()
@@ -209,7 +211,7 @@ func (p *parser) parseTraversal() (Node, error) {
 	return &Traversal{Direction: direction, Relationship: rel.Text, Inner: inner, Pos: kw.Pos}, nil
 }
 
-// parseRange: range "(" operand "," literal "," literal ")"
+// parseRange: range "(" operand "," literal "," literal ")".
 func (p *parser) parseRange() (Node, error) {
 	kw := p.next()
 	if _, err := p.expect(TokenLParen, "'(' after range"); err != nil {
@@ -219,14 +221,16 @@ func (p *parser) parseRange() (Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expect(TokenComma, "','"); err != nil {
+	_, err = p.expect(TokenComma, "','")
+	if err != nil {
 		return nil, err
 	}
 	lo, err := p.parseLiteral()
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expect(TokenComma, "','"); err != nil {
+	_, err = p.expect(TokenComma, "','")
+	if err != nil {
 		return nil, err
 	}
 	hi, err := p.parseLiteral()
@@ -239,7 +243,7 @@ func (p *parser) parseRange() (Node, error) {
 	return &Range{Func: fn, Field: field, Lo: lo, Hi: hi, Pos: kw.Pos}, nil
 }
 
-// parseHas: has "(" field ")"
+// parseHas: has "(" field ")".
 func (p *parser) parseHas() (Node, error) {
 	kw := p.next()
 	if _, err := p.expect(TokenLParen, "'(' after has"); err != nil {
@@ -255,7 +259,7 @@ func (p *parser) parseHas() (Node, error) {
 	return &Has{Field: field, Pos: kw.Pos}, nil
 }
 
-// parseStringMatch: contains "(" field "," literal ")"
+// parseStringMatch: contains "(" field "," literal ")".
 func (p *parser) parseStringMatch() (Node, error) {
 	kw := p.next()
 	kind := StringMatchKind(strings.ToLower(kw.Text))
@@ -267,7 +271,8 @@ func (p *parser) parseStringMatch() (Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expect(TokenComma, "','"); err != nil {
+	_, err = p.expect(TokenComma, "','")
+	if err != nil {
 		return nil, err
 	}
 	value, err := p.parseLiteral()
@@ -280,7 +285,7 @@ func (p *parser) parseStringMatch() (Node, error) {
 	return &StringMatch{Kind: kind, Field: field, Value: value, Pos: kw.Pos}, nil
 }
 
-// parseMatches: matches "(" string ")"
+// parseMatches: matches "(" string ")".
 func (p *parser) parseMatches() (Node, error) {
 	kw := p.next()
 	if _, err := p.expect(TokenLParen, "'(' after matches"); err != nil {
@@ -296,7 +301,7 @@ func (p *parser) parseMatches() (Node, error) {
 	return &Matches{Query: q.Text, Pos: kw.Pos}, nil
 }
 
-// parseComparisonOrIn: operand (op literal | in "(" literals ")")
+// parseComparisonOrIn: operand (op literal | in "(" literals ")").
 func (p *parser) parseComparisonOrIn() (Node, error) {
 	start := p.peek()
 	fn, field, err := p.parseOperand()
@@ -306,24 +311,9 @@ func (p *parser) parseComparisonOrIn() (Node, error) {
 
 	if p.keyword("in") {
 		p.next()
-		if _, err := p.expect(TokenLParen, "'(' after in"); err != nil {
-			return nil, err
-		}
-		var values []Literal
-		for {
-			lit, err := p.parseLiteral()
-			if err != nil {
-				return nil, err
-			}
-			values = append(values, lit)
-			if p.peek().Kind == TokenComma {
-				p.next()
-				continue
-			}
-			break
-		}
-		if _, err := p.expect(TokenRParen, "')'"); err != nil {
-			return nil, err
+		values, lerr := p.parseLiteralList()
+		if lerr != nil {
+			return nil, lerr
 		}
 		return &In{Func: fn, Field: field, Values: values, Pos: start.Pos}, nil
 	}
@@ -339,33 +329,64 @@ func (p *parser) parseComparisonOrIn() (Node, error) {
 	return &Compare{Func: fn, Field: field, Op: op, Literal: lit, Pos: start.Pos}, nil
 }
 
-// parseOperand: [func "("] field [")"]
-func (p *parser) parseOperand() (AggFunc, Field, error) {
-	t := p.peek()
-	if t.Kind == TokenIdent {
-		switch strings.ToLower(t.Text) {
-		case "min", "max", "count", "length":
-			// Function form only when followed by '('.
-			if p.tokens[p.pos+1].Kind == TokenLParen {
-				fn := AggFunc(strings.ToLower(t.Text))
-				p.next()
-				p.next() // '('
-				field, err := p.parseField()
-				if err != nil {
-					return FuncNone, Field{}, err
-				}
-				if _, err := p.expect(TokenRParen, "')'"); err != nil {
-					return FuncNone, Field{}, err
-				}
-				return fn, field, nil
-			}
-		}
+// parseLiteralList: "(" literal {"," literal} ")".
+func (p *parser) parseLiteralList() ([]Literal, error) {
+	if _, err := p.expect(TokenLParen, "'(' after in"); err != nil {
+		return nil, err
 	}
-	field, err := p.parseField()
-	return FuncNone, field, err
+	var values []Literal
+	for {
+		lit, err := p.parseLiteral()
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, lit)
+		if p.peek().Kind != TokenComma {
+			break
+		}
+		p.next()
+	}
+	if _, err := p.expect(TokenRParen, "')'"); err != nil {
+		return nil, err
+	}
+	return values, nil
 }
 
-// parseField: ident | "link" "." ident | "type"
+// parseOperand: [func "("] field [")"].
+func (p *parser) parseOperand() (AggFunc, Field, error) {
+	fn, ok := p.operandFunc()
+	if !ok {
+		field, err := p.parseField()
+		return FuncNone, field, err
+	}
+	p.next()
+	p.next() // '('
+	field, err := p.parseField()
+	if err != nil {
+		return FuncNone, Field{}, err
+	}
+	if _, err := p.expect(TokenRParen, "')'"); err != nil {
+		return FuncNone, Field{}, err
+	}
+	return fn, field, nil
+}
+
+// operandFunc reports the function that the next tokens call. The function
+// form applies only when the name is followed by '('.
+func (p *parser) operandFunc() (AggFunc, bool) {
+	t := p.peek()
+	if t.Kind != TokenIdent || p.tokens[p.pos+1].Kind != TokenLParen {
+		return FuncNone, false
+	}
+	switch name := strings.ToLower(t.Text); name {
+	case "min", "max", "count", "length":
+		return AggFunc(name), true
+	default:
+		return FuncNone, false
+	}
+}
+
+// parseField: ident | "link" "." ident | "type".
 func (p *parser) parseField() (Field, error) {
 	t, err := p.expect(TokenIdent, "an attribute name")
 	if err != nil {
@@ -387,20 +408,36 @@ func (p *parser) parseField() (Field, error) {
 	return Field{Scope: ScopeEntity, Name: name, Pos: t.Pos}, nil
 }
 
-// unitStopWords are identifiers that must never be swallowed as a number's
-// unit suffix: the logical connectives and word-form operators that can
-// legitimately follow a bare number (`weight > 5 and ...`).
-var unitStopWords = map[string]bool{
-	"and": true, "or": true, "not": true, "in": true,
-	"eq": true, "neq": true, "gt": true, "gte": true, "lt": true, "lte": true, "isa": true,
+// isUnitStopWord reports whether a lower-case word must never be swallowed
+// as a number's unit suffix: the logical connectives and word-form operators
+// that can legitimately follow a bare number (`weight > 5 and ...`).
+func isUnitStopWord(w string) bool {
+	switch w {
+	case "and", "or", "not", "in", "eq", "neq", "gt", "gte", "lt", "lte", "isa":
+		return true
+	}
+	return false
 }
 
-// wordOps maps word aliases onto symbolic comparison operators.
-var wordOps = map[string]CompareOp{
-	"eq": CmpEq, "neq": CmpNeq,
-	"gt": CmpGt, "gte": CmpGte,
-	"lt": CmpLt, "lte": CmpLte,
-	"isa": CmpIsa,
+// wordOp maps a lower-case word alias onto its symbolic comparison operator.
+func wordOp(w string) (CompareOp, bool) {
+	switch w {
+	case "eq":
+		return CmpEq, true
+	case "neq":
+		return CmpNeq, true
+	case "gt":
+		return CmpGt, true
+	case "gte":
+		return CmpGte, true
+	case "lt":
+		return CmpLt, true
+	case "lte":
+		return CmpLte, true
+	case "isa":
+		return CmpIsa, true
+	}
+	return "", false
 }
 
 func (p *parser) parseCompareOp() (CompareOp, error) {
@@ -410,7 +447,7 @@ func (p *parser) parseCompareOp() (CompareOp, error) {
 		return CompareOp(t.Text), nil
 	}
 	if t.Kind == TokenIdent {
-		if op, ok := wordOps[strings.ToLower(t.Text)]; ok {
+		if op, ok := wordOp(strings.ToLower(t.Text)); ok {
 			p.next()
 			return op, nil
 		}
@@ -430,7 +467,7 @@ func (p *parser) parseLiteral() (Literal, error) {
 		// Optional unit suffix: `5.5 kg`. A bare identifier right after the
 		// number that is not a logical keyword is the unit; the binder folds
 		// it into the attribute's base unit for quantity comparisons.
-		if u := p.peek(); u.Kind == TokenIdent && !unitStopWords[strings.ToLower(u.Text)] {
+		if u := p.peek(); u.Kind == TokenIdent && !isUnitStopWord(strings.ToLower(u.Text)) {
 			p.next()
 			lit.Unit = u.Text
 		}

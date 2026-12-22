@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -66,7 +65,7 @@ func TestMediaWritePathPostgres(t *testing.T) {
 
 		// Writing a media value by hand, the way an API client would.
 		writeMedia := func(ctx context.Context, typeID, attrID, entity, key string, mime string, size int64) error {
-			raw, _ := json.Marshal(map[string]any{
+			raw := mustJSON(map[string]any{
 				"object_key": key, "mime": mime, "size": size,
 			})
 			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
@@ -76,7 +75,7 @@ func TestMediaWritePathPostgres(t *testing.T) {
 			return err
 		}
 
-		Convey("Tenant B cannot mint a value referencing tenant A's object key", func() {
+		Convey("When tenant B cannot mint a value referencing tenant A's object key", func() {
 			err := writeMedia(ctxB, typeB, attrB, "b1", keyA, "image/png", 1)
 
 			Convey("Then the write is rejected", func() {
@@ -98,12 +97,12 @@ func TestMediaWritePathPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("An unknown object key is rejected for its own tenant too", func() {
+		Convey("When an unknown object key is rejected for its own tenant too", func() {
 			err := writeMedia(ctxA, typeA, attrA, "a2", "01NOTREAL.png", "image/png", 1)
 			So(err, ShouldNotBeNil)
 			So(err.Error(), ShouldContainSubstring, "unknown media object key")
 
-			Convey("And another tenant's real key is refused the same way", func() {
+			Convey("Then another tenant's real key is refused the same way", func() {
 				// Same message shape either way, so a caller cannot use the
 				// error to learn whether a key exists in another tenant.
 				other := writeMedia(ctxB, typeB, attrB, "b2", keyA, "image/png", 1)
@@ -113,7 +112,7 @@ func TestMediaWritePathPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("A same-tenant write inherits the stored metadata rather than declaring it", func() {
+		Convey("When a same-tenant write inherits the stored metadata rather than declaring it", func() {
 			// The caller lies about the type and the size; both are discarded.
 			So(writeMedia(ctxA, typeA, attrA, "a3", keyA, "application/x-lies", 999999), ShouldBeNil)
 
@@ -136,7 +135,7 @@ func TestMediaWritePathPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("Blob GC is reference-counted", func() {
+		Convey("When blob GC is reference-counted", func() {
 			// Two entities of the same tenant referencing one key.
 			So(writeMedia(ctxA, typeA, attrA, "a4", keyA, "text/plain", 1), ShouldBeNil)
 

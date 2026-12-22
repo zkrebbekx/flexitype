@@ -7,18 +7,18 @@
 package dedup
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 
-	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
-	domaintypedef "github.com/zkrebbekx/flexitype/domain/typedef"
-
 	"github.com/zkrebbekx/flexitype/application/appctx"
 	"github.com/zkrebbekx/flexitype/application/uow"
+	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
+	domaintypedef "github.com/zkrebbekx/flexitype/domain/typedef"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
@@ -146,7 +146,8 @@ func (i *Interactor) CreateRule(ctx context.Context, in CreateRuleInput) (*Rule,
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", in.TypeDefinitionID); err != nil {
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", in.TypeDefinitionID)
+	if err != nil {
 		return nil, err
 	}
 	attr, err := i.attrs.Get(ctx, attrID)
@@ -254,7 +255,7 @@ func (i *Interactor) Scan(ctx context.Context, rawRuleID string) (*ScanOutput, e
 		return nil, domainerrors.NewNotFound("match_rule", rawRuleID)
 	}
 
-	entities, values, truncated, err := i.loadEntityValues(ctx, attrID)
+	loaded, err := i.loadEntityValues(ctx, attrID)
 	if err != nil {
 		return nil, err
 	}
@@ -263,29 +264,35 @@ func (i *Interactor) Scan(ctx context.Context, rawRuleID string) (*ScanOutput, e
 		return nil, err
 	}
 
-	candidates, budgetHit := matchPairs(rule, entities, values, dismissed, i.now().Add(maxScanDuration), i.now)
-	truncated = truncated || budgetHit
-	sort.SliceStable(candidates, func(a, b int) bool {
-		if candidates[a].Score != candidates[b].Score {
-			return candidates[a].Score > candidates[b].Score
-		}
-		if candidates[a].EntityA != candidates[b].EntityA {
-			return candidates[a].EntityA < candidates[b].EntityA
-		}
-		return candidates[a].EntityB < candidates[b].EntityB
+	candidates, budgetHit := matchPairs(rule, loaded.entities, loaded.values, dismissed, i.now().Add(maxScanDuration), i.now)
+	truncated := loaded.truncated || budgetHit
+	slices.SortStableFunc(candidates, func(x, y Candidate) int {
+		return cmp.Or(
+			cmp.Compare(y.Score, x.Score),
+			cmp.Compare(x.EntityA, y.EntityA),
+			cmp.Compare(x.EntityB, y.EntityB),
+		)
 	})
 	return &ScanOutput{RuleID: id.String(), Strategy: rule.Strategy, Candidates: candidates, Truncated: truncated}, nil
 }
 
+// entityValues is one value per entity of an attribute, in matching order.
+// truncated reports that the scan stopped at maxScanEntities.
+type entityValues struct {
+	entities, values []string
+	truncated        bool
+}
+
 // loadEntityValues collects the first live value each entity holds for the
 // attribute, capped at maxScanEntities.
-func (i *Interactor) loadEntityValues(ctx context.Context, attrID valueobjects.AttributeDefinitionID) (entities []string, values []string, truncated bool, err error) {
+func (i *Interactor) loadEntityValues(ctx context.Context, attrID valueobjects.AttributeDefinitionID) (entityValues, error) {
+	var entities, values []string
 	seen := map[valueobjects.EntityID]bool{}
 	page := db.Page{Limit: 500}
 	for {
 		batch, _, err := i.values.ListByDefinition(ctx, attrID, page)
 		if err != nil {
-			return nil, nil, false, err
+			return entityValues{}, err
 		}
 		for _, av := range batch {
 			if seen[av.EntityID()] {
@@ -293,7 +300,7 @@ func (i *Interactor) loadEntityValues(ctx context.Context, attrID valueobjects.A
 			}
 			seen[av.EntityID()] = true
 			if len(entities) >= maxScanEntities {
-				return entities, values, true, nil
+				return entityValues{entities, values, true}, nil
 			}
 			entities = append(entities, av.EntityID().String())
 			values = append(values, av.Value().String())
@@ -304,7 +311,7 @@ func (i *Interactor) loadEntityValues(ctx context.Context, attrID valueobjects.A
 		}
 		page.Cursor = db.EncodeKeyset(batch[len(batch)-1].ID().String())
 	}
-	return entities, values, false, nil
+	return entityValues{entities, values, false}, nil
 }
 
 // dismissedSet returns the dismissed pairs as canonical "a\x00b" keys.
@@ -344,65 +351,87 @@ func matchPairs(rule Rule, entities, values []string, dismissed map[string]bool,
 
 	switch rule.Strategy {
 	case StrategyExact, StrategyCaseInsensitive:
-		buckets := map[string][]int{}
-		for idx, v := range values {
-			key := v
-			if rule.Strategy == StrategyCaseInsensitive {
-				key = strings.ToLower(strings.TrimSpace(v))
-			}
-			buckets[key] = append(buckets[key], idx)
-		}
-		for _, idxs := range buckets {
-			for x := 0; x < len(idxs); x++ {
-				for y := x + 1; y < len(idxs); y++ {
-					add(idxs[x], idxs[y], 1)
-				}
-			}
-		}
+		exactPairs(rule.Strategy, values, add)
 	case StrategyTrigram:
-		// Extract each value's sorted trigram set and index which values hold
-		// each trigram.
-		grams := make([][]string, len(values))
-		index := map[string][]int{}
-		for idx, v := range values {
-			g := trigrams(v)
-			grams[idx] = g
-			for _, t := range g {
-				index[t] = append(index[t], idx)
-			}
-		}
-		// For each value, the only possible partners are the ones sharing a
-		// trigram; gather them from the index (keeping y > x so each unordered
-		// pair is scored once) and Jaccard just those.
-		partners := map[int]struct{}{}
-		for x := 0; x < len(values); x++ {
-			if len(grams[x]) == 0 {
-				continue
-			}
-			if !deadline.IsZero() && x%512 == 0 && now().After(deadline) {
-				return out, true
-			}
-			clear(partners)
-			for _, t := range grams[x] {
-				for _, y := range index[t] {
-					if y > x {
-						partners[y] = struct{}{}
-					}
-				}
-			}
-			for y := range partners {
-				if score := jaccard(grams[x], grams[y]); score >= rule.Threshold {
-					add(x, y, score)
-				}
-			}
+		if trigramPairs(rule.Threshold, values, add, deadline, now) {
+			return out, true
 		}
 	}
 	return out, false
 }
 
+// exactPairs reports every pair of values that are equal, or equal after
+// case folding and trimming for the case-insensitive strategy.
+func exactPairs(strategy Strategy, values []string, add func(ai, bi int, score float64)) {
+	buckets := map[string][]int{}
+	for idx, v := range values {
+		key := v
+		if strategy == StrategyCaseInsensitive {
+			key = strings.ToLower(strings.TrimSpace(v))
+		}
+		buckets[key] = append(buckets[key], idx)
+	}
+	for _, idxs := range buckets {
+		for x := range idxs {
+			for y := x + 1; y < len(idxs); y++ {
+				add(idxs[x], idxs[y], 1)
+			}
+		}
+	}
+}
+
+// trigramPairs reports every pair of values whose trigram sets have a
+// Jaccard similarity of at least threshold. It reports true when it stopped
+// at the deadline.
+func trigramPairs(threshold float64, values []string, add func(ai, bi int, score float64), deadline time.Time, now func() time.Time) bool {
+	// Extract each value's sorted trigram set and index which values hold
+	// each trigram.
+	grams := make([][]string, len(values))
+	index := map[string][]int{}
+	for idx, v := range values {
+		g := trigrams(v)
+		grams[idx] = g
+		for _, t := range g {
+			index[t] = append(index[t], idx)
+		}
+	}
+	// For each value, the only possible partners are the ones sharing a
+	// trigram; gather them from the index (keeping y > x so each unordered
+	// pair is scored once) and Jaccard just those.
+	partners := map[int]struct{}{}
+	for x := range values {
+		if len(grams[x]) == 0 {
+			continue
+		}
+		if !deadline.IsZero() && x%512 == 0 && now().After(deadline) {
+			return true
+		}
+		gatherPartners(partners, x, grams[x], index)
+		for y := range partners {
+			if score := jaccard(grams[x], grams[y]); score >= threshold {
+				add(x, y, score)
+			}
+		}
+	}
+	return false
+}
+
+// gatherPartners fills partners with the values after x that share at least
+// one of x's trigrams. Keeping y > x scores each unordered pair once.
+func gatherPartners(partners map[int]struct{}, x int, grams []string, index map[string][]int) {
+	clear(partners)
+	for _, t := range grams {
+		for _, y := range index[t] {
+			if y > x {
+				partners[y] = struct{}{}
+			}
+		}
+	}
+}
+
 // canonicalPair orders two entity ids so a pair has one representation
 // regardless of comparison direction.
-func canonicalPair(a, b string) (string, string) {
+func canonicalPair(a, b string) (lo, hi string) {
 	if a <= b {
 		return a, b
 	}
@@ -429,7 +458,7 @@ func trigrams(s string) []string {
 	for g := range set {
 		out = append(out, g)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

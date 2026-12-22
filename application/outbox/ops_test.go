@@ -17,6 +17,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
+// Errors that this file's tests inject.
+var (
+	errBoom = errors.New("boom")
+)
+
 // fakeOpsStore records the filters the usecase builds and serves canned
 // parked rows, so tenant stamping, id validation and paging are observable
 // without a database.
@@ -45,6 +50,7 @@ func (s *fakeOpsStore) Redrive(_ context.Context, _ db.Transactor, f ParkedFilte
 // application factory.
 type hookTx struct {
 	db.TxMarker
+
 	pre []db.Hook
 }
 
@@ -173,7 +179,7 @@ func TestOutboxOps(t *testing.T) {
 		})
 
 		Convey("When the store fails a redrive", func() {
-			store.err = errors.New("boom")
+			store.err = errBoom
 			_, err := ops.Redrive(ctx, RedriveInput{})
 
 			Convey("Then the error surfaces and the relay is not nudged", func() {

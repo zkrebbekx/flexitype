@@ -12,10 +12,18 @@ import (
 	"github.com/zkrebbekx/flexitype/internal/safedial"
 )
 
+// Errors that this file's tests inject.
+var (
+	errDBDown           = errors.New("db down")
+	errLeaseTableLocked = errors.New("lease table locked")
+	errClaimConflict    = errors.New("claim conflict")
+)
+
 // countingDeliveryStore records how often the worker polled it and can be
 // told to fail either the lease-release or the claim step.
 type countingDeliveryStore struct {
 	fakeDeliveryStore
+
 	mu         sync.Mutex
 	passes     chan struct{}
 	releaseErr error
@@ -76,7 +84,7 @@ func TestWorkerOptions(t *testing.T) {
 	})
 
 	Convey("Given a worker with no error observer", t, func() {
-		store := &countingDeliveryStore{releaseErr: errors.New("db down")}
+		store := &countingDeliveryStore{releaseErr: errDBDown}
 		w := NewWorker(store)
 
 		Convey("When a pass fails", func() {
@@ -101,7 +109,7 @@ func TestWorkerPassErrorPaths(t *testing.T) {
 		ctx := context.Background()
 
 		Convey("When releasing expired leases fails", func() {
-			store := &countingDeliveryStore{releaseErr: errors.New("lease table locked")}
+			store := &countingDeliveryStore{releaseErr: errLeaseTableLocked}
 			w := NewWorker(store, WithWorkerErrorObserver(observe))
 			w.pass(ctx)
 
@@ -114,7 +122,7 @@ func TestWorkerPassErrorPaths(t *testing.T) {
 		})
 
 		Convey("When claiming due deliveries fails", func() {
-			store := &countingDeliveryStore{claimErr: errors.New("claim conflict")}
+			store := &countingDeliveryStore{claimErr: errClaimConflict}
 			w := NewWorker(store, WithWorkerErrorObserver(observe))
 			w.pass(ctx)
 

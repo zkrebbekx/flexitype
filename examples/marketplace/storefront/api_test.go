@@ -15,9 +15,9 @@ import (
 )
 
 // shopperGet drives the shopper API and returns the decoded body.
-func shopperGet(handler http.Handler, path string) (int, map[string]any) {
+func shopperGet(handler http.Handler, path string) (status int, decoded map[string]any) {
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody))
 	var body map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
 	return rec.Code, body
@@ -144,7 +144,7 @@ func TestInternalEndpointsRequireTheSharedCredential(t *testing.T) {
 
 		Convey("When a caller registers a merchant with no credential", func() {
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPut, "/internal/merchants/merchant-a",
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPut, "/internal/merchants/merchant-a",
 				jsonBody(`{"display_name":"X","token":"ft_a_b","webhook_secret":"s"}`))
 			handler.ServeHTTP(rec, req)
 
@@ -155,7 +155,7 @@ func TestInternalEndpointsRequireTheSharedCredential(t *testing.T) {
 
 		Convey("When a caller starts a backfill with the wrong credential", func() {
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPost, "/internal/merchants/merchant-a/backfill", nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/merchants/merchant-a/backfill", http.NoBody)
 			req.Header.Set("X-Internal-Token", "guessed")
 			handler.ServeHTTP(rec, req)
 
@@ -166,7 +166,7 @@ func TestInternalEndpointsRequireTheSharedCredential(t *testing.T) {
 
 		Convey("When the platform registers a merchant with the shared credential", func() {
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPut, "/internal/merchants/merchant-a",
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPut, "/internal/merchants/merchant-a",
 				jsonBody(`{"display_name":"Merchant A","token":"ft_a_b","webhook_secret":"s"}`))
 			req.Header.Set("X-Internal-Token", "internal-token")
 			handler.ServeHTTP(rec, req)
@@ -175,7 +175,7 @@ func TestInternalEndpointsRequireTheSharedCredential(t *testing.T) {
 				So(rec.Code, ShouldEqual, http.StatusNoContent)
 			})
 
-			Convey("And the shopper merchant list never carries the token", func() {
+			Convey("Then the shopper merchant list never carries the token", func() {
 				_, body := shopperGet(handler, "/api/store")
 				raw, err := json.Marshal(body)
 				So(err, ShouldBeNil)
@@ -221,7 +221,7 @@ func TestProductImageRedirectsToASignedLink(t *testing.T) {
 				NewIngest("merchant-a", store, NewDebouncer(0, func(context.Context, entityKey) error { return nil }, quietLogger()), quietLogger()))
 
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/products/shot-1/image", nil))
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/products/shot-1/image", http.NoBody))
 
 			Convey("Then the shopper is redirected instead of being served the bytes", func() {
 				So(rec.Code, ShouldEqual, http.StatusFound)
@@ -231,12 +231,12 @@ func TestProductImageRedirectsToASignedLink(t *testing.T) {
 				So(rec.Header().Get("Location"), ShouldStartWith, baseURL+"/media/signed/")
 			})
 
-			Convey("And the link carries no merchant token", func() {
+			Convey("Then the link carries no merchant token", func() {
 				So(rec.Header().Get("Location"), ShouldNotContainSubstring, accounts["merchant-a"].token)
 			})
 
-			Convey("And following it with no credential returns the bytes", func() {
-				resp, gerr := http.Get(rec.Header().Get("Location"))
+			Convey("Then following it with no credential returns the bytes", func() {
+				resp, gerr := httpGet(http.DefaultClient, rec.Header().Get("Location"))
 				So(gerr, ShouldBeNil)
 				defer func() { _ = resp.Body.Close() }()
 				body, rerr := io.ReadAll(resp.Body)
@@ -251,7 +251,7 @@ func TestProductImageRedirectsToASignedLink(t *testing.T) {
 				NewIngest("merchant-a", store, NewDebouncer(0, func(context.Context, entityKey) error { return nil }, quietLogger()), quietLogger()))
 
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/products/shot-1/image", nil))
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/products/shot-1/image", http.NoBody))
 
 			Convey("Then it proxies the bytes as it always did", func() {
 				So(rec.Code, ShouldEqual, http.StatusOK)
@@ -312,7 +312,7 @@ func TestAStorefrontServesOneMerchant(t *testing.T) {
 
 		Convey("When the platform registers a DIFFERENT merchant's credential", func() {
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPut, "/internal/merchants/merchant-b",
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPut, "/internal/merchants/merchant-b",
 				jsonBody(`{"display_name":"Merchant B","token":"ft_b_c","webhook_secret":"s"}`))
 			req.Header.Set("X-Internal-Token", "internal-token")
 			handler.ServeHTTP(rec, req)

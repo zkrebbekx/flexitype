@@ -31,7 +31,9 @@ const RedactedMarker = "redacted"
 // valueFields are the payload keys that carry an attribute value. They cover
 // the value events (Set.value, Updated.old_value/new_value, Removed.value)
 // and the value snapshots the activity log stores.
-var valueFields = []string{"value", "old_value", "new_value"}
+func valueFields() []string {
+	return []string{"value", "old_value", "new_value"}
+}
 
 // Resolver answers read and write questions about attributes identified by
 // ID rather than by internal name. It batches the definition lookups it
@@ -181,12 +183,12 @@ func MaskPayload(raw json.RawMessage) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return raw, nil
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	obj, ok := decodeObject(raw)
+	if !ok {
 		return raw, nil
 	}
 	masked := false
-	for _, f := range valueFields {
+	for _, f := range valueFields() {
 		if _, ok := obj[f]; ok {
 			obj[f] = json.RawMessage("null")
 			masked = true
@@ -216,4 +218,11 @@ func dedupe(ids []valueobjects.AttributeDefinitionID) []valueobjects.AttributeDe
 		out = append(out, id)
 	}
 	return out
+}
+
+// decodeObject decodes a JSON object. It reports false for any other JSON
+// value, which the caller passes through unchanged.
+func decodeObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	var obj map[string]json.RawMessage
+	return obj, json.Unmarshal(raw, &obj) == nil
 }

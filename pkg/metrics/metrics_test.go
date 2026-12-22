@@ -32,7 +32,7 @@ func TestMetrics(t *testing.T) {
 
 		serve := func(method, path string) *httptest.ResponseRecorder {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+			r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), method, path, http.NoBody))
 			return w
 		}
 

@@ -68,7 +68,7 @@ func TestParseAnyLiteral(t *testing.T) {
 			}}
 
 			Convey("Then it becomes the same map a variable would produce", func() {
-				got := parseAnyLiteral(obj).(map[string]any)
+				got := as[map[string]any](parseAnyLiteral(obj))
 				So(got["__typename"], ShouldEqual, "Product")
 				So(got["entityId"], ShouldEqual, "prod1")
 			})

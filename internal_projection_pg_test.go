@@ -42,7 +42,6 @@ func TestInternalProjectionReadYourWritesPostgres(t *testing.T) {
 	}
 
 	for _, mode := range modes {
-		mode := mode
 		Convey("Given a Postgres service ("+mode.name+"), the relay never run", t, func() {
 			truncateAll(t, pool)
 			svc := flexitype.New(pool, mode.opts...)

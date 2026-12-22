@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -48,9 +47,10 @@ func newMatchesFixture(t *testing.T, svc *flexitype.Service) matchesFixture {
 	attrs, err := ia.TypeDefinitions().EffectiveAttributes(ctx, person.ID.String())
 	So(err, ShouldBeNil)
 	set := func(name, value string) {
-		for _, a := range attrs {
+		for i := range attrs {
+			a := &attrs[i]
 			if a.Attribute.InternalName == name {
-				raw, _ := json.Marshal(value)
+				raw := mustJSON(value)
 				_, werr := ia.Values().Set(ctx, appvalue.SetInput{
 					AttributeDefinitionID: a.Attribute.ID.String(), EntityID: "e1",
 					TypeDefinitionID: person.ID.String(), Value: raw,
@@ -62,9 +62,10 @@ func newMatchesFixture(t *testing.T, svc *flexitype.Service) matchesFixture {
 	set("first_name", "alice")
 	set("last_name", "smith")
 	set("secret_note", "confidential")
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		if a.Attribute.InternalName == "qty" {
-			raw, _ := json.Marshal(424242)
+			raw := mustJSON(424242)
 			_, werr := ia.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: a.Attribute.ID.String(), EntityID: "e1",
 				TypeDefinitionID: person.ID.String(), Value: raw,

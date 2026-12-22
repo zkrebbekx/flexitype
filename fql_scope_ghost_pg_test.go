@@ -60,11 +60,12 @@ func seedSingleDimensionScopes(ctx context.Context, t *testing.T, svc *flexitype
 	blurbID := mkScoped("blurb", true, true)
 
 	setScoped := func(attrID, entity, locale, channel string, v string) {
-		raw, _ := json.Marshal(v)
-		if _, err := it.Values().Set(ctx, appvalue.SetInput{
+		raw := mustJSON(v)
+		_, err := it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: attrID, EntityID: entity, Locale: locale, Channel: channel,
 			Value: json.RawMessage(raw),
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("set scoped value: %v", err)
 		}
 	}
@@ -153,11 +154,11 @@ func seedGhostCounterparts(ctx context.Context, t *testing.T, svc *flexitype.Ser
 		t.Fatalf("create part: %v", err)
 	}
 	mkAttr := func(typeID, name string) string {
-		a, err := it.Attributes().Create(ctx, appattribute.CreateInput{
+		a, aerr := it.Attributes().Create(ctx, appattribute.CreateInput{
 			TypeDefinitionID: typeID, InternalName: name, DisplayName: name, DataType: "string",
 		})
-		if err != nil {
-			t.Fatalf("create attr %s: %v", name, err)
+		if aerr != nil {
+			t.Fatalf("create attr %s: %v", name, aerr)
 		}
 		return a.ID.String()
 	}
@@ -173,7 +174,7 @@ func seedGhostCounterparts(ctx context.Context, t *testing.T, svc *flexitype.Ser
 	}
 
 	set := func(attrID, entity, v string) string {
-		raw, _ := json.Marshal(v)
+		raw := mustJSON(v)
 		snap, err := it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: attrID, EntityID: entity, Value: json.RawMessage(raw),
 		})
@@ -189,9 +190,10 @@ func seedGhostCounterparts(ctx context.Context, t *testing.T, svc *flexitype.Ser
 	set(codeID, "c3", "C3")
 
 	link := func(parent, child string) {
-		if _, err := it.Relationships().Link(ctx, apprelationship.LinkInput{
+		_, err := it.Relationships().Link(ctx, apprelationship.LinkInput{
 			DefinitionID: contains.ID.String(), ParentEntity: parent, ChildEntity: child,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("link %s->%s: %v", parent, child, err)
 		}
 	}

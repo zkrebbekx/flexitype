@@ -77,10 +77,14 @@ func TestResolveMergeRules(t *testing.T) {
 			FieldPermissions: map[string]string{"salary": "none"},
 		}
 		grants := []RoleGrant{
-			{Name: "reader", Scopes: []Scope{ScopeRead},
-				FieldPermissions: map[string]string{"salary": "read", "ssn": "none"}},
-			{Name: "editor", Scopes: []Scope{ScopeWrite},
-				FieldPermissions: map[string]string{"salary": "write"}},
+			{
+				Name: "reader", Scopes: []Scope{ScopeRead},
+				FieldPermissions: map[string]string{"salary": "read", "ssn": "none"},
+			},
+			{
+				Name: "editor", Scopes: []Scope{ScopeWrite},
+				FieldPermissions: map[string]string{"salary": "write"},
+			},
 		}
 
 		Convey("When the roles are merged in", func() {
@@ -109,8 +113,10 @@ func TestResolveMergeRules(t *testing.T) {
 		// UpsertRole refuses admin, so this row can only come from a direct
 		// database edit or from before that rule. Dropping it here means the
 		// escalation cannot be reached either way.
-		base := Account{ID: "a1", TenantID: "acme", Scopes: []Scope{ScopeRead},
-			FieldPermissions: map[string]string{"salary": "none"}}
+		base := Account{
+			ID: "a1", TenantID: "acme", Scopes: []Scope{ScopeRead},
+			FieldPermissions: map[string]string{"salary": "none"},
+		}
 		grants := []RoleGrant{{Name: "ops", Scopes: []Scope{ScopeAdmin, ScopeWrite}}}
 
 		Convey("When it is merged in", func() {

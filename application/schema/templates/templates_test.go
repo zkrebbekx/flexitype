@@ -33,7 +33,7 @@ func TestCuratedTemplates(t *testing.T) {
 				So(tmpl.Name, ShouldEqual, summary.Name)
 				So(tmpl.Bundle, ShouldNotBeNil)
 
-				Convey("And the bundle carries a schema to apply: "+summary.Name, func() {
+				Convey("Then the bundle carries a schema to apply: "+summary.Name, func() {
 					raw, err := json.Marshal(tmpl.Bundle)
 					So(err, ShouldBeNil)
 					So(len(raw), ShouldBeGreaterThan, 2)

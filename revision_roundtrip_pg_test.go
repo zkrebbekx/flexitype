@@ -67,8 +67,8 @@ func TestRevisionRoundTripPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(attrID string, v any) error {
-			raw, _ := json.Marshal(v)
-			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
+			raw := mustJSON(v)
+			_, err = svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: "p1", TypeDefinitionID: typeID, Value: raw,
 			})
 			return err

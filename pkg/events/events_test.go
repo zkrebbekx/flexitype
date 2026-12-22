@@ -3,7 +3,7 @@ package events
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +11,11 @@ import (
 	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
+)
+
+// Errors that this file's tests inject.
+var (
+	errBrokerDown = errors.New("broker down")
 )
 
 type testEvent struct {
@@ -77,7 +82,7 @@ func TestDispatcher(t *testing.T) {
 
 		Convey("When one handler fails and another panics", func() {
 			d.RegisterFunc("failing", func(context.Context, Envelope) error {
-				return fmt.Errorf("broker down")
+				return errBrokerDown
 			})
 			d.RegisterFunc("panicking", func(context.Context, Envelope) error {
 				panic("boom")
@@ -108,6 +113,7 @@ func (b *batchRecorder) Handle(_ context.Context, _ Envelope) error {
 	b.envs++
 	return nil
 }
+
 func (b *batchRecorder) HandleBatch(_ context.Context, envs []Envelope) error {
 	b.batches++
 	b.envs += len(envs)

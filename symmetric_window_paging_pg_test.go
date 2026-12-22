@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -53,7 +52,7 @@ func TestSymmetricWindowPagingPostgres(t *testing.T) {
 		})
 		So(err, ShouldBeNil)
 		for _, e := range []string{"a", "b", "c", "d"} {
-			raw, _ := json.Marshal(e)
+			raw := mustJSON(e)
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: name.ID.String(), EntityID: e,
 				TypeDefinitionID: person.ID.String(), Value: raw,
@@ -80,7 +79,7 @@ func TestSymmetricWindowPagingPostgres(t *testing.T) {
 		// canonicalizes the pair — so the row is written directly, which is
 		// exactly how it exists in a deployment: written before that guard,
 		// or by a migration.
-		_, err = pool.Exec(`INSERT INTO flexitype_relationship
+		_, err = pool.ExecContext(context.Background(), `INSERT INTO flexitype_relationship
 			(id, tenant_id, relationship_definition_id, parent_entity_id, child_entity_id, created_at, updated_at)
 			VALUES ($1, $2, $3, 'b', 'a', now(), now())`,
 			ulid.New().String(), valueobjects.DefaultTenant.String(), peer.ID.String())
@@ -121,7 +120,7 @@ func TestSymmetricWindowPagingPostgres(t *testing.T) {
 				So(seen, ShouldResemble, []string{"b", "c", "d"})
 			})
 
-			Convey("And the total matches what the pages return", func() {
+			Convey("Then the total matches what the pages return", func() {
 				So(total, ShouldEqual, len(seen))
 			})
 		})

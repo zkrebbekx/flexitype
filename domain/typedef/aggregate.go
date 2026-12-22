@@ -108,6 +108,18 @@ func New(in NewInput, now time.Time) (*TypeDefinition, []events.Event, error) {
 	}}, nil
 }
 
+// NewAttributeSet creates the hidden companion type a relationship
+// definition owns for its attributes. It never appears in entity-type
+// listings.
+func NewAttributeSet(tenant valueobjects.TenantID, internalName, displayName string, now time.Time) (*TypeDefinition, []events.Event, error) {
+	t, evts, err := New(NewInput{TenantID: tenant, InternalName: internalName, DisplayName: displayName}, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.kind = KindRelationshipAttributes
+	return t, evts, nil
+}
+
 // Update changes the human-facing fields, bumping the version.
 func (t *TypeDefinition) Update(displayName, description string, now time.Time) ([]events.Event, error) {
 	if t.IsArchived() {
@@ -163,18 +175,6 @@ func (t *TypeDefinition) Restore(now time.Time) ([]events.Event, error) {
 		TenantID:         t.tenantID,
 		OccurredAt:       now,
 	}}, nil
-}
-
-// NewAttributeSet creates the hidden companion type a relationship
-// definition owns for its attributes. It never appears in entity-type
-// listings.
-func NewAttributeSet(tenant valueobjects.TenantID, internalName, displayName string, now time.Time) (*TypeDefinition, []events.Event, error) {
-	t, evts, err := New(NewInput{TenantID: tenant, InternalName: internalName, DisplayName: displayName}, now)
-	if err != nil {
-		return nil, nil, err
-	}
-	t.kind = KindRelationshipAttributes
-	return t, evts, nil
 }
 
 // ID returns the aggregate identifier.

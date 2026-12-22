@@ -178,7 +178,7 @@ func TestProvisioning(t *testing.T) {
 				So(tenant.Active, ShouldBeTrue)
 			})
 
-			Convey("And creating a tenant with the same name conflicts", func() {
+			Convey("Then creating a tenant with the same name conflicts", func() {
 				_, err := it.CreateTenant(ctx, "acme")
 				So(domainerrors.IsConflict(err), ShouldBeTrue)
 			})
@@ -209,7 +209,7 @@ func TestProvisioning(t *testing.T) {
 				So(serviceaccount.VerifySecret(secret, store.hashes[id]), ShouldBeNil)
 			})
 
-			Convey("And the secret is never stored in plaintext", func() {
+			Convey("Then the secret is never stored in plaintext", func() {
 				So(store.hashes[out.Account.ID.String()], ShouldNotContainSubstring, out.Token)
 				So(store.hashes[out.Account.ID.String()], ShouldHaveLength, 64) // hex sha-256
 			})
@@ -356,7 +356,7 @@ func TestRoles(t *testing.T) {
 			})
 		})
 
-		Convey("And a reader role that exists", func() {
+		Convey("When a reader role that exists", func() {
 			_, err := it.UpsertRole(ctx, admin.UpsertRoleInput{
 				TenantName: "acme", Name: "reader", Scopes: []string{"read"},
 			})
@@ -396,7 +396,7 @@ func TestRoles(t *testing.T) {
 				})
 			})
 
-			Convey("And an account with no roles", func() {
+			Convey("When an account with no roles", func() {
 				out, err := it.CreateAccount(ctx, admin.CreateAccountInput{
 					TenantName: "acme", Name: "analyst", Scopes: []string{"read"},
 				})
@@ -507,7 +507,8 @@ type fakeInvalidator struct {
 	tenants  []string
 }
 
-func (f *fakeInvalidator) Invalidate(accountID string)      { f.accounts = append(f.accounts, accountID) }
+func (f *fakeInvalidator) Invalidate(accountID string) { f.accounts = append(f.accounts, accountID) }
+
 func (f *fakeInvalidator) InvalidateTenant(tenantID string) { f.tenants = append(f.tenants, tenantID) }
 
 func TestRoleSafety(t *testing.T) {
@@ -530,7 +531,7 @@ func TestRoleSafety(t *testing.T) {
 			})
 		})
 
-		Convey("And an existing role", func() {
+		Convey("When an existing role", func() {
 			created, err := it.UpsertRole(ctx, admin.UpsertRoleInput{
 				TenantName: "acme", Name: "reader", Scopes: []string{"read"},
 				FieldPermissions: map[string]string{"salary": "none"},
@@ -555,7 +556,7 @@ func TestRoleSafety(t *testing.T) {
 				})
 			})
 
-			Convey("And an account holding it", func() {
+			Convey("When an account holding it", func() {
 				out, err := it.CreateAccount(ctx, admin.CreateAccountInput{
 					TenantName: "acme", Name: "analyst", Roles: []string{"reader"},
 				})

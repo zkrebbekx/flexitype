@@ -40,7 +40,8 @@ func (i *Interactor) UploadMedia(ctx context.Context, rawTypeID, entityID, rawAt
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, def.TenantID(), "attribute_definition", rawAttrID); err != nil {
+	err = uow.EnsureTenant(ctx, def.TenantID(), "attribute_definition", rawAttrID)
+	if err != nil {
 		return nil, err
 	}
 	if def.DataType() != valueobjects.DataTypeMedia {
@@ -66,7 +67,8 @@ func (i *Interactor) UploadMedia(ctx context.Context, rawTypeID, entityID, rawAt
 	sum := sha256.Sum256(buf)
 	key := ulid.New().String() + strings.ToLower(filepath.Ext(filename))
 
-	if err := i.blobs.Put(ctx, key, bytes.NewReader(buf), mime); err != nil {
+	err = i.blobs.Put(ctx, key, bytes.NewReader(buf), mime)
+	if err != nil {
 		return nil, err
 	}
 

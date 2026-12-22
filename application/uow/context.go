@@ -5,6 +5,7 @@ package uow
 
 import (
 	"context"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -121,6 +122,8 @@ func DenyAll() Access {
 // missing role contributes no permissions, and an empty map otherwise reads
 // as "unrestricted", so deleting a role would have converted every account
 // restricted only by it into one with full field access.
+//
+//nolint:revive // flag-parameter: admin is the principal's role, and the signature is released API.
 func AccessFromPermissions(admin bool, unresolvedRoles int, fieldPermissions map[string]string) Access {
 	if unresolvedRoles > 0 {
 		return DenyAll()
@@ -147,17 +150,6 @@ func SystemAccess() Access {
 // WithSystemAccess stamps SystemAccess onto a background context.
 func WithSystemAccess(ctx context.Context) context.Context {
 	return WithAccess(ctx, SystemAccess())
-}
-
-// level returns the effective permission for an attribute name.
-func (a Access) level(name string) Perm {
-	if p, ok := a.Attr[name]; ok {
-		return p
-	}
-	if a.Default != "" {
-		return a.Default
-	}
-	return PermWrite
 }
 
 // ReadsEverything reports whether the policy hides no attribute value from
@@ -194,6 +186,17 @@ func (a Access) CanWrite(name string) bool {
 		return true
 	}
 	return a.level(name) == PermWrite
+}
+
+// level returns the effective permission for an attribute name.
+func (a Access) level(name string) Perm {
+	if p, ok := a.Attr[name]; ok {
+		return p
+	}
+	if a.Default != "" {
+		return a.Default
+	}
+	return PermWrite
 }
 
 type accessKey struct{}
@@ -235,7 +238,7 @@ func AccessFromContextOK(ctx context.Context) (Access, bool) {
 // It is process-wide rather than per-service because it describes a
 // deployment posture, and it only ever moves toward the stricter setting, so
 // two services in one process cannot weaken each other.
-var failClosed atomic.Bool
+var failClosed atomic.Bool //nolint:gochecknoglobals // A process-wide posture by design; see the comment above.
 
 // RequireAccessPolicy makes a context with no access policy deny every
 // attribute instead of granting admin. Select it through
@@ -373,9 +376,7 @@ func WithContextValues(ctx context.Context, values map[string]valueobjects.Value
 	// Copy: the caller must not be able to mutate what a later evaluation
 	// reads, and a request-scoped map is cheap.
 	out := make(map[string]valueobjects.Value, len(values))
-	for k, v := range values {
-		out[k] = v
-	}
+	maps.Copy(out, values)
 	return context.WithValue(ctx, contextValuesKey{}, out)
 }
 

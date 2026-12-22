@@ -24,7 +24,7 @@ func TestTenantLabelCardinality(t *testing.T) {
 		m := metrics.New()
 
 		Convey("When more tenants than the cap are seen", func() {
-			for i := 0; i < metrics.MaxTenantLabels+50; i++ {
+			for i := range metrics.MaxTenantLabels + 50 {
 				m.CountTenantRequest(tenantName(i))
 				m.CountRateLimitReject(tenantName(i))
 			}
@@ -119,7 +119,7 @@ func tenantName(i int) string {
 func scrape(t *testing.T, m *metrics.Metrics) string {
 	t.Helper()
 	rec := &recorder{}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", http.NoBody)
 	So(err, ShouldBeNil)
 	m.Handler().ServeHTTP(rec, req)
 	return rec.body

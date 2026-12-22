@@ -28,14 +28,9 @@ type queryFixture struct {
 	root string
 }
 
-func newQueryFixture(searchIndex bool) *queryFixture {
+func newQueryFixture(opts ...flexitype.Option) *queryFixture {
 	ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
-	var svc *flexitype.Service
-	if searchIndex {
-		svc = flexitype.NewInMemory(flexitype.WithSearchIndex())
-	} else {
-		svc = flexitype.NewInMemory()
-	}
+	svc := flexitype.NewInMemory(opts...)
 	it := svc.Interactors(ctx)
 
 	product, err := it.TypeDefinitions().Create(ctx, apptypedef.CreateInput{
@@ -83,7 +78,7 @@ func (f *queryFixture) validate(q string) error {
 
 func TestQueryBinderRejections(t *testing.T) {
 	Convey("Given a product schema with typed attributes and relationships", t, func() {
-		f := newQueryFixture(false)
+		f := newQueryFixture()
 
 		Convey("When a query names an attribute the type does not have", func() {
 			err := f.validate(`colour = "red"`)
@@ -216,7 +211,7 @@ func TestQueryBinderRejections(t *testing.T) {
 
 func TestQueryBinderTypeField(t *testing.T) {
 	Convey("Given a product type with a bike subtype", t, func() {
-		f := newQueryFixture(false)
+		f := newQueryFixture()
 
 		Convey("When the type field is compared, listed and tested with isa", func() {
 			Convey("Then =, !=, in and isa all bind", func() {
@@ -271,7 +266,7 @@ func TestQueryBinderTypeField(t *testing.T) {
 
 func TestQueryBinderRangeAndIn(t *testing.T) {
 	Convey("Given a product schema", t, func() {
-		f := newQueryFixture(false)
+		f := newQueryFixture()
 
 		Convey("When range() bounds an ordered attribute", func() {
 			err := f.validate(`range(stock, 1, 10)`)
@@ -322,7 +317,7 @@ func TestQueryBinderRangeAndIn(t *testing.T) {
 
 func TestQueryBinderQuantityUnits(t *testing.T) {
 	Convey("Given a quantity attribute with no unit family", t, func() {
-		f := newQueryFixture(false)
+		f := newQueryFixture()
 
 		Convey("When a quantity comparison omits its unit", func() {
 			err := f.validate(`weight > 5`)
@@ -365,7 +360,7 @@ func TestQueryBinderQuantityUnits(t *testing.T) {
 
 func TestQueryExecutePaging(t *testing.T) {
 	Convey("Given products matching a query", t, func() {
-		f := newQueryFixture(true)
+		f := newQueryFixture(flexitype.WithSearchIndex())
 
 		attrs, err := f.it.Attributes().List(f.ctx, appattribute.ListInput{InternalNames: []string{"name"}})
 		So(err, ShouldBeNil)

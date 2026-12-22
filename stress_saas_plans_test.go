@@ -38,11 +38,12 @@ func TestSaaSPlans(t *testing.T) {
 		{"bool-count", `bool_flag = true`, true},
 		{"json-count", `has(meta)`, true},
 	} {
-		if _, err := it.Query().Execute(ctx, appquery.ExecuteInput{
+		_, ferr := it.Query().Execute(ctx, appquery.ExecuteInput{
 			Type: "account", Query: q.query,
 			Page: db.PageArgs{Limit: &limit, WantTotal: q.total},
-		}); err != nil {
-			t.Fatalf("%s: %v", q.label, err)
+		})
+		if ferr != nil {
+			t.Fatalf("%s: %v", q.label, ferr)
 		}
 		t.Logf("ran %s: %s", q.label, q.query)
 	}

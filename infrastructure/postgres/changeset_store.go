@@ -68,11 +68,14 @@ const changesetColumns = `id, tenant_id, name, state, require_approval, author, 
 	mutations, publish_at, created_at, updated_at, published_at, version`
 
 func (s *changesetStore) Create(ctx context.Context, cs changeset.ChangeSet) error {
-	muts, _ := json.Marshal(cs.Mutations)
+	muts, err := json.Marshal(cs.Mutations)
+	if err != nil {
+		return fmt.Errorf("encode mutations: %w", err)
+	}
 	if cs.Version == 0 {
 		cs.Version = 1
 	}
-	_, err := s.q.ExecContext(ctx, bind(
+	_, err = s.q.ExecContext(ctx, bind(
 		`INSERT INTO flexitype_changeset (`+changesetColumns+`)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		cs.ID, cs.TenantID.String(), cs.Name, string(cs.State), cs.RequireApproval, cs.Author, cs.Approver,
@@ -89,7 +92,10 @@ func (s *changesetStore) Create(ctx context.Context, cs changeset.ChangeSet) err
 // concurrent edits used to lose mutations, and how an edit racing an approval
 // wrote the pre-approval state back.
 func (s *changesetStore) Update(ctx context.Context, cs changeset.ChangeSet) error {
-	muts, _ := json.Marshal(cs.Mutations)
+	muts, err := json.Marshal(cs.Mutations)
+	if err != nil {
+		return fmt.Errorf("encode mutations: %w", err)
+	}
 	res, err := s.q.ExecContext(ctx, bind(
 		`UPDATE flexitype_changeset
 		    SET name = ?, state = ?, require_approval = ?, approver = ?,
@@ -127,8 +133,9 @@ func (s *changesetStore) Get(ctx context.Context, tenant valueobjects.TenantID, 
 
 func (s *changesetStore) List(ctx context.Context, tenant valueobjects.TenantID) ([]changeset.ChangeSet, error) {
 	var rows []changesetRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
-		`SELECT `+changesetColumns+` FROM flexitype_changeset WHERE tenant_id = ? ORDER BY created_at DESC`), tenant.String()); err != nil {
+	err := s.q.SelectContext(ctx, &rows, bind(
+		`SELECT `+changesetColumns+` FROM flexitype_changeset WHERE tenant_id = ? ORDER BY created_at DESC`), tenant.String())
+	if err != nil {
 		return nil, fmt.Errorf("list change-sets: %w", err)
 	}
 	return toChangeSets(rows)
@@ -136,9 +143,10 @@ func (s *changesetStore) List(ctx context.Context, tenant valueobjects.TenantID)
 
 func (s *changesetStore) DueForPublish(ctx context.Context, now time.Time) ([]changeset.ChangeSet, error) {
 	var rows []changesetRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT `+changesetColumns+` FROM flexitype_changeset
-		 WHERE state = 'approved' AND publish_at IS NOT NULL AND publish_at <= ?`), now); err != nil {
+		 WHERE state = 'approved' AND publish_at IS NOT NULL AND publish_at <= ?`), now)
+	if err != nil {
 		return nil, fmt.Errorf("list due change-sets: %w", err)
 	}
 	return toChangeSets(rows)
@@ -149,10 +157,11 @@ func (s *changesetStore) DueForPublish(ctx context.Context, now time.Time) ([]ch
 // changeset.ClaimReclaimer.
 func (s *changesetStore) StalePublishing(ctx context.Context, before time.Time) ([]changeset.ChangeSet, error) {
 	var rows []changesetRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT `+changesetColumns+` FROM flexitype_changeset
 		 WHERE state = 'publishing' AND updated_at <= ?
-		 ORDER BY updated_at`), before); err != nil {
+		 ORDER BY updated_at`), before)
+	if err != nil {
 		return nil, fmt.Errorf("list stale publishing change-sets: %w", err)
 	}
 	return toChangeSets(rows)
@@ -160,7 +169,8 @@ func (s *changesetStore) StalePublishing(ctx context.Context, before time.Time) 
 
 func toChangeSets(rows []changesetRow) ([]changeset.ChangeSet, error) {
 	out := make([]changeset.ChangeSet, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		cs, err := r.toChangeSet()
 		if err != nil {
 			return nil, err

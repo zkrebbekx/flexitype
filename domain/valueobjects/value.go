@@ -3,6 +3,7 @@ package valueobjects
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/mail"
@@ -11,6 +12,36 @@ import (
 	"strconv"
 	"time"
 	"unicode/utf8"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errInvalidDecimal     = errors.New("invalid decimal")
+	errURLExceeds         = errors.New("url exceeds")
+	errInvalidURL         = errors.New("invalid url")
+	errEmailExceeds       = errors.New("email exceeds")
+	errInvalidEmail       = errors.New("invalid email")
+	errExpectedIntegerGot = errors.New("expected integer, got")
+	errExpectedNumberGot  = errors.New("expected number, got")
+	errCannotCompare      = errors.New("cannot compare")
+	errCorruptDecimal     = errors.New("corrupt decimal")
+	errDataType           = errors.New("data type")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errInvalidJSONDocument            = errors.New("invalid json document")
+	errMediaValueRequiresObjectKey    = errors.New("media value requires an object_key")
+	errMediaValueRequiresMimeType     = errors.New("media value requires a mime type")
+	errMediaSizeMustBeNon             = errors.New("media size must be non-negative")
+	errQuantityRequiresMagnitude      = errors.New("quantity requires a magnitude")
+	errQuantityRequiresUnit           = errors.New("quantity requires a unit")
+	errEnumValueMustNotBe             = errors.New("enum value must not be empty")
+	errExpectedIntegerGotQuotedString = errors.New("expected integer, got a quoted string")
+	errExpectedNumberGotQuotedString  = errors.New("expected number, got a quoted string")
+	errExpectedDecimalStringOrNumber  = errors.New("expected decimal string or number")
 )
 
 // Wire formats for temporal values.
@@ -77,7 +108,7 @@ func NewFloatValue(f float64) Value {
 // string form, e.g. "1234.560000".
 func NewDecimalValue(s string) (Value, error) {
 	if len(s) > maxDecimalLength || !decimalPattern.MatchString(s) {
-		return Value{}, fmt.Errorf("invalid decimal %q", s)
+		return Value{}, xerr.New(errInvalidDecimal, "invalid decimal %q", s)
 	}
 	return Value{dataType: DataTypeDecimal, textVal: s}, nil
 }
@@ -101,11 +132,11 @@ func NewDateTimeValue(t time.Time) Value {
 // NewURLValue builds a validated absolute URL value.
 func NewURLValue(s string) (Value, error) {
 	if len(s) > maxURLLength {
-		return Value{}, fmt.Errorf("url exceeds %d characters", maxURLLength)
+		return Value{}, xerr.New(errURLExceeds, "url exceeds %d characters", maxURLLength)
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return Value{}, fmt.Errorf("invalid url %q: must be absolute", s)
+		return Value{}, xerr.New(errInvalidURL, "invalid url %q: must be absolute", s)
 	}
 	return Value{dataType: DataTypeURL, textVal: s}, nil
 }
@@ -113,11 +144,11 @@ func NewURLValue(s string) (Value, error) {
 // NewEmailValue builds a validated email address value.
 func NewEmailValue(s string) (Value, error) {
 	if len(s) > maxEmailLength {
-		return Value{}, fmt.Errorf("email exceeds %d characters", maxEmailLength)
+		return Value{}, xerr.New(errEmailExceeds, "email exceeds %d characters", maxEmailLength)
 	}
 	addr, err := mail.ParseAddress(s)
 	if err != nil || addr.Address != s {
-		return Value{}, fmt.Errorf("invalid email %q", s)
+		return Value{}, xerr.New(errInvalidEmail, "invalid email %q", s)
 	}
 	return Value{dataType: DataTypeEmail, textVal: s}, nil
 }
@@ -125,7 +156,7 @@ func NewEmailValue(s string) (Value, error) {
 // NewJSONValue builds a JSON document value, stored in compact form.
 func NewJSONValue(raw json.RawMessage) (Value, error) {
 	if !json.Valid(raw) {
-		return Value{}, fmt.Errorf("invalid json document")
+		return Value{}, errInvalidJSONDocument
 	}
 	var buf bytes.Buffer
 	if err := json.Compact(&buf, raw); err != nil {
@@ -153,19 +184,39 @@ func NewMediaValue(raw json.RawMessage) (Value, error) {
 		return Value{}, fmt.Errorf("decode media metadata: %w", err)
 	}
 	if m.ObjectKey == "" {
-		return Value{}, fmt.Errorf("media value requires an object_key")
+		return Value{}, errMediaValueRequiresObjectKey
 	}
 	if m.MIME == "" {
-		return Value{}, fmt.Errorf("media value requires a mime type")
+		return Value{}, errMediaValueRequiresMimeType
 	}
 	if m.Size < 0 {
-		return Value{}, fmt.Errorf("media size must be non-negative")
+		return Value{}, errMediaSizeMustBeNon
 	}
 	canonical, err := json.Marshal(m)
 	if err != nil {
 		return Value{}, fmt.Errorf("encode media metadata: %w", err)
 	}
 	return Value{dataType: DataTypeMedia, jsonVal: canonical}, nil
+}
+
+// NewQuantityValue builds a quantity value. base is the magnitude expressed
+// in the unit family's base unit (the caller resolves the conversion factor
+// from the tenant's unit registry).
+func NewQuantityValue(magnitude, unit string, base float64) (Value, error) {
+	if magnitude == "" {
+		return Value{}, errQuantityRequiresMagnitude
+	}
+	if unit == "" {
+		return Value{}, errQuantityRequiresUnit
+	}
+	payload, err := json.Marshal(struct {
+		Magnitude string `json:"magnitude"`
+		Unit      string `json:"unit"`
+	}{magnitude, unit})
+	if err != nil {
+		return Value{}, err
+	}
+	return Value{dataType: DataTypeQuantity, floatVal: base, jsonVal: payload}, nil
 }
 
 // Media decodes the media metadata payload (media values only).
@@ -182,26 +233,6 @@ type Quantity struct {
 	Magnitude string  `json:"magnitude"`
 	Unit      string  `json:"unit"`
 	Base      float64 `json:"base"`
-}
-
-// NewQuantityValue builds a quantity value. base is the magnitude expressed
-// in the unit family's base unit (the caller resolves the conversion factor
-// from the tenant's unit registry).
-func NewQuantityValue(magnitude, unit string, base float64) (Value, error) {
-	if magnitude == "" {
-		return Value{}, fmt.Errorf("quantity requires a magnitude")
-	}
-	if unit == "" {
-		return Value{}, fmt.Errorf("quantity requires a unit")
-	}
-	payload, err := json.Marshal(struct {
-		Magnitude string `json:"magnitude"`
-		Unit      string `json:"unit"`
-	}{magnitude, unit})
-	if err != nil {
-		return Value{}, err
-	}
-	return Value{dataType: DataTypeQuantity, floatVal: base, jsonVal: payload}, nil
 }
 
 // Quantity decodes the magnitude/unit payload and pairs it with the stored
@@ -246,141 +277,143 @@ func ParseValue(dt DataType, raw json.RawMessage) (Value, error) {
 			return Value{}, fmt.Errorf("expected boolean: %w", err)
 		}
 		return NewBoolValue(b), nil
+	case DataTypeString, DataTypeText, DataTypeEnum, DataTypeURL, DataTypeEmail:
+		return parseTextual(dt, dec)
+	case DataTypeInteger:
+		return parseInteger(dec, raw)
+	case DataTypeFloat:
+		return parseFloat(dec, raw)
+	case DataTypeDecimal:
+		return parseDecimal(dec)
+	case DataTypeDate, DataTypeTime, DataTypeDateTime:
+		return parseTemporal(dt, dec)
+	case DataTypeJSON:
+		return NewJSONValue(raw)
+	case DataTypeMedia:
+		return NewMediaValue(raw)
+	case DataTypeQuantity:
+		return parseQuantity(raw)
+	default:
+		return Value{}, xerr.New(errUnknownDataType, "unknown data type %q", dt)
+	}
+}
 
+// parseTextual decodes a JSON string into a value of a textual data type.
+func parseTextual(dt DataType, dec *json.Decoder) (Value, error) {
+	s, err := decodeString(dec)
+	if err != nil {
+		return Value{}, err
+	}
+	switch dt {
 	case DataTypeString:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
 		return NewStringValue(s), nil
-
 	case DataTypeText:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
 		return NewTextValue(s), nil
-
 	case DataTypeEnum:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
 		if s == "" {
-			return Value{}, fmt.Errorf("enum value must not be empty")
+			return Value{}, errEnumValueMustNotBe
 		}
 		return NewEnumValue(s), nil
+	case DataTypeURL:
+		return NewURLValue(s)
+	case DataTypeEmail:
+		return NewEmailValue(s)
+	default:
+		return Value{}, xerr.New(errUnknownDataType, "unknown data type %q", dt)
+	}
+}
 
-	case DataTypeInteger:
-		if jsonIsString(raw) {
-			return Value{}, fmt.Errorf("expected integer, got a quoted string")
-		}
-		var n json.Number
-		if err := dec.Decode(&n); err != nil {
-			return Value{}, fmt.Errorf("expected integer: %w", err)
-		}
-		i, err := n.Int64()
-		if err != nil {
-			return Value{}, fmt.Errorf("expected integer, got %q", n.String())
-		}
-		return NewIntegerValue(i), nil
+// parseInteger decodes a JSON number into an integer value. A quoted number
+// is refused.
+func parseInteger(dec *json.Decoder, raw json.RawMessage) (Value, error) {
+	if jsonIsString(raw) {
+		return Value{}, errExpectedIntegerGotQuotedString
+	}
+	var n json.Number
+	if err := dec.Decode(&n); err != nil {
+		return Value{}, fmt.Errorf("expected integer: %w", err)
+	}
+	i, err := n.Int64()
+	if err != nil {
+		return Value{}, xerr.New(errExpectedIntegerGot, "expected integer, got %q", n.String())
+	}
+	return NewIntegerValue(i), nil
+}
 
-	case DataTypeFloat:
-		if jsonIsString(raw) {
-			return Value{}, fmt.Errorf("expected number, got a quoted string")
-		}
-		var n json.Number
-		if err := dec.Decode(&n); err != nil {
-			return Value{}, fmt.Errorf("expected number: %w", err)
-		}
-		f, err := n.Float64()
-		if err != nil {
-			return Value{}, fmt.Errorf("expected number, got %q", n.String())
-		}
-		return NewFloatValue(f), nil
+// parseFloat decodes a JSON number into a float value. A quoted number is
+// refused.
+func parseFloat(dec *json.Decoder, raw json.RawMessage) (Value, error) {
+	if jsonIsString(raw) {
+		return Value{}, errExpectedNumberGotQuotedString
+	}
+	var n json.Number
+	if err := dec.Decode(&n); err != nil {
+		return Value{}, fmt.Errorf("expected number: %w", err)
+	}
+	f, err := n.Float64()
+	if err != nil {
+		return Value{}, xerr.New(errExpectedNumberGot, "expected number, got %q", n.String())
+	}
+	return NewFloatValue(f), nil
+}
 
-	case DataTypeDecimal:
-		// Accept both "12.50" (preferred: no float rounding) and 12.50.
-		var decoded interface{}
-		if err := dec.Decode(&decoded); err != nil {
-			return Value{}, fmt.Errorf("expected decimal: %w", err)
-		}
-		switch v := decoded.(type) {
-		case string:
-			return NewDecimalValue(v)
-		case json.Number:
-			return NewDecimalValue(v.String())
-		default:
-			return Value{}, fmt.Errorf("expected decimal string or number")
-		}
+// parseDecimal accepts both "12.50" (preferred: no float rounding) and 12.50.
+func parseDecimal(dec *json.Decoder) (Value, error) {
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		return Value{}, fmt.Errorf("expected decimal: %w", err)
+	}
+	switch v := decoded.(type) {
+	case string:
+		return NewDecimalValue(v)
+	case json.Number:
+		return NewDecimalValue(v.String())
+	default:
+		return Value{}, errExpectedDecimalStringOrNumber
+	}
+}
 
+// parseTemporal decodes a JSON string into a date, time or datetime value.
+func parseTemporal(dt DataType, dec *json.Decoder) (Value, error) {
+	s, err := decodeString(dec)
+	if err != nil {
+		return Value{}, err
+	}
+	switch dt {
 	case DataTypeDate:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
 		t, err := time.Parse(DateFormat, s)
 		if err != nil {
 			return Value{}, fmt.Errorf("expected date %q: %w", DateFormat, err)
 		}
 		return NewDateValue(t), nil
-
 	case DataTypeTime:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
 		t, err := time.Parse(TimeFormat, s)
 		if err != nil {
 			return Value{}, fmt.Errorf("expected time %q: %w", TimeFormat, err)
 		}
 		return NewTimeValue(t), nil
-
 	case DataTypeDateTime:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
 		t, err := time.Parse(time.RFC3339Nano, s)
 		if err != nil {
 			return Value{}, fmt.Errorf("expected RFC 3339 datetime: %w", err)
 		}
 		return NewDateTimeValue(t), nil
-
-	case DataTypeURL:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
-		return NewURLValue(s)
-
-	case DataTypeEmail:
-		s, err := decodeString(dec)
-		if err != nil {
-			return Value{}, err
-		}
-		return NewEmailValue(s)
-
-	case DataTypeJSON:
-		return NewJSONValue(raw)
-
-	case DataTypeMedia:
-		return NewMediaValue(raw)
-
-	case DataTypeQuantity:
-		var q struct {
-			Magnitude string  `json:"magnitude"`
-			Unit      string  `json:"unit"`
-			Base      float64 `json:"base"`
-		}
-		if err := json.Unmarshal(raw, &q); err != nil {
-			return Value{}, fmt.Errorf("expected a quantity {magnitude, unit}: %w", err)
-		}
-		return NewQuantityValue(q.Magnitude, q.Unit, q.Base)
-
 	default:
-		return Value{}, fmt.Errorf("unknown data type %q", dt)
+		return Value{}, xerr.New(errUnknownDataType, "unknown data type %q", dt)
 	}
+}
+
+// parseQuantity decodes a {magnitude, unit} object into a quantity value.
+func parseQuantity(raw json.RawMessage) (Value, error) {
+	var q struct {
+		Magnitude string  `json:"magnitude"`
+		Unit      string  `json:"unit"`
+		Base      float64 `json:"base"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil {
+		return Value{}, fmt.Errorf("expected a quantity {magnitude, unit}: %w", err)
+	}
+	return NewQuantityValue(q.Magnitude, q.Unit, q.Base)
 }
 
 func decodeString(dec *json.Decoder) (string, error) {
@@ -606,7 +639,7 @@ func canonicalJSON(b []byte) ([]byte, error) {
 // Compare orders two values of the same ordered data type (-1, 0, 1).
 func (v Value) Compare(other Value) (int, error) {
 	if v.dataType != other.dataType {
-		return 0, fmt.Errorf("cannot compare %s with %s", v.dataType, other.dataType)
+		return 0, xerr.New(errCannotCompare, "cannot compare %s with %s", v.dataType, other.dataType)
 	}
 	switch v.dataType {
 	case DataTypeInteger:
@@ -618,17 +651,17 @@ func (v Value) Compare(other Value) (int, error) {
 	case DataTypeDecimal:
 		a, ok := new(big.Rat).SetString(v.textVal)
 		if !ok {
-			return 0, fmt.Errorf("corrupt decimal %q", v.textVal)
+			return 0, xerr.New(errCorruptDecimal, "corrupt decimal %q", v.textVal)
 		}
 		b, ok := new(big.Rat).SetString(other.textVal)
 		if !ok {
-			return 0, fmt.Errorf("corrupt decimal %q", other.textVal)
+			return 0, xerr.New(errCorruptDecimal, "corrupt decimal %q", other.textVal)
 		}
 		return a.Cmp(b), nil
 	case DataTypeDate, DataTypeTime, DataTypeDateTime:
 		return v.timeVal.Compare(other.timeVal), nil
 	default:
-		return 0, fmt.Errorf("data type %s is not ordered", v.dataType)
+		return 0, xerr.New(errDataType, "data type %s is not ordered", v.dataType)
 	}
 }
 

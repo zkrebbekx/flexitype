@@ -37,27 +37,23 @@ func TestRegisterDuringDispatch(t *testing.T) {
 			var wg sync.WaitGroup
 			start := make(chan struct{})
 
-			for i := 0; i < 8; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+			for range 8 {
+				wg.Go(func() {
 					<-start
-					for j := 0; j < 50; j++ {
+					for range 50 {
 						_ = d.Dispatch(ctx, events.Metadata{}, testEvent{})
 					}
-				}()
+				})
 			}
-			for i := 0; i < 8; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+			for range 8 {
+				wg.Go(func() {
 					<-start
-					for j := 0; j < 50; j++ {
+					for range 50 {
 						d.RegisterFunc("late", func(_ context.Context, _ events.Envelope) error {
 							return nil
 						})
 					}
-				}()
+				})
 			}
 			close(start)
 			wg.Wait()

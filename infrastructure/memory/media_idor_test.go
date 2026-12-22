@@ -42,13 +42,13 @@ func TestMediaKeyTenantOwnership(t *testing.T) {
 			So(owned, ShouldBeTrue)
 		})
 
-		Convey("And tenant B does not own it — the cross-tenant download (IDOR) is blocked", func() {
+		Convey("Then tenant B does not own it — the cross-tenant download (IDOR) is blocked", func() {
 			owned, err := svc.Interactors(ctxB).Values().MediaKeyReadable(ctxB, key)
 			So(err, ShouldBeNil)
 			So(owned, ShouldBeFalse)
 		})
 
-		Convey("And an unknown key is owned by no tenant", func() {
+		Convey("Then an unknown key is owned by no tenant", func() {
 			owned, err := svc.Interactors(ctxA).Values().MediaKeyReadable(ctxA, "does-not-exist.txt")
 			So(err, ShouldBeNil)
 			So(owned, ShouldBeFalse)

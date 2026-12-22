@@ -25,6 +25,7 @@ import (
 
 type fakeTransactor struct {
 	db.TxMarker
+
 	pre, post, rollback []db.Hook
 }
 
@@ -255,11 +256,11 @@ func (r *fakeValueRepo) AttributeDataShape(_ context.Context, tenant valueobject
 	return out, nil
 }
 
-func (r *fakeValueRepo) PurgeEntity(context.Context, domainvalue.EntityKey) ([]string, int, error) {
+func (r *fakeValueRepo) PurgeEntity(context.Context, domainvalue.EntityKey) (purgedMediaKeys []string, count int, err error) {
 	return nil, 0, nil
 }
 
-func (r *fakeValueRepo) PurgeTenant(context.Context, valueobjects.TenantID) ([]string, int, error) {
+func (r *fakeValueRepo) PurgeTenant(context.Context, valueobjects.TenantID) (purgedMediaKeys []string, count int, err error) {
 	return nil, 0, nil
 }
 
@@ -387,24 +388,31 @@ func (r *fakeLinksRepo) WithTx(db.Tx) domainrelationship.Repository { return r }
 func (r *fakeLinksRepo) Get(context.Context, valueobjects.RelationshipID) (*domainrelationship.Relationship, error) {
 	return nil, nil
 }
+
 func (r *fakeLinksRepo) GetForUpdate(context.Context, valueobjects.RelationshipID) (*domainrelationship.Relationship, error) {
 	return nil, nil
 }
+
 func (r *fakeLinksRepo) FindLive(context.Context, valueobjects.RelationshipDefinitionID, valueobjects.EntityID, valueobjects.EntityID) (*domainrelationship.Relationship, error) {
 	return nil, nil
 }
+
 func (r *fakeLinksRepo) ListByEntity(context.Context, domainrelationship.EntityLinksKey) ([]*domainrelationship.Relationship, error) {
 	return nil, nil
 }
+
 func (r *fakeLinksRepo) ListByEntities(context.Context, valueobjects.TenantID, []valueobjects.EntityID) ([]*domainrelationship.Relationship, error) {
 	return nil, nil
 }
+
 func (r *fakeLinksRepo) WindowedLinks(context.Context, domainrelationship.LinkWindow, []valueobjects.EntityID) (map[valueobjects.EntityID]domainrelationship.LinkPage, error) {
 	return nil, nil
 }
-func (r *fakeLinksRepo) CountLiveLinks(context.Context, valueobjects.RelationshipDefinitionID, valueobjects.EntityID) (int, int, error) {
+
+func (r *fakeLinksRepo) CountLiveLinks(context.Context, valueobjects.RelationshipDefinitionID, valueobjects.EntityID) (asParent, asChild int, err error) {
 	return 0, 0, nil
 }
+
 func (r *fakeLinksRepo) List(context.Context, domainrelationship.Filter, db.Page) ([]*domainrelationship.Relationship, int, error) {
 	return nil, 0, nil
 }
@@ -412,6 +420,7 @@ func (r *fakeLinksRepo) Save(context.Context, *domainrelationship.Relationship) 
 func (r *fakeLinksRepo) PurgeEntity(context.Context, valueobjects.TenantID, valueobjects.EntityID) (int, error) {
 	return 0, nil
 }
+
 func (r *fakeLinksRepo) PurgeTenant(context.Context, valueobjects.TenantID) (int, error) {
 	return 0, nil
 }

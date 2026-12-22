@@ -11,10 +11,9 @@ import (
 	"github.com/zkrebbekx/flexitype/application/outbox"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/events"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // TestOutboxParkedRecoveryIntegration covers issue #478: a parked envelope

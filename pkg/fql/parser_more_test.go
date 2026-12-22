@@ -13,7 +13,7 @@ func TestLexerStringsAndCharacters(t *testing.T) {
 
 			Convey("Then the escapes are unwrapped into the literal text", func() {
 				So(err, ShouldBeNil)
-				cmp := node.(*Compare)
+				cmp := as[*Compare](node)
 				So(cmp.Literal.Text, ShouldEqual, `say "hi"`)
 			})
 		})
@@ -23,7 +23,7 @@ func TestLexerStringsAndCharacters(t *testing.T) {
 
 			Convey("Then the escaped quote does not terminate the string", func() {
 				So(err, ShouldBeNil)
-				So(node.(*Compare).Literal.Text, ShouldEqual, "it's here")
+				So(as[*Compare](node).Literal.Text, ShouldEqual, "it's here")
 			})
 		})
 
@@ -32,7 +32,7 @@ func TestLexerStringsAndCharacters(t *testing.T) {
 
 			Convey("Then the escaped character is taken literally", func() {
 				So(err, ShouldBeNil)
-				So(node.(*Compare).Literal.Text, ShouldEqual, `a\b`)
+				So(as[*Compare](node).Literal.Text, ShouldEqual, `a\b`)
 			})
 		})
 
@@ -115,9 +115,9 @@ func TestNodePositions(t *testing.T) {
 				//                   0     6       10
 				logical, err := Parse(`a = 1 and not b = 2`)
 				So(err, ShouldBeNil)
-				and := logical.(*Logical)
+				and := as[*Logical](logical)
 				So(and.Position(), ShouldEqual, and.Pos)
-				not := and.Exprs[1].(*Not)
+				not := as[*Not](and.Exprs[1])
 				So(not.Position(), ShouldEqual, 10)
 
 				// In
@@ -157,8 +157,8 @@ func TestNodePositions(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			Convey("Then its position reflects its real offset, for error reporting", func() {
-				and := node.(*Logical)
-				has := and.Exprs[1].(*Has)
+				and := as[*Logical](node)
+				has := as[*Has](and.Exprs[1])
 				So(has.Position(), ShouldEqual, 10) // index of "has"
 			})
 		})
@@ -176,7 +176,7 @@ func TestParserTraversalDirections(t *testing.T) {
 				} {
 					node, err := Parse(kw + `(rel) { a = 1 }`)
 					So(err, ShouldBeNil)
-					So(node.(*Traversal).Direction, ShouldEqual, want)
+					So(as[*Traversal](node).Direction, ShouldEqual, want)
 				}
 			})
 		})
@@ -186,9 +186,9 @@ func TestParserTraversalDirections(t *testing.T) {
 
 			Convey("Then the inner traversal is nested under the outer", func() {
 				So(err, ShouldBeNil)
-				outer := node.(*Traversal)
+				outer := as[*Traversal](node)
 				So(outer.Relationship, ShouldEqual, "a")
-				inner := outer.Inner.(*Traversal)
+				inner := as[*Traversal](outer.Inner)
 				So(inner.Relationship, ShouldEqual, "b")
 				So(inner.Direction, ShouldEqual, DirParent)
 			})

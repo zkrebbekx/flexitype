@@ -21,14 +21,9 @@ import (
 
 // federationFixture builds a two-type schema with values and a relationship,
 // and returns an executor over the service's GraphQL engine.
-func federationFixture(federated bool) (context.Context, func(string, map[string]any) *gql.Result) {
+func federationFixture(opts ...flexitype.Option) (exec func(string, map[string]any) *gql.Result) {
 	ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
-	var svc *flexitype.Service
-	if federated {
-		svc = flexitype.NewInMemory(flexitype.WithGraphQLFederation())
-	} else {
-		svc = flexitype.NewInMemory()
-	}
+	svc := flexitype.NewInMemory(opts...)
 	it := svc.Interactors(ctx)
 
 	product, err := it.TypeDefinitions().Create(ctx,
@@ -77,10 +72,10 @@ func federationFixture(federated bool) (context.Context, func(string, map[string
 	So(err, ShouldBeNil)
 
 	eng := svc.GraphQLEngine()
-	exec := func(query string, vars map[string]any) *gql.Result {
+	exec = func(query string, vars map[string]any) *gql.Result {
 		return eng.Execute(application.WithInteractors(ctx, svc.Interactors(ctx)), query, vars)
 	}
-	return ctx, exec
+	return exec
 }
 
 // TestGraphQLFederationContract covers the subgraph contract a federated
@@ -88,7 +83,7 @@ func federationFixture(federated bool) (context.Context, func(string, map[string
 // neither exists unless the deployment asks for them.
 func TestGraphQLFederationContract(t *testing.T) {
 	Convey("Given a service that has not enabled federation", t, func() {
-		_, exec := federationFixture(false)
+		exec := federationFixture()
 
 		Convey("When a gateway asks for the subgraph SDL", func() {
 			res := exec(`{ _service { sdl } }`, nil)
@@ -117,33 +112,33 @@ func TestGraphQLFederationContract(t *testing.T) {
 	})
 
 	Convey("Given a service with federation enabled", t, func() {
-		_, exec := federationFixture(true)
+		exec := federationFixture(flexitype.WithGraphQLFederation())
 
 		Convey("When a gateway reads the subgraph SDL", func() {
 			res := exec(`{ _service { sdl } }`, nil)
 
 			Convey("Then every entity type carries a key on entityId", func() {
 				So(res.Errors, ShouldBeEmpty)
-				sdl := res.Data.(map[string]any)["_service"].(map[string]any)["sdl"].(string)
+				sdl := as[string](as[map[string]any](as[map[string]any](res.Data)["_service"])["sdl"])
 				So(sdl, ShouldContainSubstring, `type Product @key(fields: "entityId")`)
 				So(sdl, ShouldContainSubstring, `type Supplier @key(fields: "entityId")`)
 			})
 
 			Convey("Then the attribute types match the executable schema", func() {
-				sdl := res.Data.(map[string]any)["_service"].(map[string]any)["sdl"].(string)
+				sdl := as[string](as[map[string]any](as[map[string]any](res.Data)["_service"])["sdl"])
 				So(sdl, ShouldContainSubstring, "name: String")
 				So(sdl, ShouldContainSubstring, "stock: Int")
 				So(sdl, ShouldContainSubstring, "tags: [String]")
 			})
 
 			Convey("Then the relationship connection and the root fields are declared", func() {
-				sdl := res.Data.(map[string]any)["_service"].(map[string]any)["sdl"].(string)
+				sdl := as[string](as[map[string]any](as[map[string]any](res.Data)["_service"])["sdl"])
 				So(sdl, ShouldContainSubstring, "suppliers(first: Int, after: String): SupplierConnection")
 				So(sdl, ShouldContainSubstring, "product(first: Int, after: String, filter: String): ProductConnection")
 			})
 
 			Convey("Then the federation additions are absent, as the spec requires", func() {
-				sdl := res.Data.(map[string]any)["_service"].(map[string]any)["sdl"].(string)
+				sdl := as[string](as[map[string]any](as[map[string]any](res.Data)["_service"])["sdl"])
 				So(sdl, ShouldNotContainSubstring, "_entities")
 				So(sdl, ShouldNotContainSubstring, "_Any")
 				So(sdl, ShouldNotContainSubstring, "_Entity")
@@ -163,9 +158,9 @@ func TestGraphQLFederationContract(t *testing.T) {
 
 			Convey("Then the entity comes back with its attribute values", func() {
 				So(res.Errors, ShouldBeEmpty)
-				items := res.Data.(map[string]any)["_entities"].([]any)
+				items := as[[]any](as[map[string]any](res.Data)["_entities"])
 				So(items, ShouldHaveLength, 1)
-				node := items[0].(map[string]any)
+				node := as[map[string]any](items[0])
 				So(node["__typename"], ShouldEqual, "Product")
 				So(node["entityId"], ShouldEqual, "prod1")
 				So(node["name"], ShouldEqual, "Widget")
@@ -189,11 +184,11 @@ func TestGraphQLFederationContract(t *testing.T) {
 
 			Convey("Then each entity comes back at its own position, in the order asked", func() {
 				So(res.Errors, ShouldBeEmpty)
-				items := res.Data.(map[string]any)["_entities"].([]any)
+				items := as[[]any](as[map[string]any](res.Data)["_entities"])
 				So(items, ShouldHaveLength, 3)
-				So(items[0].(map[string]any)["region"], ShouldEqual, "EU")
-				So(items[1].(map[string]any)["name"], ShouldEqual, "Gadget")
-				So(items[2].(map[string]any)["name"], ShouldEqual, "Widget")
+				So(as[map[string]any](items[0])["region"], ShouldEqual, "EU")
+				So(as[map[string]any](items[1])["name"], ShouldEqual, "Gadget")
+				So(as[map[string]any](items[2])["name"], ShouldEqual, "Widget")
 			})
 		})
 
@@ -207,10 +202,10 @@ func TestGraphQLFederationContract(t *testing.T) {
 
 			Convey("Then both positions are filled with the same answer", func() {
 				So(res.Errors, ShouldBeEmpty)
-				items := res.Data.(map[string]any)["_entities"].([]any)
+				items := as[[]any](as[map[string]any](res.Data)["_entities"])
 				So(items, ShouldHaveLength, 2)
-				So(items[0].(map[string]any)["name"], ShouldEqual, "Widget")
-				So(items[1].(map[string]any)["name"], ShouldEqual, "Widget")
+				So(as[map[string]any](items[0])["name"], ShouldEqual, "Widget")
+				So(as[map[string]any](items[1])["name"], ShouldEqual, "Widget")
 			})
 		})
 
@@ -228,10 +223,10 @@ func TestGraphQLFederationContract(t *testing.T) {
 
 			Convey("Then the relationship resolves through the same batched path", func() {
 				So(res.Errors, ShouldBeEmpty)
-				node := res.Data.(map[string]any)["_entities"].([]any)[0].(map[string]any)
-				edges := node["suppliers"].(map[string]any)["edges"].([]any)
+				node := as[map[string]any](as[[]any](as[map[string]any](res.Data)["_entities"])[0])
+				edges := as[[]any](as[map[string]any](node["suppliers"])["edges"])
 				So(edges, ShouldHaveLength, 1)
-				So(edges[0].(map[string]any)["node"].(map[string]any)["region"], ShouldEqual, "EU")
+				So(as[map[string]any](as[map[string]any](edges[0])["node"])["region"], ShouldEqual, "EU")
 			})
 		})
 
@@ -285,7 +280,7 @@ func TestGraphQLFederationContract(t *testing.T) {
 
 			Convey("Then the inline literal resolves exactly as the variable does", func() {
 				So(res.Errors, ShouldBeEmpty)
-				node := res.Data.(map[string]any)["_entities"].([]any)[0].(map[string]any)
+				node := as[map[string]any](as[[]any](as[map[string]any](res.Data)["_entities"])[0])
 				So(node["entityId"], ShouldEqual, "prod1")
 				So(node["name"], ShouldEqual, "Widget")
 			})
@@ -300,7 +295,7 @@ func TestGraphQLFederationContract(t *testing.T) {
 
 			Convey("Then the object comes back with null attributes, not an error", func() {
 				So(res.Errors, ShouldBeEmpty)
-				node := res.Data.(map[string]any)["_entities"].([]any)[0].(map[string]any)
+				node := as[map[string]any](as[[]any](as[map[string]any](res.Data)["_entities"])[0])
 				So(node["entityId"], ShouldEqual, "nosuch")
 				So(node["name"], ShouldBeNil)
 			})
@@ -350,7 +345,7 @@ func TestGraphQLFederationRespectsFieldACL(t *testing.T) {
 
 			Convey("Then the unreadable attribute is not in the schema it composes", func() {
 				So(res.Errors, ShouldBeEmpty)
-				sdl := res.Data.(map[string]any)["_service"].(map[string]any)["sdl"].(string)
+				sdl := as[string](as[map[string]any](as[map[string]any](res.Data)["_service"])["sdl"])
 				So(sdl, ShouldContainSubstring, "name: String")
 				So(strings.Contains(sdl, "cost:"), ShouldBeFalse)
 			})
@@ -365,7 +360,7 @@ func TestGraphQLFederationRespectsFieldACL(t *testing.T) {
 
 			Convey("Then the readable attribute resolves and the hidden value never appears", func() {
 				So(res.Errors, ShouldBeEmpty)
-				node := res.Data.(map[string]any)["_entities"].([]any)[0].(map[string]any)
+				node := as[map[string]any](as[[]any](as[map[string]any](res.Data)["_entities"])[0])
 				So(node["name"], ShouldEqual, "Widget")
 				So(node["cost"], ShouldBeNil)
 			})

@@ -10,6 +10,7 @@ import (
 // QueryOptions carry the FQL scope and pagination for a query.
 type QueryOptions struct {
 	ListOptions
+
 	// Locale and Channel restrict scoped-attribute predicates to one scope;
 	// zero matches base (unscoped) values.
 	Locale  string

@@ -14,6 +14,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
+// Errors that this file's tests inject.
+var (
+	errStoreUnavailable = errors.New("store unavailable")
+)
+
 // memStore is a minimal in-memory unit-family store for the usecase tests.
 type memStore struct{ families map[string]appunit.Family }
 
@@ -144,6 +149,7 @@ func TestFamilyCreate(t *testing.T) {
 // passthrough is observable.
 type failingStore struct {
 	*memStore
+
 	createErr error
 	getErr    error
 	listErr   error
@@ -257,7 +263,7 @@ func TestFamilyCreateValidation(t *testing.T) {
 		})
 
 		Convey("When the store rejects the write", func() {
-			boom := errors.New("store unavailable")
+			boom := errStoreUnavailable
 			failing := &failingStore{memStore: store, createErr: boom}
 			f, err := appunit.NewInteractor(failing).Create(ctx, appunit.CreateInput{
 				Name: "mass", BaseUnit: "g", Units: map[string]float64{"g": 1},
@@ -382,7 +388,7 @@ func TestFamilyGetListDelete(t *testing.T) {
 		})
 
 		Convey("When the store fails on delete", func() {
-			boom := errors.New("store unavailable")
+			boom := errStoreUnavailable
 			failing := &failingStore{memStore: store, deleteErr: boom}
 			derr := appunit.NewInteractor(failing).Delete(ctx, created.ID.String())
 
@@ -392,7 +398,7 @@ func TestFamilyGetListDelete(t *testing.T) {
 		})
 
 		Convey("When the store fails on get", func() {
-			boom := errors.New("store unavailable")
+			boom := errStoreUnavailable
 			failing := &failingStore{memStore: store, getErr: boom}
 			f, gerr := appunit.NewInteractor(failing).Get(ctx, created.ID.String())
 
@@ -403,7 +409,7 @@ func TestFamilyGetListDelete(t *testing.T) {
 		})
 
 		Convey("When the store fails on list", func() {
-			boom := errors.New("store unavailable")
+			boom := errStoreUnavailable
 			failing := &failingStore{memStore: store, listErr: boom}
 			list, lerr := appunit.NewInteractor(failing).List(ctx)
 

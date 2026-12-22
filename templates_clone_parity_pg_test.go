@@ -23,8 +23,6 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
-func pgIntPtr(n int) *int { return &n }
-
 // TestSchemaBundleRoundTripParityPostgres re-runs the portable-bundle round-trip
 // (infrastructure/memory/schema_bundle_test.go) against Postgres. The memory
 // twin uses two separate in-memory instances; over one Postgres database the
@@ -91,14 +89,14 @@ func TestSchemaBundleRoundTripParityPostgres(t *testing.T) {
 				So(res.RelationshipDefinitions.Created, ShouldEqual, 1)
 				So(res.Dependencies.Created, ShouldEqual, 1)
 
-				reExport, err := svc.Interactors(dstCtx).Schema().Export(dstCtx)
-				So(err, ShouldBeNil)
-				orig, _ := json.Marshal(bundle)
-				round, _ := json.Marshal(reExport)
+				reExport, rerr := svc.Interactors(dstCtx).Schema().Export(dstCtx)
+				So(rerr, ShouldBeNil)
+				orig := mustJSON(bundle)
+				round := mustJSON(reExport)
 				So(string(round), ShouldEqual, string(orig))
 			})
 
-			Convey("And re-importing is idempotent — nothing is created twice", func() {
+			Convey("Then re-importing is idempotent — nothing is created twice", func() {
 				So(err, ShouldBeNil)
 				res2, err := svc.Interactors(dstCtx).Schema().Import(dstCtx, bundle)
 				So(err, ShouldBeNil)
@@ -178,7 +176,7 @@ func TestSchemaBundleCarriesNewFeaturesParityPostgres(t *testing.T) {
 		_, err = it.Relationships().CreateDefinition(srcCtx, apprelationship.CreateDefinitionInput{
 			InternalName: "supplied_by", DisplayName: "Supplied by",
 			ParentTypeID: product.ID.String(), ChildTypeID: supplier.ID.String(),
-			MaxChildren: pgIntPtr(5),
+			MaxChildren: new(5),
 		})
 		So(err, ShouldBeNil)
 
@@ -195,8 +193,8 @@ func TestSchemaBundleCarriesNewFeaturesParityPostgres(t *testing.T) {
 
 				reExport, err := svc.Interactors(dstCtx).Schema().Export(dstCtx)
 				So(err, ShouldBeNil)
-				orig, _ := json.Marshal(bundle)
-				round, _ := json.Marshal(reExport)
+				orig := mustJSON(bundle)
+				round := mustJSON(reExport)
 				So(string(round), ShouldEqual, string(orig))
 			})
 		})
@@ -247,7 +245,7 @@ func TestTemplatesApplyParityPostgres(t *testing.T) {
 
 			set := func(attr string, raw string) error {
 				a, aerr := svc.Interactors(ctx).Attributes().List(ctx, appattribute.ListInput{
-					TypeDefinitionID: pt.ID.String(), InternalNames: []string{attr}, Page: db.PageArgs{Limit: pgIntPtr(1)},
+					TypeDefinitionID: pt.ID.String(), InternalNames: []string{attr}, Page: db.PageArgs{Limit: new(1)},
 				})
 				So(aerr, ShouldBeNil)
 				So(len(a.Items), ShouldEqual, 1)
@@ -274,7 +272,7 @@ func TestTemplatesApplyParityPostgres(t *testing.T) {
 				So(len(out2.Items), ShouldEqual, 1)
 			})
 
-			Convey("And the quantity min-value constraint (carried by the template) rejects a sub-gram weight", func() {
+			Convey("Then the quantity min-value constraint (carried by the template) rejects a sub-gram weight", func() {
 				So(set("weight", `{"magnitude":"0","unit":"g"}`), ShouldNotBeNil)
 			})
 		})
@@ -327,19 +325,19 @@ func TestTypeCloneParityPostgres(t *testing.T) {
 				So(res.Type.ExtendsID, ShouldBeNil)
 			})
 
-			Convey("And mutating the clone leaves the original untouched", func() {
+			Convey("Then mutating the clone leaves the original untouched", func() {
 				clone := res.Type
 				_, err := svc.Interactors(ctx).Attributes().Create(ctx, appattribute.CreateInput{
 					TypeDefinitionID: clone.ID.String(), InternalName: "extra", DisplayName: "Extra", DataType: "string",
 				})
 				So(err, ShouldBeNil)
 
-				origAttrs, err := svc.Interactors(ctx).Attributes().ListByTypeDefinition(ctx, src.ID.String(), db.PageArgs{Limit: pgIntPtr(50)})
+				origAttrs, err := svc.Interactors(ctx).Attributes().ListByTypeDefinition(ctx, src.ID.String(), db.PageArgs{Limit: new(50)})
 				So(err, ShouldBeNil)
 				So(len(origAttrs.Items), ShouldEqual, 2) // unchanged
 			})
 
-			Convey("And an internal-name collision is rejected", func() {
+			Convey("Then an internal-name collision is rejected", func() {
 				_, err := svc.Interactors(ctx).Schema().Clone(ctx, appschema.CloneInput{
 					SourceTypeID: src.ID.String(), InternalName: "widget", DisplayName: "Dup",
 				})

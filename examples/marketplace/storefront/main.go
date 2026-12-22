@@ -37,6 +37,14 @@ import (
 	_ "github.com/lib/pq"
 )
 
+// Errors that this file's tests inject.
+var (
+	errSTOREFRONTDBDSNIsRequired            = errors.New("STOREFRONT_DB_DSN is required")
+	errSTOREFRONTTENANTIsRequiredStorefront = errors.New("STOREFRONT_TENANT is required: a storefront serves exactly one merchant")
+	errMARKETPLACEINTERNALTOKENIsRequired   = errors.New("MARKETPLACE_INTERNAL_TOKEN is required: it gates merchant registration and backfill")
+	errDatabaseDidNotBecomeReachable        = errors.New("database did not become reachable in time")
+)
+
 // Logger is the service's structured logger. A credential is never an
 // argument to it: the merchant tokens this service holds are logged by tenant
 // name only.
@@ -54,14 +62,14 @@ func run(log Logger) error {
 	addr := envOr("STOREFRONT_ADDR", ":9200")
 	dsn := os.Getenv("STOREFRONT_DB_DSN")
 	if dsn == "" {
-		return errors.New("STOREFRONT_DB_DSN is required")
+		return errSTOREFRONTDBDSNIsRequired
 	}
-	flexitypeURL := envOr("FLEXITYPE_URL", "http://flexitype:8080")
+	flexitypeURL := envOr("FLEXITYPE_URL", "http://flexitype:8080") //nolint:revive // unsecure-url-scheme: the service address on the private compose network.
 	// The ONE merchant this storefront serves. A storefront is deployed per
 	// merchant, so it holds one credential and answers for one catalog.
 	tenant := os.Getenv("STOREFRONT_TENANT")
 	if tenant == "" {
-		return errors.New("STOREFRONT_TENANT is required: a storefront serves exactly one merchant")
+		return errSTOREFRONTTENANTIsRequiredStorefront
 	}
 	// The address a SHOPPER's browser reaches flexitype on. A signed image
 	// link is redeemed by the browser, so the container-network URL this
@@ -70,7 +78,7 @@ func run(log Logger) error {
 	mediaBase := envOr("STOREFRONT_MEDIA_PUBLIC_BASE", "")
 	internalToken := os.Getenv("MARKETPLACE_INTERNAL_TOKEN")
 	if internalToken == "" {
-		return errors.New("MARKETPLACE_INTERNAL_TOKEN is required: it gates merchant registration and backfill")
+		return errMARKETPLACEINTERNALTOKENIsRequired
 	}
 	debounce := envDuration("STOREFRONT_DEBOUNCE", 250*time.Millisecond)
 
@@ -108,7 +116,7 @@ func run(log Logger) error {
 
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
@@ -133,7 +141,7 @@ func waitForDB(ctx context.Context, db *sql.DB, timeout time.Duration) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return errors.New("database did not become reachable in time")
+			return errDatabaseDidNotBecomeReachable
 		}
 		select {
 		case <-ctx.Done():

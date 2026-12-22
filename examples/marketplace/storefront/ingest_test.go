@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -36,9 +35,9 @@ func (r *recorder) count() int {
 
 // signedDelivery builds a webhook request the way flexitype's sender does.
 func signedDelivery(tenant, secret string, env events.Envelope, at time.Time) *http.Request {
-	body, _ := json.Marshal(env)
+	body := mustJSON(env)
 	ts := at.Format(time.RFC3339)
-	req := httptest.NewRequest(http.MethodPost, "/hook/"+tenant, bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/hook/"+tenant, bytes.NewReader(body))
 	req.SetPathValue("tenant", tenant)
 	req.Header.Set(events.HeaderTimestamp, ts)
 	req.Header.Set(events.HeaderSignature, events.Sign(secret, ts, body))
@@ -59,7 +58,7 @@ func valueEnvelope(id, tenant, typeID, entityID string) events.Envelope {
 // entity coordinates sent it: the payload names the entity, the envelope does
 // not. A delivery in flight across an upgrade looks like this.
 func legacyValueEnvelope(id, tenant, typeID, entityID string) events.Envelope {
-	payload, _ := json.Marshal(map[string]string{
+	payload := mustJSON(map[string]string{
 		"type_definition_id": typeID, "entity_id": entityID,
 	})
 	return events.Envelope{
@@ -119,8 +118,8 @@ func TestIngestVerifiesSignatures(t *testing.T) {
 		})
 
 		Convey("When the delivery carries no signature at all", func() {
-			body, _ := json.Marshal(env)
-			req := httptest.NewRequest(http.MethodPost, "/hook/merchant-a", bytes.NewReader(body))
+			body := mustJSON(env)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/hook/merchant-a", bytes.NewReader(body))
 			req.SetPathValue("tenant", "merchant-a")
 			w := httptest.NewRecorder()
 			ingest.ServeHTTP(w, req)
@@ -134,8 +133,8 @@ func TestIngestVerifiesSignatures(t *testing.T) {
 		Convey("When the body is altered after signing", func() {
 			req := signedDelivery("merchant-a", "top-secret", env, now)
 			tampered := valueEnvelope("evt-1", "merchant-a", "type-1", "someone-elses-product")
-			body, _ := json.Marshal(tampered)
-			req.Body = httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).Body
+			body := mustJSON(tampered)
+			req.Body = httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", bytes.NewReader(body)).Body
 			w := httptest.NewRecorder()
 			ingest.ServeHTTP(w, req)
 
@@ -205,7 +204,7 @@ func TestDebouncerCoalescesABurst(t *testing.T) {
 
 		Convey("When eight events for one entity arrive together", func() {
 			for range 8 {
-				d.Trigger(key)
+				d.Trigger(context.Background(), key)
 			}
 			d.Wait()
 
@@ -215,8 +214,8 @@ func TestDebouncerCoalescesABurst(t *testing.T) {
 		})
 
 		Convey("When events for two entities arrive together", func() {
-			d.Trigger(key)
-			d.Trigger(entityKey{Tenant: "merchant-a", TypeID: "type-1", EntityID: "tee-2"})
+			d.Trigger(context.Background(), key)
+			d.Trigger(context.Background(), entityKey{Tenant: "merchant-a", TypeID: "type-1", EntityID: "tee-2"})
 			d.Wait()
 
 			Convey("Then each entity is projected once: the window is per entity", func() {
@@ -225,9 +224,9 @@ func TestDebouncerCoalescesABurst(t *testing.T) {
 		})
 
 		Convey("When a second burst follows a closed window", func() {
-			d.Trigger(key)
+			d.Trigger(context.Background(), key)
 			d.Wait()
-			d.Trigger(key)
+			d.Trigger(context.Background(), key)
 			d.Wait()
 
 			Convey("Then the later change is not swallowed by the earlier window", func() {
@@ -250,15 +249,13 @@ func TestSeenSetIsBoundedAndConcurrencySafe(t *testing.T) {
 			var mu sync.Mutex
 			newCount := 0
 			for range 64 {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					if s.markNew("01JEVENT") {
 						mu.Lock()
 						newCount++
 						mu.Unlock()
 					}
-				}()
+				})
 			}
 			wg.Wait()
 
@@ -294,10 +291,11 @@ func newIngestHarness(t *testing.T) *ingestHarness {
 	t.Helper()
 	store := newTestStore(t)
 	tenant := "merchant-r"
-	if err := store.UpsertMerchant(context.Background(), Merchant{
+	err := store.UpsertMerchant(context.Background(), Merchant{
 		Tenant: tenant, DisplayName: "Merchant R",
 		Token: "ft_x_y", WebhookSecret: "route-secret",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("upsert merchant: %v", err)
 	}
 	rec := &recorder{}

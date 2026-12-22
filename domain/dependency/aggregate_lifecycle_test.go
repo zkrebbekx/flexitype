@@ -23,10 +23,14 @@ func TestDependencyConstruction(t *testing.T) {
 		conds := []Condition{{Kind: CondEquals, Value: &bike}}
 
 		Convey("When either attribute is missing", func() {
-			_, _, srcErr := New(NewInput{Target: subcategory, Conditions: conds,
-				Effect: Effect{Required: boolPtr(true)}}, now)
-			_, _, tgtErr := New(NewInput{Source: category, Conditions: conds,
-				Effect: Effect{Required: boolPtr(true)}}, now)
+			_, _, srcErr := New(NewInput{
+				Target: subcategory, Conditions: conds,
+				Effect: Effect{Required: new(true)},
+			}, now)
+			_, _, tgtErr := New(NewInput{
+				Source: category, Conditions: conds,
+				Effect: Effect{Required: new(true)},
+			}, now)
 
 			Convey("Then construction is rejected", func() {
 				So(domainerrors.IsValidation(srcErr), ShouldBeTrue)
@@ -36,8 +40,10 @@ func TestDependencyConstruction(t *testing.T) {
 		})
 
 		Convey("When no condition is given", func() {
-			_, _, err := New(NewInput{Source: category, Target: subcategory,
-				Effect: Effect{Required: boolPtr(true)}}, now)
+			_, _, err := New(NewInput{
+				Source: category, Target: subcategory,
+				Effect: Effect{Required: new(true)},
+			}, now)
 
 			Convey("Then construction is rejected — a rule with no predicate always fires", func() {
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
@@ -47,9 +53,11 @@ func TestDependencyConstruction(t *testing.T) {
 
 		Convey("When a condition does not fit the source's type", func() {
 			wrong := valueobjects.NewIntegerValue(1)
-			_, _, err := New(NewInput{Source: category, Target: subcategory,
+			_, _, err := New(NewInput{
+				Source: category, Target: subcategory,
 				Conditions: []Condition{{Kind: CondEquals, Value: &wrong}},
-				Effect:     Effect{Required: boolPtr(true)}}, now)
+				Effect:     Effect{Required: new(true)},
+			}, now)
 
 			Convey("Then construction is rejected", func() {
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
@@ -58,8 +66,10 @@ func TestDependencyConstruction(t *testing.T) {
 		})
 
 		Convey("When the effect changes nothing", func() {
-			_, _, err := New(NewInput{Source: category, Target: subcategory,
-				Conditions: conds, Effect: Effect{}}, now)
+			_, _, err := New(NewInput{
+				Source: category, Target: subcategory,
+				Conditions: conds, Effect: Effect{},
+			}, now)
 
 			Convey("Then construction is rejected", func() {
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
@@ -68,9 +78,11 @@ func TestDependencyConstruction(t *testing.T) {
 		})
 
 		Convey("When an allowed value does not fit the target's type", func() {
-			_, _, err := New(NewInput{Source: category, Target: subcategory,
+			_, _, err := New(NewInput{
+				Source: category, Target: subcategory,
 				Conditions: conds,
-				Effect:     Effect{AllowedValues: []valueobjects.Value{valueobjects.NewStringValue("mountain")}}}, now)
+				Effect:     Effect{AllowedValues: []valueobjects.Value{valueobjects.NewStringValue("mountain")}},
+			}, now)
 
 			Convey("Then construction is rejected naming both types", func() {
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
@@ -79,12 +91,14 @@ func TestDependencyConstruction(t *testing.T) {
 		})
 
 		Convey("When the effect's constraints do not fit the target's type", func() {
-			_, _, err := New(NewInput{Source: category, Target: subcategory,
+			_, _, err := New(NewInput{
+				Source: category, Target: subcategory,
 				Conditions: conds,
 				// MinValue is an ordered-type rule; the target is an enum.
 				Effect: Effect{Constraints: attribute.Constraints{
 					attribute.MinValue{Min: valueobjects.NewIntegerValue(1)},
-				}}}, now)
+				}},
+			}, now)
 
 			Convey("Then construction is rejected", func() {
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
@@ -92,9 +106,11 @@ func TestDependencyConstruction(t *testing.T) {
 		})
 
 		Convey("When no tenant is supplied", func() {
-			dep, _, err := New(NewInput{Source: category, Target: subcategory,
-				Conditions: conds, Effect: Effect{Required: boolPtr(true)},
-				Description: "bike needs a subcategory"}, now)
+			dep, _, err := New(NewInput{
+				Source: category, Target: subcategory,
+				Conditions: conds, Effect: Effect{Required: new(true)},
+				Description: "bike needs a subcategory",
+			}, now)
 
 			Convey("Then it falls back to the default tenant and records its provenance", func() {
 				So(err, ShouldBeNil)
@@ -112,9 +128,11 @@ func TestDependencyConstruction(t *testing.T) {
 		})
 
 		Convey("When an explicit tenant is supplied", func() {
-			dep, _, err := New(NewInput{TenantID: valueobjects.TenantID("acme"),
-				Source: category, Target: subcategory,
-				Conditions: conds, Effect: Effect{Required: boolPtr(true)}}, now)
+			dep, _, err := New(NewInput{
+				TenantID: valueobjects.TenantID("acme"),
+				Source:   category, Target: subcategory,
+				Conditions: conds, Effect: Effect{Required: new(true)},
+			}, now)
 
 			Convey("Then it is retained", func() {
 				So(err, ShouldBeNil)
@@ -173,7 +191,7 @@ func TestDependencyLifecycle(t *testing.T) {
 		Convey("When an update supplies the wrong attributes", func() {
 			valid := UpdateInput{
 				Conditions: []Condition{{Kind: CondEquals, Value: &car}},
-				Effect:     Effect{Required: boolPtr(true)},
+				Effect:     Effect{Required: new(true)},
 			}
 
 			Convey("Then source and target are refused as immutable", func() {
@@ -222,21 +240,21 @@ func TestDependencyLifecycle(t *testing.T) {
 				So(evts[0].AggregateType(), ShouldEqual, AggregateType)
 			})
 
-			Convey("And archiving again is refused", func() {
+			Convey("Then archiving again is refused", func() {
 				_, err := dep.Archive(later.Add(time.Hour))
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And updating an archived dependency is refused", func() {
+			Convey("Then updating an archived dependency is refused", func() {
 				_, err := dep.Update(category, subcategory, UpdateInput{
 					Conditions: []Condition{{Kind: CondEquals, Value: &car}},
-					Effect:     Effect{Required: boolPtr(true)},
+					Effect:     Effect{Required: new(true)},
 				}, later.Add(time.Hour))
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 				So(dep.Version(), ShouldEqual, 1)
 			})
 
-			Convey("And an archived dependency no longer contributes to the effective schema", func() {
+			Convey("Then an archived dependency no longer contributes to the effective schema", func() {
 				schema, err := ResolveEffectiveWithContext(subcategory, []*Dependency{dep},
 					map[valueobjects.AttributeDefinitionID][]valueobjects.Value{category.ID(): {bike}}, nil, later)
 				So(err, ShouldBeNil)
@@ -258,7 +276,7 @@ func TestDependencyLifecycle(t *testing.T) {
 			broken, _, err := New(NewInput{
 				Source: category, Target: subcategory,
 				Conditions: []Condition{{Kind: CondPattern, Pattern: "^b"}},
-				Effect:     Effect{Required: boolPtr(true)},
+				Effect:     Effect{Required: new(true)},
 			}, now)
 			So(err, ShouldBeNil)
 			// Corrupt the compiled pattern the way a bad stored rule would.
@@ -304,7 +322,7 @@ func TestEffectJSON(t *testing.T) {
 				valueobjects.NewEnumValue("mountain"), valueobjects.NewEnumValue("road"),
 			},
 			Constraints: attribute.Constraints{attribute.MinLength{N: 2}},
-			Required:    boolPtr(true),
+			Required:    new(true),
 		}
 
 		Convey("When it round-trips through storage", func() {
@@ -366,13 +384,17 @@ func TestEffectiveSchemaChecks(t *testing.T) {
 			note := newAttr(typeDef, "note", valueobjects.DataTypeString, nil)
 			on := valueobjects.NewEnumValue("on")
 
-			first, _, err := New(NewInput{Source: flag, Target: note,
+			first, _, err := New(NewInput{
+				Source: flag, Target: note,
 				Conditions: []Condition{{Kind: CondEquals, Value: &on}},
-				Effect:     Effect{Constraints: attribute.Constraints{attribute.MinLength{N: 3}}}}, now)
+				Effect:     Effect{Constraints: attribute.Constraints{attribute.MinLength{N: 3}}},
+			}, now)
 			So(err, ShouldBeNil)
-			second, _, err := New(NewInput{Source: flag, Target: note,
+			second, _, err := New(NewInput{
+				Source: flag, Target: note,
 				Conditions: []Condition{{Kind: CondEquals, Value: &on}},
-				Effect:     Effect{Constraints: attribute.Constraints{attribute.MaxLength{N: 5}}}}, now)
+				Effect:     Effect{Constraints: attribute.Constraints{attribute.MaxLength{N: 5}}},
+			}, now)
 			So(err, ShouldBeNil)
 
 			schema, err := ResolveEffectiveWithContext(note, []*Dependency{first, second},

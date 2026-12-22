@@ -18,7 +18,7 @@ import (
 // mistaken for a multi-value cell and dropped.
 func TestScopedCell(t *testing.T) {
 	Convey("Given a cell that holds several values", t, func() {
-		entries, ok := scopedCell(`[{"value":"Widget","locale":"en"},{"value":"Gadget","locale":"fr"}]`, valueobjects.DataTypeString, true)
+		entries, ok := scopedCellOrLegacy(`[{"value":"Widget","locale":"en"},{"value":"Gadget","locale":"fr"}]`, valueobjects.DataTypeString)
 
 		Convey("Then each member is decoded with its scope", func() {
 			So(ok, ShouldBeTrue)
@@ -31,14 +31,14 @@ func TestScopedCell(t *testing.T) {
 
 	Convey("Given a cell holding one JSON object", t, func() {
 		Convey("Then a quantity is NOT read as a multi-value cell", func() {
-			_, ok := scopedCell(`{"magnitude":"10","unit":"kg"}`, valueobjects.DataTypeString, false)
+			_, ok := scopedCell(`{"magnitude":"10","unit":"kg"}`, valueobjects.DataTypeString)
 			So(ok, ShouldBeFalse)
 		})
 	})
 
 	Convey("Given ordinary cells", t, func() {
 		for _, cell := range []string{"", "Widget", "10", "true", "  "} {
-			_, ok := scopedCell(cell, valueobjects.DataTypeString, false)
+			_, ok := scopedCell(cell, valueobjects.DataTypeString)
 
 			Convey("Then "+cell+" is a plain cell", func() {
 				So(ok, ShouldBeFalse)
@@ -48,23 +48,23 @@ func TestScopedCell(t *testing.T) {
 
 	Convey("Given a malformed array cell", t, func() {
 		Convey("Then it falls back to a plain cell rather than erroring", func() {
-			_, ok := scopedCell(`[{"value":`, valueobjects.DataTypeString, true)
+			_, ok := scopedCellOrLegacy(`[{"value":`, valueobjects.DataTypeString)
 			So(ok, ShouldBeFalse)
 		})
 
 		Convey("Then an array member with no value is refused", func() {
-			_, ok := scopedCell(`[{"locale":"en"}]`, valueobjects.DataTypeString, true)
+			_, ok := scopedCellOrLegacy(`[{"locale":"en"}]`, valueobjects.DataTypeString)
 			So(ok, ShouldBeFalse)
 		})
 
 		Convey("Then an empty array is not a multi-value cell", func() {
-			_, ok := scopedCell(`[]`, valueobjects.DataTypeString, true)
+			_, ok := scopedCellOrLegacy(`[]`, valueobjects.DataTypeString)
 			So(ok, ShouldBeFalse)
 		})
 	})
 
 	Convey("Given a member holding a JSON object", t, func() {
-		entries, ok := scopedCell(`[{"value":{"magnitude":"1","unit":"kg"},"channel":"web"}]`, valueobjects.DataTypeString, true)
+		entries, ok := scopedCellOrLegacy(`[{"value":{"magnitude":"1","unit":"kg"},"channel":"web"}]`, valueobjects.DataTypeString)
 
 		Convey("Then its text is the object, not an unquoted string", func() {
 			So(ok, ShouldBeTrue)
@@ -93,9 +93,9 @@ func TestExportCellEmpty(t *testing.T) {
 // silently, with zero errors reported.
 func TestScopedCellIsTagged(t *testing.T) {
 	Convey("Given the tagged multi-value format the export now writes", t, func() {
-		entries, ok := scopedCell(
+		entries, ok := scopedCellOrLegacy(
 			`{"values":[{"value":"Widget","locale":"en"},{"value":"Gadget","locale":"fr"}]}`,
-			valueobjects.DataTypeString, true)
+			valueobjects.DataTypeString)
 
 		Convey("Then it decodes for a non-json column, once legacy cells are opted in", func() {
 			So(ok, ShouldBeTrue)
@@ -108,7 +108,7 @@ func TestScopedCellIsTagged(t *testing.T) {
 		cell := `[{"value":{"x":1}},{"value":{"y":2}}]`
 
 		Convey("When the column is json", func() {
-			_, ok := scopedCell(cell, valueobjects.DataTypeJSON, true)
+			_, ok := scopedCellOrLegacy(cell, valueobjects.DataTypeJSON)
 
 			Convey("Then it is one value, not two members", func() {
 				So(ok, ShouldBeFalse)
@@ -116,7 +116,7 @@ func TestScopedCellIsTagged(t *testing.T) {
 		})
 
 		Convey("When the column is not json", func() {
-			_, ok := scopedCell(cell, valueobjects.DataTypeString, true)
+			_, ok := scopedCellOrLegacy(cell, valueobjects.DataTypeString)
 
 			Convey("Then the untagged form still loads, so an older export imports", func() {
 				So(ok, ShouldBeTrue)
@@ -126,14 +126,14 @@ func TestScopedCellIsTagged(t *testing.T) {
 
 	Convey("Given a tagged cell with an empty member list", t, func() {
 		Convey("Then it is not a multi-value cell", func() {
-			_, ok := scopedCell(`{"values":[]}`, valueobjects.DataTypeString, true)
+			_, ok := scopedCellOrLegacy(`{"values":[]}`, valueobjects.DataTypeString)
 			So(ok, ShouldBeFalse)
 		})
 	})
 
 	Convey("Given an ordinary JSON object cell", t, func() {
 		Convey("Then a quantity is still one value", func() {
-			_, ok := scopedCell(`{"magnitude":"10","unit":"kg"}`, valueobjects.DataTypeQuantity, false)
+			_, ok := scopedCell(`{"magnitude":"10","unit":"kg"}`, valueobjects.DataTypeQuantity)
 			So(ok, ShouldBeFalse)
 		})
 	})
@@ -159,7 +159,7 @@ func TestMultiValueMarkerIsOutOfBand(t *testing.T) {
 			for _, dt := range []valueobjects.DataType{
 				valueobjects.DataTypeString, valueobjects.DataTypeJSON,
 			} {
-				entries, ok := scopedCell(cell, dt, false)
+				entries, ok := scopedCell(cell, dt)
 				So(ok, ShouldBeTrue)
 				So(entries, ShouldHaveLength, 2)
 				So(entries[0].text(), ShouldEqual, "Widget")
@@ -171,7 +171,7 @@ func TestMultiValueMarkerIsOutOfBand(t *testing.T) {
 		cell := `{"values":[{"value":{"x":1}},{"value":{"y":2}}]}`
 
 		Convey("When the column is json", func() {
-			_, ok := scopedCell(cell, valueobjects.DataTypeJSON, true)
+			_, ok := scopedCellOrLegacy(cell, valueobjects.DataTypeJSON)
 
 			Convey("Then it is ONE value, so the document survives the round trip", func() {
 				So(ok, ShouldBeFalse)
@@ -179,7 +179,7 @@ func TestMultiValueMarkerIsOutOfBand(t *testing.T) {
 		})
 
 		Convey("When the column is not json", func() {
-			entries, ok := scopedCell(cell, valueobjects.DataTypeString, true)
+			entries, ok := scopedCellOrLegacy(cell, valueobjects.DataTypeString)
 
 			Convey("Then the legacy tagged form still loads, so an older export imports", func() {
 				So(ok, ShouldBeTrue)
@@ -191,7 +191,7 @@ func TestMultiValueMarkerIsOutOfBand(t *testing.T) {
 	Convey("Given a multi-valued json attribute exported and re-imported", t, func() {
 		// The round trip a bulk migration performs.
 		cell := multiValueCellPrefix + `[{"value":{"x":1}},{"value":{"y":2}}]`
-		entries, ok := scopedCell(cell, valueobjects.DataTypeJSON, false)
+		entries, ok := scopedCell(cell, valueobjects.DataTypeJSON)
 
 		Convey("Then both documents come back, rather than the last one only", func() {
 			So(ok, ShouldBeTrue)
@@ -203,7 +203,7 @@ func TestMultiValueMarkerIsOutOfBand(t *testing.T) {
 
 	Convey("Given a marked cell whose payload is not a member list", t, func() {
 		Convey("Then it is not a multi-value cell", func() {
-			_, ok := scopedCell(multiValueCellPrefix+`{"x":1}`, valueobjects.DataTypeString, false)
+			_, ok := scopedCell(multiValueCellPrefix+`{"x":1}`, valueobjects.DataTypeString)
 			So(ok, ShouldBeFalse)
 		})
 	})
@@ -228,18 +228,18 @@ func TestLegacyInBandCellsAreOptIn(t *testing.T) {
 	for label, cell := range legacyShapes {
 		Convey("Given a string value shaped like "+label, t, func() {
 			Convey("Then by default it is ONE value, so the export round-trips", func() {
-				_, ok := scopedCell(cell, valueobjects.DataTypeString, false)
+				_, ok := scopedCell(cell, valueobjects.DataTypeString)
 				So(ok, ShouldBeFalse)
 			})
 
 			Convey("Then opting in reads it as members, so an older file still loads", func() {
-				entries, ok := scopedCell(cell, valueobjects.DataTypeString, true)
+				entries, ok := scopedCellOrLegacy(cell, valueobjects.DataTypeString)
 				So(ok, ShouldBeTrue)
 				So(entries, ShouldHaveLength, 2)
 			})
 
 			Convey("Then a json column refuses it even when opted in", func() {
-				_, ok := scopedCell(cell, valueobjects.DataTypeJSON, true)
+				_, ok := scopedCellOrLegacy(cell, valueobjects.DataTypeJSON)
 				So(ok, ShouldBeFalse)
 			})
 		})
@@ -249,7 +249,7 @@ func TestLegacyInBandCellsAreOptIn(t *testing.T) {
 		cell := multiValueCellPrefix + `[{"value":"a"},{"value":"b"}]`
 
 		Convey("Then it decodes with no opt-in, because no value can carry the prefix", func() {
-			entries, ok := scopedCell(cell, valueobjects.DataTypeString, false)
+			entries, ok := scopedCell(cell, valueobjects.DataTypeString)
 			So(ok, ShouldBeTrue)
 			So(entries, ShouldHaveLength, 2)
 		})

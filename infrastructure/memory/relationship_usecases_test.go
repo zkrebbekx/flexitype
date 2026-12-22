@@ -207,7 +207,7 @@ func TestRelationshipDefinitionLifecycle(t *testing.T) {
 			snap, err := f.it.Relationships().UpdateDefinition(f.ctx, apprelationship.UpdateDefinitionInput{
 				ID: f.defID, DisplayName: "Bill of Materials", Description: "assembly structure",
 				ParentLabel: "assembly", ChildLabel: "component",
-				MaxChildren: intp(5),
+				MaxChildren: new(5),
 			})
 
 			Convey("Then the mutable fields change and the version bumps", func() {
@@ -272,13 +272,13 @@ func TestRelationshipDefinitionLifecycle(t *testing.T) {
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And updating an archived definition is refused", func() {
+			Convey("Then updating an archived definition is refused", func() {
 				_, err := f.it.Relationships().UpdateDefinition(f.ctx,
 					apprelationship.UpdateDefinitionInput{ID: f.defID, DisplayName: "X"})
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And it disappears from the default listing", func() {
+			Convey("Then it disappears from the default listing", func() {
 				out, err := f.it.Relationships().ListDefinitions(f.ctx, apprelationship.DefinitionListInput{})
 				So(err, ShouldBeNil)
 				So(out.Items, ShouldBeEmpty)
@@ -289,7 +289,7 @@ func TestRelationshipDefinitionLifecycle(t *testing.T) {
 				So(out.Items, ShouldHaveLength, 1)
 			})
 
-			Convey("And restoring brings it back", func() {
+			Convey("Then restoring brings it back", func() {
 				restored, err := f.it.Relationships().RestoreDefinition(f.ctx, f.defID)
 				So(err, ShouldBeNil)
 				So(restored.ArchivedAt, ShouldBeNil)
@@ -462,13 +462,13 @@ func TestRelationshipLinkLifecycle(t *testing.T) {
 				So(got.ArchivedAt, ShouldBeNil)
 			})
 
-			Convey("And relinking the same pair is refused while the link is live", func() {
+			Convey("Then relinking the same pair is refused while the link is live", func() {
 				_, err := link("prod-1", "part-1")
 				So(err, ShouldNotBeNil)
 				So(domainerrors.IsConflict(err) || domainerrors.IsValidation(err), ShouldBeTrue)
 			})
 
-			Convey("And it appears on both endpoints with the right role", func() {
+			Convey("Then it appears on both endpoints with the right role", func() {
 				parentSide, err := f.it.Relationships().ListByEntity(f.ctx, "prod-1")
 				So(err, ShouldBeNil)
 				So(parentSide, ShouldHaveLength, 1)
@@ -481,7 +481,7 @@ func TestRelationshipLinkLifecycle(t *testing.T) {
 				So(childSide[0].Role, ShouldEqual, "child")
 			})
 
-			Convey("And unlinking archives it and removes it from the entity view", func() {
+			Convey("Then unlinking archives it and removes it from the entity view", func() {
 				snap, err := f.it.Relationships().Unlink(f.ctx, id)
 				So(err, ShouldBeNil)
 				So(snap.ArchivedAt, ShouldNotBeNil)
@@ -491,14 +491,14 @@ func TestRelationshipLinkLifecycle(t *testing.T) {
 				So(links, ShouldBeEmpty)
 			})
 
-			Convey("And unlinking twice is refused", func() {
+			Convey("Then unlinking twice is refused", func() {
 				_, err := f.it.Relationships().Unlink(f.ctx, id)
 				So(err, ShouldBeNil)
 				_, err = f.it.Relationships().Unlink(f.ctx, id)
 				So(err, ShouldNotBeNil)
 			})
 
-			Convey("And the pair can be relinked once the first link is archived", func() {
+			Convey("Then the pair can be relinked once the first link is archived", func() {
 				_, err := f.it.Relationships().Unlink(f.ctx, id)
 				So(err, ShouldBeNil)
 				_, err = link("prod-1", "part-1")

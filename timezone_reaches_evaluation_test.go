@@ -25,9 +25,9 @@ import (
 // UTC day and the local day always differ. A wall-clock instant only gave
 // that difference for part of the day: before 10:00 UTC the two zones share a
 // date, and the test failed there. See TestTimeZoneReachesEvaluation.
-var evalInstant = time.Date(2026, 1, 15, 20, 0, 0, 0, time.UTC)
+func evalInstant() time.Time { return time.Date(2026, 1, 15, 20, 0, 0, 0, time.UTC) }
 
-func evalClock() time.Time { return evalInstant }
+func evalClock() time.Time { return evalInstant() }
 
 // zoneFixture is a type whose `channel` attribute becomes required as soon as
 // `due_on` is on or after TODAY — a date-boundary rule, and the configured
@@ -62,7 +62,7 @@ func seedZoneFixture(ctx context.Context, svc *flexitype.Service) zoneFixture {
 	So(err, ShouldBeNil)
 
 	// The entity's due date is the pinned instant's UTC day.
-	raw, merr := json.Marshal(valueobjects.NewDateValue(evalInstant).String())
+	raw, merr := json.Marshal(valueobjects.NewDateValue(evalInstant()).String())
 	So(merr, ShouldBeNil)
 	_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 		AttributeDefinitionID: dueOn.ID.String(), EntityID: "o1",
@@ -150,8 +150,8 @@ func TestTimeZoneReachesEvaluation(t *testing.T) {
 		defer srv.Close()
 
 		Convey("When the effective schema is read over HTTP", func() {
-			resp, gerr := srv.Client().Get(srv.URL + "/api/v1/entities/" + fx.typeID +
-				"/o1/attributes/" + fx.channel + "/effective-schema")
+			resp, gerr := httpGet(srv.Client(), srv.URL+"/api/v1/entities/"+fx.typeID+
+				"/o1/attributes/"+fx.channel+"/effective-schema")
 			So(gerr, ShouldBeNil)
 			defer func() { _ = resp.Body.Close() }()
 			var out struct {

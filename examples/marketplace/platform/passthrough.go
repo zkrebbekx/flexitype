@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 )
@@ -55,12 +56,14 @@ func newPassthrough(store *Store, baseURL string, log Logger) *passthrough {
 // forwardedResponseHeaders is what a proxied response may carry back. Anything
 // else — cookies, upstream authentication headers, transport headers — is
 // dropped.
-var forwardedResponseHeaders = []string{
-	"Content-Type",
-	"Content-Length",
-	"ETag",
-	"Last-Modified",
-	"Cache-Control",
+func forwardedResponseHeaders() []string {
+	return []string{
+		"Content-Type",
+		"Content-Length",
+		"ETag",
+		"Last-Modified",
+		"Cache-Control",
+	}
 }
 
 func (p *passthrough) handle(w http.ResponseWriter, r *http.Request) {
@@ -81,31 +84,14 @@ func (p *passthrough) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rest := strings.TrimPrefix(r.PathValue("path"), "/")
-	if rest == "" || strings.Contains(rest, "..") {
-		writeError(w, http.StatusNotFound, "no such path")
+	target, status, msg := p.upstreamURL(r)
+	if status != 0 {
+		writeError(w, status, msg)
 		return
 	}
-	if strings.HasPrefix(rest, "admin/") || rest == "admin" {
-		writeError(w, http.StatusForbidden, "the admin API is not reachable through the merchant console")
-		return
-	}
-
-	target := p.baseURL + "/api/v1/" + rest
-	if raw := r.URL.RawQuery; raw != "" {
-		target += "?" + raw
-	}
-	// Parse before use so a path segment that is not a valid URL fails here
-	// rather than inside the transport.
-	parsed, err := url.Parse(target)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, http.NoBody)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "no such path")
-		return
-	}
-
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, parsed.String(), nil)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "no such path")
+		writeError(w, http.StatusNotFound, msgNoSuchPath)
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+merchant.Token)
@@ -122,7 +108,7 @@ func (p *passthrough) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	for _, name := range forwardedResponseHeaders {
+	for _, name := range forwardedResponseHeaders() {
 		if v := resp.Header.Get(name); v != "" {
 			w.Header().Set(name, v)
 		}
@@ -135,4 +121,39 @@ func (p *passthrough) handle(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		p.log.Error("passthrough copy", "merchant", merchant.ID, "error", err)
 	}
+}
+
+// msgNoSuchPath answers a passthrough path that names nothing flexitype
+// serves.
+const msgNoSuchPath = "no such path"
+
+// upstreamURL is the flexitype URL that a passthrough request reads. When
+// the request may not pass, it returns the status and the message to send
+// instead.
+func (p *passthrough) upstreamURL(r *http.Request) (target string, status int, msg string) {
+	// Clean the path before the admin check, so "./admin" or "//admin"
+	// cannot reach the admin API by a form that the check does not match.
+	raw := r.PathValue("path")
+	if strings.Contains(raw, "..") {
+		return "", http.StatusNotFound, msgNoSuchPath
+	}
+	rest := strings.TrimPrefix(path.Clean("/"+raw), "/")
+	if rest == "" {
+		return "", http.StatusNotFound, msgNoSuchPath
+	}
+	if strings.HasPrefix(rest, "admin/") || rest == "admin" {
+		return "", http.StatusForbidden, "the admin API is not reachable through the merchant console"
+	}
+
+	target = p.baseURL + "/api/v1/" + rest
+	if raw := r.URL.RawQuery; raw != "" {
+		target += "?" + raw
+	}
+	// Parse before use so a path segment that is not a valid URL fails here
+	// rather than inside the transport.
+	parsed, err := url.Parse(target)
+	if err != nil {
+		return "", http.StatusNotFound, msgNoSuchPath
+	}
+	return parsed.String(), 0, ""
 }

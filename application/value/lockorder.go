@@ -1,6 +1,9 @@
 package value
 
-import "sort"
+import (
+	"cmp"
+	"slices"
+)
 
 // Canonical write ordering for multi-entity transactions.
 //
@@ -52,8 +55,8 @@ func canonicalOrder[T any](items []T, entityOf func(T) string) []int {
 	for i := range order {
 		order[i] = i
 	}
-	sort.SliceStable(order, func(a, b int) bool {
-		return entityOf(items[order[a]]) < entityOf(items[order[b]])
+	slices.SortStableFunc(order, func(x, y int) int {
+		return cmp.Compare(entityOf(items[x]), entityOf(items[y]))
 	})
 	return order
 }

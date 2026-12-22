@@ -60,14 +60,15 @@ func (i *Interactor) ApplyMutations(ctx context.Context, muts []Mutation) error 
 			m := muts[idx]
 			switch m.Kind {
 			case MutationSet:
-				if _, err := i.setWithin(ctx, tx, c, SetInput{
+				_, err := i.setWithin(ctx, tx, c, SetInput{
 					AttributeDefinitionID: m.AttributeDefinitionID,
 					EntityID:              m.EntityID,
 					TypeDefinitionID:      m.TypeDefinitionID,
 					Locale:                m.Locale,
 					Channel:               m.Channel,
 					Value:                 m.Value,
-				}); err != nil {
+				})
+				if err != nil {
 					return &batchItemError{index: idx, err: err}
 				}
 			case MutationRemove:
@@ -94,14 +95,16 @@ func (i *Interactor) Preview(ctx context.Context, rawTypeID, rawEntityID string,
 	type key struct{ attr, locale, channel string }
 	byKey := map[key]domainvalue.Snapshot{}
 	order := []key{}
-	for _, s := range live {
+	for j := range live {
+		s := &live[j]
 		k := key{s.AttributeDefinitionID.String(), s.Locale, s.Channel}
 		if _, ok := byKey[k]; !ok {
 			order = append(order, k)
 		}
-		byKey[k] = s
+		byKey[k] = *s
 	}
-	for _, m := range muts {
+	for k := range muts {
+		m := &muts[k]
 		if m.EntityID != rawEntityID {
 			continue
 		}
@@ -110,28 +113,14 @@ func (i *Interactor) Preview(ctx context.Context, rawTypeID, rawEntityID string,
 		case MutationRemove:
 			delete(byKey, k)
 		case MutationSet:
-			defID, err := valueobjects.ParseAttributeDefinitionID(m.AttributeDefinitionID)
-			if err != nil {
-				return nil, domainerrors.NewValidation(err.Error())
-			}
-			def, err := i.attrs.Get(ctx, defID)
+			snap, err := i.previewSet(ctx, m, rawEntityID)
 			if err != nil {
 				return nil, err
-			}
-			v, err := valueobjects.ParseValue(def.DataType(), m.Value)
-			if err != nil {
-				return nil, domainerrors.NewValidation(err.Error())
 			}
 			if _, ok := byKey[k]; !ok {
 				order = append(order, k)
 			}
-			byKey[k] = domainvalue.Snapshot{
-				AttributeDefinitionID: defID,
-				EntityID:              valueobjects.EntityID(rawEntityID),
-				Locale:                m.Locale,
-				Channel:               m.Channel,
-				Value:                 v,
-			}
+			byKey[k] = snap
 		}
 	}
 	out := make([]domainvalue.Snapshot, 0, len(byKey))
@@ -141,6 +130,30 @@ func (i *Interactor) Preview(ctx context.Context, rawTypeID, rawEntityID string,
 		}
 	}
 	return out, nil
+}
+
+// previewSet is the value a set mutation would store, parsed against its
+// attribute's data type.
+func (i *Interactor) previewSet(ctx context.Context, m *Mutation, rawEntityID string) (domainvalue.Snapshot, error) {
+	defID, err := valueobjects.ParseAttributeDefinitionID(m.AttributeDefinitionID)
+	if err != nil {
+		return domainvalue.Snapshot{}, domainerrors.NewValidation(err.Error())
+	}
+	def, err := i.attrs.Get(ctx, defID)
+	if err != nil {
+		return domainvalue.Snapshot{}, err
+	}
+	v, err := valueobjects.ParseValue(def.DataType(), m.Value)
+	if err != nil {
+		return domainvalue.Snapshot{}, domainerrors.NewValidation(err.Error())
+	}
+	return domainvalue.Snapshot{
+		AttributeDefinitionID: defID,
+		EntityID:              valueobjects.EntityID(rawEntityID),
+		Locale:                m.Locale,
+		Channel:               m.Channel,
+		Value:                 v,
+	}, nil
 }
 
 // removeScopedWithin archives the live value identified by (entity,
@@ -161,7 +174,8 @@ func (i *Interactor) removeScopedWithin(ctx context.Context, tx db.Transactor, c
 	if err != nil {
 		return err
 	}
-	if err := uow.EnsureTenant(ctx, def.TenantID(), domainattribute.AggregateType, m.AttributeDefinitionID); err != nil {
+	err = uow.EnsureTenant(ctx, def.TenantID(), domainattribute.AggregateType, m.AttributeDefinitionID)
+	if err != nil {
 		return err
 	}
 	if !uow.AccessFromContext(ctx).CanWrite(def.InternalName()) {
@@ -169,7 +183,10 @@ func (i *Interactor) removeScopedWithin(ctx context.Context, tx db.Transactor, c
 	}
 
 	values := i.values.WithTx(tx)
-	reads := values.(appctx.ValueReader)
+	reads, err := appctx.ReaderOf(values)
+	if err != nil {
+		return err
+	}
 	existing, err := reads.FindByDefinitionAndEntity(ctx, defID, entityID)
 	if err != nil {
 		return fmt.Errorf("load value to remove: %w", err)
@@ -193,11 +210,13 @@ func (i *Interactor) removeScopedWithin(ctx context.Context, tx db.Transactor, c
 		// Same gate as Remove: a mutation that takes a demanded value away
 		// leaves the state a write would have been refused for, and a change
 		// set publishing that removal must not be the way around it.
-		i.noteRemoval(c, tx, entityRef{
-			tenant: av.TenantID(),
-			typeID: av.TypeDefinitionID(),
-			entity: av.EntityID(),
-		}, av, def.IsComputed())
+		if !def.IsComputed() {
+			i.noteRemoval(c, tx, entityRef{
+				tenant: av.TenantID(),
+				typeID: av.TypeDefinitionID(),
+				entity: av.EntityID(),
+			}, av)
+		}
 		c.CollectEvents(evts...)
 		c.RecordChange(activity.Change{
 			Entity:   domainvalue.AggregateType,

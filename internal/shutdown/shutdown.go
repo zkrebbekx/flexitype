@@ -4,10 +4,11 @@
 package shutdown
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"os/signal"
-	"sort"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -66,7 +67,9 @@ func (h *Handler) Wait(ctx context.Context) {
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), h.cfg.Timeout)
+	// The caller's context is done by now; keep its values but not its
+	// cancellation, so the tasks get the full timeout.
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.cfg.Timeout)
 	defer cancel()
 
 	h.mu.Lock()
@@ -74,7 +77,9 @@ func (h *Handler) Wait(ctx context.Context) {
 	copy(tasks, h.tasks)
 	h.mu.Unlock()
 
-	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].Priority > tasks[j].Priority })
+	slices.SortStableFunc(tasks, func(a, b Task) int {
+		return cmp.Compare(b.Priority, a.Priority)
+	})
 
 	for _, t := range tasks {
 		if err := t.Handler(shutdownCtx); err != nil && h.cfg.Logger != nil {

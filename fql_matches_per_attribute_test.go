@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -17,7 +16,7 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
-// runMatchesPerAttribute covers #512, and re-covers the disclosure #473
+// matchesPerAttributeScenario covers #512, and re-covers the disclosure #473
 // closed by refusing matches() outright.
 //
 // The search document was one flattening of every textual value with no
@@ -29,10 +28,8 @@ import (
 //
 // The index now carries one vector per attribute, so a restricted principal
 // searches what it may read — and only that.
-func runMatchesPerAttribute(t *testing.T, label string, setup func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given an entity whose restricted notes hold confidential text ("+label+")", t, func() {
+func matchesPerAttributeScenario(setup func() *flexitype.Service) func() {
+	return func() {
 		svc := setup()
 		admin := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		restricted := uow.WithAccess(admin, uow.Access{Attr: map[string]uow.Perm{
@@ -54,7 +51,7 @@ func runMatchesPerAttribute(t *testing.T, label string, setup func() *flexitype.
 			attrID[name] = a.ID.String()
 		}
 		set := func(name, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := svc.Interactors(admin).Values().Set(admin, appvalue.SetInput{
 				AttributeDefinitionID: attrID[name], EntityID: "e1",
 				TypeDefinitionID: product.ID.String(), Value: raw,
@@ -139,7 +136,8 @@ func runMatchesPerAttribute(t *testing.T, label string, setup func() *flexitype.
 		Convey("When the restricted value is removed and re-searched by an admin", func() {
 			vals, verr := svc.Interactors(admin).Values().ListByEntity(admin, product.ID.String(), "e1")
 			So(verr, ShouldBeNil)
-			for _, v := range vals {
+			for i := range vals {
+				v := &vals[i]
 				if v.AttributeDefinitionID.String() == attrID["internal_notes"] {
 					_, rerr := svc.Interactors(admin).Values().Remove(admin, v.ID.String())
 					So(rerr, ShouldBeNil)
@@ -156,14 +154,14 @@ func runMatchesPerAttribute(t *testing.T, label string, setup func() *flexitype.
 				So(ids, ShouldResemble, []string{"e1"})
 			})
 		})
-	})
+	}
 }
 
 // TestMatchesPerAttribute runs the scenarios against the in-memory backend.
 func TestMatchesPerAttribute(t *testing.T) {
-	runMatchesPerAttribute(t, "memory", func() *flexitype.Service {
+	Convey("Given an entity whose restricted notes hold confidential text (memory)", t, matchesPerAttributeScenario(func() *flexitype.Service {
 		return flexitype.NewInMemory(flexitype.WithSearchIndex())
-	})
+	}))
 }
 
 // TestMatchesPerAttributePostgres re-runs them against Postgres, where the
@@ -176,10 +174,10 @@ func TestMatchesPerAttributePostgres(t *testing.T) {
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runMatchesPerAttribute(t, "postgres", func() *flexitype.Service {
+	Convey("Given an entity whose restricted notes hold confidential text (postgres)", t, matchesPerAttributeScenario(func() *flexitype.Service {
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }
 
 // TestSearchAttrBackfillPostgres covers the step that carries entities
@@ -223,7 +221,7 @@ func TestSearchAttrBackfillPostgres(t *testing.T) {
 		for name, v := range map[string]string{
 			"name": "widget", "internal_notes": "confidential recall pending",
 		} {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := svc.Interactors(admin).Values().Set(admin, appvalue.SetInput{
 				AttributeDefinitionID: attrID[name], EntityID: "old1",
 				TypeDefinitionID: product.ID.String(), Value: raw,
@@ -233,7 +231,7 @@ func TestSearchAttrBackfillPostgres(t *testing.T) {
 
 		// The pre-000037 state: the entity-level document is there, with its
 		// per-attribute values, and the split table holds nothing.
-		_, err = pool.Exec(`DELETE FROM flexitype_entity_search_attr WHERE entity_id = 'old1'`)
+		_, err = pool.ExecContext(context.Background(), `DELETE FROM flexitype_entity_search_attr WHERE entity_id = 'old1'`)
 		So(err, ShouldBeNil)
 		var before int
 		So(pool.Get(&before,
@@ -244,7 +242,7 @@ func TestSearchAttrBackfillPostgres(t *testing.T) {
 			// Migrate runs the registered backfills. Clearing this step's
 			// completion marker is what an upgrade looks like from the
 			// backfill's side: the rows exist, the step has not run yet.
-			_, derr := pool.Exec(
+			_, derr := pool.ExecContext(context.Background(),
 				`DELETE FROM flexitype_schema_backfill WHERE name = '000037_entity_search_attr'`)
 			So(derr, ShouldBeNil)
 			So(svc.Migrate(context.Background()), ShouldBeNil)
@@ -265,11 +263,11 @@ func TestSearchAttrBackfillPostgres(t *testing.T) {
 				So(run(restricted, `matches("widget")`), ShouldResemble, []string{"old1"})
 			})
 
-			Convey("And still cannot reach the restricted one", func() {
+			Convey("Then still cannot reach the restricted one", func() {
 				So(run(restricted, `matches("recall")`), ShouldBeEmpty)
 			})
 
-			Convey("And the entity id remains searchable", func() {
+			Convey("Then the entity id remains searchable", func() {
 				So(run(restricted, `matches("old1")`), ShouldResemble, []string{"old1"})
 			})
 		})

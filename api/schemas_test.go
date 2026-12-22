@@ -26,7 +26,7 @@ func TestEmbeddedSchemasAreServable(t *testing.T) {
 				var doc map[string]any
 				So(json.Unmarshal(raw, &doc), ShouldBeNil)
 
-				Convey("And it declares its dialect and identity", func() {
+				Convey("Then it declares its dialect and identity", func() {
 					So(doc["$schema"], ShouldNotBeNil)
 					id, ok := doc["$id"].(string)
 					So(ok, ShouldBeTrue)

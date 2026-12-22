@@ -14,10 +14,9 @@ import (
 	"github.com/zkrebbekx/flexitype/application/revision"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // --- change-sets ------------------------------------------------------------
@@ -389,7 +388,7 @@ func TestMigrateDownIntegration(t *testing.T) {
 				So(tableExists("flexitype_type_definition"), ShouldBeTrue)
 			})
 
-			Convey("And re-migrating restores the schema to the full version set", func() {
+			Convey("Then re-migrating restores the schema to the full version set", func() {
 				So(postgres.Migrate(ctx, transactor), ShouldBeNil)
 				So(appliedVersions(), ShouldResemble, all)
 				So(tableExists("flexitype_unit_family"), ShouldBeTrue)
@@ -406,12 +405,12 @@ func TestMigrateDownIntegration(t *testing.T) {
 				So(tableExists("flexitype_unit_family"), ShouldBeFalse)
 			})
 
-			Convey("And a second revert to zero is a no-op", func() {
+			Convey("Then a second revert to zero is a no-op", func() {
 				So(postgres.MigrateDown(ctx, transactor, 0), ShouldBeNil)
 				So(appliedVersions(), ShouldBeEmpty)
 			})
 
-			Convey("And migrating up again rebuilds the whole schema", func() {
+			Convey("Then migrating up again rebuilds the whole schema", func() {
 				So(postgres.Migrate(ctx, transactor), ShouldBeNil)
 				So(appliedVersions(), ShouldResemble, all)
 				So(tableExists("flexitype_type_definition"), ShouldBeTrue)

@@ -140,7 +140,7 @@ func (i *Ingest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An event that names no entity changes the schema, not the catalog, and
 	// the schema cache picks that up on its own.
 	if entityID != "" {
-		i.debouncer.Trigger(entityKey{Tenant: tenant, TypeID: typeID, EntityID: entityID})
+		i.debouncer.Trigger(r.Context(), entityKey{Tenant: tenant, TypeID: typeID, EntityID: entityID})
 	}
 
 	// Acknowledge fast. The projection runs after the debounce window, off
@@ -171,10 +171,12 @@ func NewDebouncer(delay time.Duration, project func(ctx context.Context, key ent
 	return &Debouncer{delay: delay, project: project, log: log, pending: map[entityKey]bool{}}
 }
 
-// Trigger schedules a projection for key.
-func (d *Debouncer) Trigger(key entityKey) {
+// Trigger schedules a projection for key. The projection outlives the
+// request, so it keeps ctx's values but not its cancellation.
+func (d *Debouncer) Trigger(ctx context.Context, key entityKey) {
+	ctx = context.WithoutCancel(ctx)
 	if d.delay <= 0 {
-		d.run(key)
+		d.run(ctx, key)
 		return
 	}
 	d.mu.Lock()
@@ -195,12 +197,16 @@ func (d *Debouncer) Trigger(key entityKey) {
 		d.mu.Lock()
 		delete(d.pending, key)
 		d.mu.Unlock()
-		d.run(key)
+		d.run(ctx, key)
 	})
 }
 
-func (d *Debouncer) run(key entityKey) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// Wait blocks until every scheduled projection has run. Shutdown calls it so
+// an in-flight window is not lost.
+func (d *Debouncer) Wait() { d.wg.Wait() }
+
+func (d *Debouncer) run(ctx context.Context, key entityKey) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := d.project(ctx, key); err != nil {
 		// A failed projection is logged rather than retried here: the next
@@ -209,10 +215,6 @@ func (d *Debouncer) run(key entityKey) {
 		d.log.Error("project entity", "entity", key.String(), "error", err)
 	}
 }
-
-// Wait blocks until every scheduled projection has run. Shutdown calls it so
-// an in-flight window is not lost.
-func (d *Debouncer) Wait() { d.wg.Wait() }
 
 // seenSet records handled event ids so an at-least-once redelivery is a no-op.
 //

@@ -15,12 +15,16 @@ var firstPartyReplace = regexp.MustCompile(`(?m)^\s*replace\s+github\.com/zkrebb
 
 // releaseTagged lists the nested modules .github/workflows/release.yml tags on
 // a version tag. Keep it in step with the loop there.
-var releaseTagged = []string{"client"}
+func releaseTagged() []string {
+	return []string{"client"}
+}
 
 // nestedModules is every module in the repository other than the root.
-var nestedModules = []string{
-	"client", "cmd/flexitype", "conformance", "infrastructure/gcppubsub",
-	"examples/marketplace/platform", "examples/marketplace/storefront",
+func nestedModules() []string {
+	return []string{
+		"client", "cmd/flexitype", "conformance", "infrastructure/gcppubsub",
+		"examples/marketplace/platform", "examples/marketplace/storefront",
+	}
 }
 
 // TestReleaseTagsOnlyResolvableModules pins the invariant that decides which
@@ -38,23 +42,23 @@ var nestedModules = []string{
 func TestReleaseTagsOnlyResolvableModules(t *testing.T) {
 	Convey("Given the repository's nested modules", t, func() {
 		replaced := map[string]bool{}
-		for _, m := range nestedModules {
+		for _, m := range nestedModules() {
 			raw, err := os.ReadFile(filepath.Join(m, "go.mod"))
 			So(err, ShouldBeNil)
 			replaced[m] = firstPartyReplace.Match(raw)
 		}
 
 		Convey("Then the ones the release workflow tags carry no first-party replace", func() {
-			for _, m := range releaseTagged {
+			for _, m := range releaseTagged() {
 				// Named in the assertion so a failure says WHICH module.
 				So(map[string]bool{m: replaced[m]}, ShouldResemble, map[string]bool{m: false})
 			}
 		})
 
 		Convey("Then a module that does carry one is NOT tagged", func() {
-			for _, m := range nestedModules {
+			for _, m := range nestedModules() {
 				if replaced[m] {
-					So(releaseTagged, ShouldNotContain, m)
+					So(releaseTagged(), ShouldNotContain, m)
 				}
 			}
 		})
@@ -62,7 +66,7 @@ func TestReleaseTagsOnlyResolvableModules(t *testing.T) {
 		Convey("Then the workflow's own loop matches this list", func() {
 			raw, err := os.ReadFile(filepath.Join(".github", "workflows", "release.yml"))
 			So(err, ShouldBeNil)
-			So(string(raw), ShouldContainSubstring, "for module in "+strings.Join(releaseTagged, " ")+"; do")
+			So(string(raw), ShouldContainSubstring, "for module in "+strings.Join(releaseTagged(), " ")+"; do")
 		})
 
 		// `gh api` writes its 404 body to STDOUT, so capturing the probe with

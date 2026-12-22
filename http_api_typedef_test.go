@@ -33,14 +33,14 @@ func TestHTTPTypeDefinitionRoutes(t *testing.T) {
 				So(obj["id"], ShouldNotBeNil)
 			})
 
-			Convey("And it is readable by id", func() {
+			Convey("Then it is readable by id", func() {
 				id := resp.str(t, "id")
 				got := a.get("/api/v1/type-definitions/" + id)
 				So(got.Status, ShouldEqual, http.StatusOK)
 				So(got.str(t, "internal_name"), ShouldEqual, "product")
 			})
 
-			Convey("And re-creating the same internal name conflicts", func() {
+			Convey("Then re-creating the same internal name conflicts", func() {
 				dup := a.post("/api/v1/type-definitions", map[string]any{
 					"internal_name": "product", "display_name": "Product Again",
 				})
@@ -146,7 +146,7 @@ func TestHTTPTypeDefinitionRoutes(t *testing.T) {
 					So(resp.Status, ShouldEqual, http.StatusOK)
 					items := resp.items(t)
 					So(len(items), ShouldEqual, 1)
-					So(items[0].(map[string]any)["id"], ShouldEqual, attrID)
+					So(as[map[string]any](items[0])["id"], ShouldEqual, attrID)
 				})
 
 				Convey("Then /effective-attributes resolves the inherited set", func() {
@@ -154,9 +154,9 @@ func TestHTTPTypeDefinitionRoutes(t *testing.T) {
 					So(resp.Status, ShouldEqual, http.StatusOK)
 					items := resp.items(t)
 					So(len(items), ShouldEqual, 1)
-					first := items[0].(map[string]any)
+					first := as[map[string]any](items[0])
 					So(first["attribute"], ShouldNotBeNil)
-					So(first["declared_in"].(map[string]any)["id"], ShouldEqual, id)
+					So(as[map[string]any](first["declared_in"])["id"], ShouldEqual, id)
 				})
 
 				Convey("Then /children is an empty array, never null", func() {
@@ -183,7 +183,7 @@ func TestHTTPTypeDefinitionRoutes(t *testing.T) {
 					resp := a.get("/api/v1/type-definitions/" + id + "/children")
 					items := resp.items(t)
 					So(len(items), ShouldEqual, 1)
-					So(items[0].(map[string]any)["internal_name"], ShouldEqual, "book")
+					So(as[map[string]any](items[0])["internal_name"], ShouldEqual, "book")
 				})
 			})
 		})
@@ -204,8 +204,8 @@ func TestHTTPTypeDefinitionRoutes(t *testing.T) {
 					So(pi["next_cursor"], ShouldNotBeNil)
 				})
 
-				Convey("And following the cursor returns the remainder", func() {
-					cursor := resp.pageInfo(t)["next_cursor"].(string)
+				Convey("Then following the cursor returns the remainder", func() {
+					cursor := as[string](resp.pageInfo(t)["next_cursor"])
 					next := a.get("/api/v1/type-definitions?limit=2&cursor=" + cursor)
 					So(next.Status, ShouldEqual, http.StatusOK)
 					So(len(next.items(t)), ShouldEqual, 1)
@@ -258,7 +258,7 @@ func TestHTTPTypeDefinitionRoutes(t *testing.T) {
 					So(len(items), ShouldEqual, 2)
 					var names []string
 					for _, it := range items {
-						names = append(names, it.(map[string]any)["internal_name"].(string))
+						names = append(names, as[string](as[map[string]any](it)["internal_name"]))
 					}
 					So(names, ShouldContain, "alpha")
 					So(names, ShouldContain, "charlie")
@@ -299,7 +299,7 @@ func TestHTTPAttributeRoutes(t *testing.T) {
 				So(obj["type_definition_id"], ShouldEqual, typeID)
 			})
 
-			Convey("And its constraint is enforced by /validate-value", func() {
+			Convey("Then its constraint is enforced by /validate-value", func() {
 				id := resp.str(t, "id")
 
 				ok := a.post("/api/v1/attributes/"+id+"/validate-value", map[string]any{"value": "SHORT"})
@@ -312,7 +312,7 @@ func TestHTTPAttributeRoutes(t *testing.T) {
 				So(tooLong.errorCode(), ShouldEqual, "VALIDATION")
 			})
 
-			Convey("And a value of the wrong type is rejected by /validate-value", func() {
+			Convey("Then a value of the wrong type is rejected by /validate-value", func() {
 				id := resp.str(t, "id")
 				wrong := a.post("/api/v1/attributes/"+id+"/validate-value", map[string]any{"value": 42})
 				So(wrong.Status, ShouldEqual, http.StatusUnprocessableEntity)
@@ -372,7 +372,7 @@ func TestHTTPAttributeRoutes(t *testing.T) {
 					items := resp.items(t)
 					So(len(items), ShouldEqual, 2)
 					for _, it := range items {
-						So(it.(map[string]any)["data_type"], ShouldBeIn, "float", "bool")
+						So(as[map[string]any](it)["data_type"], ShouldBeIn, "float", "bool")
 					}
 				})
 			})
@@ -385,7 +385,7 @@ func TestHTTPAttributeRoutes(t *testing.T) {
 				Convey("Then only that type's attributes come back", func() {
 					items := resp.items(t)
 					So(len(items), ShouldEqual, 1)
-					So(items[0].(map[string]any)["internal_name"], ShouldEqual, "contact")
+					So(as[map[string]any](items[0])["internal_name"], ShouldEqual, "contact")
 				})
 			})
 

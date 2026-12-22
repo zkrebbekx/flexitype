@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -21,7 +20,7 @@ import (
 
 // ghostScenario links parent1 -> child1, then removes child1's only value so
 // the link outlives its counterpart.
-func ghostScenario(t *testing.T, svc *flexitype.Service) (context.Context, string) {
+func ghostScenario(t *testing.T, svc *flexitype.Service) (scenarioCtx context.Context, defID string) {
 	t.Helper()
 	ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 	ia := svc.Interactors(ctx)
@@ -42,7 +41,7 @@ func ghostScenario(t *testing.T, svc *flexitype.Service) (context.Context, strin
 	So(err, ShouldBeNil)
 
 	for _, e := range []string{"parent1", "child1"} {
-		raw, _ := json.Marshal(e)
+		raw := mustJSON(e)
 		_, serr := ia.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: name.ID.String(), EntityID: e,
 			TypeDefinitionID: node.ID.String(), Value: raw,
@@ -66,7 +65,7 @@ func ghostScenario(t *testing.T, svc *flexitype.Service) (context.Context, strin
 }
 
 // window returns the counterparts and total the nested-connection path reports.
-func window(ctx context.Context, svc *flexitype.Service, defID string) ([]string, int) {
+func window(ctx context.Context, svc *flexitype.Service, defID string) (ids []string, total int) {
 	pages, err := svc.Interactors(ctx).Relationships().WindowedLinks(ctx, apprelationship.LinkWindowInput{
 		DefinitionID: defID, Side: domainrelationship.ParentSide,
 		First: 50, WantTotal: true,
@@ -74,7 +73,7 @@ func window(ctx context.Context, svc *flexitype.Service, defID string) ([]string
 	So(err, ShouldBeNil)
 	p := pages["parent1"]
 	others := p.Others
-	total := 0
+	total = 0
 	if p.Total != nil {
 		total = *p.Total
 	}
@@ -136,7 +135,7 @@ func TestWindowedLinksExcludeGhostCounterpartsPostgres(t *testing.T) {
 			So(types.Items, ShouldNotBeEmpty)
 			eff, eerr := ia.TypeDefinitions().EffectiveAttributes(ctx, types.Items[0].ID.String())
 			So(eerr, ShouldBeNil)
-			raw, _ := json.Marshal("back")
+			raw := mustJSON("back")
 			_, serr := ia.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: eff[0].Attribute.ID.String(), EntityID: "child1",
 				TypeDefinitionID: types.Items[0].ID.String(), Value: raw,

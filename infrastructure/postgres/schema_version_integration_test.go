@@ -14,9 +14,8 @@ import (
 	"github.com/zkrebbekx/flexitype/application/uow"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
-	"github.com/zkrebbekx/flexitype/pkg/db"
-
 	"github.com/zkrebbekx/flexitype/internal/testdb"
+	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
 // TestGraphQLSchemaVersionReplicaPropagationIntegration proves the fix for

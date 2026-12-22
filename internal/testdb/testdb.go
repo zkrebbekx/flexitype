@@ -14,11 +14,12 @@
 package testdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,13 @@ import (
 	"github.com/jmoiron/sqlx"
 	// The tests that use this package drive the lib/pq-backed repositories.
 	"github.com/lib/pq"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errRefusingToTruncate = errors.New("refusing to truncate")
 )
 
 // maxTruncateAttempts bounds the deadlock retry in TruncateAll. Each losing
@@ -77,7 +85,8 @@ func Open(t *testing.T, name string) *sqlx.DB {
 	if err != nil {
 		t.Fatalf("testdb: connect: %v", err)
 	}
-	if _, err := admin.Exec(`CREATE SCHEMA IF NOT EXISTS ` + schema); err != nil {
+	_, err = admin.Exec(`CREATE SCHEMA IF NOT EXISTS ` + schema)
+	if err != nil {
 		_ = admin.Close()
 		t.Fatalf("testdb: create schema %s: %v", schema, err)
 	}
@@ -88,7 +97,8 @@ func Open(t *testing.T, name string) *sqlx.DB {
 	// search_path, makes it shared. Best effort: a managed provider may refuse
 	// the privilege, which migration 000004 already degrades gracefully around.
 	_, _ = admin.Exec(`CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public`)
-	if err := admin.Close(); err != nil {
+	err = admin.Close()
+	if err != nil {
 		t.Fatalf("testdb: close admin connection: %v", err)
 	}
 
@@ -102,9 +112,9 @@ func Open(t *testing.T, name string) *sqlx.DB {
 	// serially (`go test -p 1`), which is what FLEXITYPE_TEST_SHARED_SCHEMA
 	// asks for.
 	if os.Getenv("FLEXITYPE_TEST_SHARED_SCHEMA") != "" {
-		pool, err := sqlx.Connect("postgres", dsn)
-		if err != nil {
-			t.Fatalf("testdb: connect: %v", err)
+		pool, perr := sqlx.Connect("postgres", dsn)
+		if perr != nil {
+			t.Fatalf("testdb: connect: %v", perr)
 		}
 		t.Cleanup(func() { _ = pool.Close() })
 		return pool
@@ -157,7 +167,7 @@ func containsRune(s string, r rune) bool {
 // orders cannot take their locks in opposite orders.
 func TruncateTables(t *testing.T, pool *sqlx.DB, tables ...string) {
 	t.Helper()
-	truncate(t, pool, tables, false)
+	truncate(t, pool, tables, restrict)
 }
 
 // TruncateTablesCascade is TruncateTables with CASCADE, for a table another
@@ -168,15 +178,25 @@ func TruncateTables(t *testing.T, pool *sqlx.DB, tables ...string) {
 // asking for one table usually means. A call site keeps whichever its SQL had.
 func TruncateTablesCascade(t *testing.T, pool *sqlx.DB, tables ...string) {
 	t.Helper()
-	truncate(t, pool, tables, true)
+	truncate(t, pool, tables, cascade)
 }
 
-func truncate(t *testing.T, pool *sqlx.DB, tables []string, cascade bool) {
+// truncateMode is the clause that ends a TRUNCATE statement.
+type truncateMode string
+
+const (
+	// restrict empties only the named tables.
+	restrict truncateMode = ""
+	// cascade also empties every table with a foreign key onto them.
+	cascade truncateMode = " CASCADE"
+)
+
+func truncate(t *testing.T, pool *sqlx.DB, tables []string, mode truncateMode) {
 	t.Helper()
 	if len(tables) == 0 {
 		return
 	}
-	stmt, err := truncateStatement(tables, cascade)
+	stmt, err := truncateStatement(tables, mode)
 	if err != nil {
 		t.Fatalf("testdb: %v", err)
 	}
@@ -189,19 +209,15 @@ func truncate(t *testing.T, pool *sqlx.DB, tables []string, cascade bool) {
 //
 // The names reach the SQL by concatenation, because TRUNCATE takes no
 // placeholders, so each is checked to be a bare identifier first.
-func truncateStatement(tables []string, cascade bool) (string, error) {
+func truncateStatement(tables []string, mode truncateMode) (string, error) {
 	sorted := append([]string(nil), tables...)
-	sort.Strings(sorted)
+	slices.Sort(sorted)
 	for _, name := range sorted {
 		if !tableName.MatchString(name) {
-			return "", fmt.Errorf("refusing to truncate %q: not a plain table name", name)
+			return "", xerr.New(errRefusingToTruncate, "refusing to truncate %q: not a plain table name", name)
 		}
 	}
-	stmt := "TRUNCATE " + strings.Join(sorted, ", ")
-	if cascade {
-		stmt += " CASCADE"
-	}
-	return stmt, nil
+	return "TRUNCATE " + strings.Join(sorted, ", ") + string(mode), nil
 }
 
 // tableName accepts only a bare identifier, so a caller cannot smuggle SQL
@@ -303,4 +319,41 @@ func truncateOnce(pool *sqlx.DB, stmt string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// AwaitBlocked waits until a session is blocked by the holder, or until ctx
+// ends. holder is the transaction that holds the lock; the poll runs on it.
+// A test calls AwaitBlocked in place of a sleep, to know that a goroutine has
+// reached the lock it must wait on.
+//
+// The poll runs on the holder because the holder is idle while it waits. A
+// poll on a new connection can find no free connection: in CI, PgBouncer
+// runs the suites with a pool of two, and the holder and the waiter take both.
+// pg_blocking_pids names the holder by PID, so a test of another package
+// that waits on its own locks in the same database does not satisfy it.
+func AwaitBlocked(ctx context.Context, holder sqlx.ExtContext) error {
+	const pollEvery = 5 * time.Millisecond
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
+	for {
+		// A transaction keeps one snapshot of the activity statistics until
+		// it ends, so clear it, or every poll sees the first answer.
+		if _, err := holder.ExecContext(ctx, `SELECT pg_stat_clear_snapshot()`); err != nil {
+			return fmt.Errorf("testdb: clear stats snapshot: %w", err)
+		}
+		var blocked bool
+		err := sqlx.GetContext(ctx, holder, &blocked, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))`)
+		if err != nil {
+			return fmt.Errorf("testdb: read blocked sessions: %w", err)
+		}
+		if blocked {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("testdb: no session blocked by the holder: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
 }

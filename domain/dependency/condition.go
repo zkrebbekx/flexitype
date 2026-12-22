@@ -2,12 +2,21 @@ package dependency
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
 
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errUnknownDynamicOperator = errors.New("unknown dynamic operator")
+	errUnknownConditionKind   = errors.New("unknown condition kind")
 )
 
 // ConditionKind discriminates dependency condition types.
@@ -105,9 +114,11 @@ type conditionJSON struct {
 
 // MarshalJSON encodes value operands in their self-describing typed form.
 func (c Condition) MarshalJSON() ([]byte, error) {
-	out := conditionJSON{Kind: c.Kind, Pattern: c.Pattern, PatternSubstring: c.PatternSubstring,
+	out := conditionJSON{
+		Kind: c.Kind, Pattern: c.Pattern, PatternSubstring: c.PatternSubstring,
 		MinExclusive: c.MinExclusive, MaxExclusive: c.MaxExclusive,
-		Dynamic: c.Dynamic, Op: c.Op, ContextKey: c.ContextKey, ContextType: c.ContextType}
+		Dynamic: c.Dynamic, Op: c.Op, ContextKey: c.ContextKey, ContextType: c.ContextType,
+	}
 
 	marshal := func(v *valueobjects.Value) (json.RawMessage, error) {
 		if v == nil {
@@ -155,7 +166,7 @@ func (c *Condition) UnmarshalJSON(b []byte) error {
 
 	unmarshal := func(raw json.RawMessage) (*valueobjects.Value, error) {
 		if len(raw) == 0 || string(raw) == "null" {
-			return nil, nil
+			return nil, nil //nolint:nilnil // An absent bound decodes to nil: the condition has no such bound.
 		}
 		v, err := valueobjects.UnmarshalTypedValue(raw)
 		if err != nil {
@@ -191,25 +202,14 @@ func (c *Condition) UnmarshalJSON(b []byte) error {
 // ordered-type rule for range and the textual rule for pattern all describe
 // the fact, not the unrelated source attribute.
 func (c Condition) Validate(sourceType valueobjects.DataType) error {
-	subjectType := sourceType
-	if c.ContextKey != "" {
-		if c.ContextType == "" {
-			return domainerrors.NewValidation(
-				"a context condition requires context_type: the data type of the caller-supplied fact",
-				"context_key", c.ContextKey)
-		}
-		if _, err := valueobjects.ParseDataType(string(c.ContextType)); err != nil {
-			return domainerrors.NewValidation("unknown context_type",
-				"context_type", string(c.ContextType), "context_key", c.ContextKey)
-		}
-		subjectType = c.ContextType
-	} else if c.ContextType != "" {
-		return domainerrors.NewValidation("context_type requires context_key")
+	// From here every check runs against the subject type. The error
+	// messages keep the source-attribute wording for ordinary conditions;
+	// for a context condition the reported type is the declared
+	// context_type.
+	sourceType, err := c.subjectType(sourceType)
+	if err != nil {
+		return err
 	}
-	// From here every check runs against subjectType. The error messages
-	// keep the source-attribute wording for ordinary conditions; for a
-	// context condition the reported type is the declared context_type.
-	sourceType = subjectType
 	// The strict-bound flags belong to a range and to nothing else. The
 	// "a flag without its bound is an error" check lived inside the range
 	// arm, so min_exclusive on an equals, in, pattern or dynamic condition
@@ -223,71 +223,18 @@ func (c Condition) Validate(sourceType valueobjects.DataType) error {
 	}
 	switch c.Kind {
 	case CondEquals:
-		if c.Value == nil {
-			return domainerrors.NewValidation("equals condition requires a value")
-		}
-		if c.Value.DataType() != sourceType {
-			return domainerrors.NewValidation("equals operand type must match the source attribute type",
-				"operand_type", c.Value.DataType().String(), "source_type", sourceType.String())
-		}
+		return c.validateEquals(sourceType)
 	case CondIn:
-		if len(c.Values) == 0 {
-			return domainerrors.NewValidation("in condition requires at least one value")
-		}
-		for _, v := range c.Values {
-			if v.DataType() != sourceType {
-				return domainerrors.NewValidation("in member type must match the source attribute type",
-					"member_type", v.DataType().String(), "source_type", sourceType.String())
-			}
-		}
+		return c.validateIn(sourceType)
 	case CondRange:
-		if c.Min == nil && c.Max == nil {
-			return domainerrors.NewValidation("range condition requires min and/or max")
-		}
-		if c.MinExclusive && c.Min == nil {
-			return domainerrors.NewValidation("min_exclusive requires a min bound")
-		}
-		if c.MaxExclusive && c.Max == nil {
-			return domainerrors.NewValidation("max_exclusive requires a max bound")
-		}
-		if !sourceType.IsOrdered() {
-			return domainerrors.NewValidation("range condition requires an ordered source attribute",
-				"source_type", sourceType.String())
-		}
-		for _, bound := range []*valueobjects.Value{c.Min, c.Max} {
-			if bound != nil && bound.DataType() != sourceType {
-				return domainerrors.NewValidation("range bound type must match the source attribute type",
-					"bound_type", bound.DataType().String(), "source_type", sourceType.String())
-			}
-		}
+		return c.validateRange(sourceType)
 	case CondPattern:
-		if !sourceType.IsTextual() {
-			return domainerrors.NewValidation("pattern condition requires a textual source attribute",
-				"source_type", sourceType.String())
-		}
-		if _, err := regexp.Compile(c.Pattern); err != nil {
-			return domainerrors.NewValidation("invalid pattern", "pattern", c.Pattern, "error", err.Error())
-		}
+		return c.validatePattern(sourceType)
 	case CondDynamic:
-		if !sourceType.IsTemporal() {
-			return domainerrors.NewValidation("dynamic condition requires a temporal source attribute",
-				"source_type", sourceType.String())
-		}
-		if c.Dynamic == nil {
-			return domainerrors.NewValidation("dynamic condition requires a dynamic value")
-		}
-		if err := c.Dynamic.Validate(sourceType); err != nil {
-			return domainerrors.NewValidation(err.Error())
-		}
-		switch c.Op {
-		case OpBefore, OpAfter, OpOnBefore, OpOnAfter:
-		default:
-			return domainerrors.NewValidation("unknown dynamic operator", "op", string(c.Op))
-		}
+		return c.validateDynamic(sourceType)
 	default:
 		return domainerrors.NewValidation("unknown condition kind", "kind", string(c.Kind))
 	}
-	return nil
 }
 
 // Matches evaluates the condition against a source value at instant now.
@@ -302,33 +249,13 @@ func (c Condition) Matches(source valueobjects.Value, now time.Time) (bool, erro
 		return c.Value != nil && source.Equal(*c.Value), nil
 
 	case CondIn:
-		for _, v := range c.Values {
-			if source.Equal(v) {
-				return true, nil
-			}
+		if slices.ContainsFunc(c.Values, source.Equal) {
+			return true, nil
 		}
 		return false, nil
 
 	case CondRange:
-		if c.Min != nil {
-			cmp, err := source.Compare(*c.Min)
-			if err != nil {
-				return false, err
-			}
-			if cmp < 0 || (c.MinExclusive && cmp == 0) {
-				return false, nil
-			}
-		}
-		if c.Max != nil {
-			cmp, err := source.Compare(*c.Max)
-			if err != nil {
-				return false, err
-			}
-			if cmp > 0 || (c.MaxExclusive && cmp == 0) {
-				return false, nil
-			}
-		}
-		return true, nil
+		return c.matchesRange(source)
 
 	case CondPattern:
 		// Anchored, matching the attribute constraint of the same name. An
@@ -342,32 +269,158 @@ func (c Condition) Matches(source valueobjects.Value, now time.Time) (bool, erro
 		return re.MatchString(source.Text()), nil
 
 	case CondDynamic:
-		if c.Dynamic == nil {
-			return false, nil
-		}
-		ref, err := c.Dynamic.Resolve(source.DataType(), now)
-		if err != nil {
-			return false, err
-		}
-		cmp, err := source.Compare(ref)
-		if err != nil {
-			return false, err
-		}
-		switch c.Op {
-		case OpBefore:
-			return cmp < 0, nil
-		case OpAfter:
-			return cmp > 0, nil
-		case OpOnBefore:
-			return cmp <= 0, nil
-		case OpOnAfter:
-			return cmp >= 0, nil
-		default:
-			return false, fmt.Errorf("unknown dynamic operator %q", c.Op)
-		}
+		return c.matchesDynamic(source, now)
 
 	default:
-		return false, fmt.Errorf("unknown condition kind %q", c.Kind)
+		return false, xerr.New(errUnknownConditionKind, "unknown condition kind %q", c.Kind)
+	}
+}
+
+func (c Condition) validateDynamic(sourceType valueobjects.DataType) error {
+	if !sourceType.IsTemporal() {
+		return domainerrors.NewValidation("dynamic condition requires a temporal source attribute",
+			"source_type", sourceType.String())
+	}
+	if c.Dynamic == nil {
+		return domainerrors.NewValidation("dynamic condition requires a dynamic value")
+	}
+	if err := c.Dynamic.Validate(sourceType); err != nil {
+		return domainerrors.NewValidation(err.Error())
+	}
+	switch c.Op {
+	case OpBefore, OpAfter, OpOnBefore, OpOnAfter:
+		return nil
+	default:
+		return domainerrors.NewValidation("unknown dynamic operator", "op", string(c.Op))
+	}
+}
+
+func (c Condition) validatePattern(sourceType valueobjects.DataType) error {
+	if !sourceType.IsTextual() {
+		return domainerrors.NewValidation("pattern condition requires a textual source attribute",
+			"source_type", sourceType.String())
+	}
+	if _, err := regexp.Compile(c.Pattern); err != nil {
+		return domainerrors.NewValidation("invalid pattern", "pattern", c.Pattern, "error", err.Error())
+	}
+	return nil
+}
+
+func (c Condition) validateRange(sourceType valueobjects.DataType) error {
+	if c.Min == nil && c.Max == nil {
+		return domainerrors.NewValidation("range condition requires min and/or max")
+	}
+	if c.MinExclusive && c.Min == nil {
+		return domainerrors.NewValidation("min_exclusive requires a min bound")
+	}
+	if c.MaxExclusive && c.Max == nil {
+		return domainerrors.NewValidation("max_exclusive requires a max bound")
+	}
+	if !sourceType.IsOrdered() {
+		return domainerrors.NewValidation("range condition requires an ordered source attribute",
+			"source_type", sourceType.String())
+	}
+	for _, bound := range []*valueobjects.Value{c.Min, c.Max} {
+		if bound != nil && bound.DataType() != sourceType {
+			return domainerrors.NewValidation("range bound type must match the source attribute type",
+				"bound_type", bound.DataType().String(), "source_type", sourceType.String())
+		}
+	}
+	return nil
+}
+
+func (c Condition) validateIn(sourceType valueobjects.DataType) error {
+	if len(c.Values) == 0 {
+		return domainerrors.NewValidation("in condition requires at least one value")
+	}
+	for _, v := range c.Values {
+		if v.DataType() != sourceType {
+			return domainerrors.NewValidation("in member type must match the source attribute type",
+				"member_type", v.DataType().String(), "source_type", sourceType.String())
+		}
+	}
+	return nil
+}
+
+func (c Condition) validateEquals(sourceType valueobjects.DataType) error {
+	if c.Value == nil {
+		return domainerrors.NewValidation("equals condition requires a value")
+	}
+	if c.Value.DataType() != sourceType {
+		return domainerrors.NewValidation("equals operand type must match the source attribute type",
+			"operand_type", c.Value.DataType().String(), "source_type", sourceType.String())
+	}
+	return nil
+}
+
+// subjectType returns the data type that the condition tests: the source
+// attribute's type, or the declared context_type of a context condition.
+func (c Condition) subjectType(sourceType valueobjects.DataType) (valueobjects.DataType, error) {
+	if c.ContextKey == "" {
+		if c.ContextType != "" {
+			return "", domainerrors.NewValidation("context_type requires context_key")
+		}
+		return sourceType, nil
+	}
+	if c.ContextType == "" {
+		return "", domainerrors.NewValidation(
+			"a context condition requires context_type: the data type of the caller-supplied fact",
+			"context_key", c.ContextKey)
+	}
+	if _, err := valueobjects.ParseDataType(string(c.ContextType)); err != nil {
+		return "", domainerrors.NewValidation("unknown context_type",
+			"context_type", string(c.ContextType), "context_key", c.ContextKey)
+	}
+	return c.ContextType, nil
+}
+
+// matchesRange reports whether source lies within the range bounds.
+func (c Condition) matchesRange(source valueobjects.Value) (bool, error) {
+	if c.Min != nil {
+		cmp, err := source.Compare(*c.Min)
+		if err != nil {
+			return false, err
+		}
+		if cmp < 0 || (c.MinExclusive && cmp == 0) {
+			return false, nil
+		}
+	}
+	if c.Max != nil {
+		cmp, err := source.Compare(*c.Max)
+		if err != nil {
+			return false, err
+		}
+		if cmp > 0 || (c.MaxExclusive && cmp == 0) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// matchesDynamic compares source with the dynamic value resolved at now.
+func (c Condition) matchesDynamic(source valueobjects.Value, now time.Time) (bool, error) {
+	if c.Dynamic == nil {
+		return false, nil
+	}
+	ref, err := c.Dynamic.Resolve(source.DataType(), now)
+	if err != nil {
+		return false, err
+	}
+	cmp, err := source.Compare(ref)
+	if err != nil {
+		return false, err
+	}
+	switch c.Op {
+	case OpBefore:
+		return cmp < 0, nil
+	case OpAfter:
+		return cmp > 0, nil
+	case OpOnBefore:
+		return cmp <= 0, nil
+	case OpOnAfter:
+		return cmp >= 0, nil
+	default:
+		return false, xerr.New(errUnknownDynamicOperator, "unknown dynamic operator %q", c.Op)
 	}
 }
 

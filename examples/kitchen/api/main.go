@@ -29,6 +29,11 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
+// Errors that this file's tests inject.
+var (
+	errFlexitypeDidNotBecomeReachable = errors.New("flexitype did not become reachable in time")
+)
+
 // Logger is the service's structured logger.
 type Logger = *slog.Logger
 
@@ -42,7 +47,7 @@ func main() {
 
 func run(log Logger) error {
 	addr := envOr("KITCHEN_ADDR", ":9400")
-	flexitypeURL := envOr("FLEXITYPE_URL", "http://flexitype:8080")
+	flexitypeURL := envOr("FLEXITYPE_URL", "http://flexitype:8080") //nolint:revive // unsecure-url-scheme: the service address on the private compose network.
 	token := os.Getenv("FLEXITYPE_TOKEN")
 
 	opts := []client.Option{client.WithUserAgent("kitchen")}
@@ -57,10 +62,12 @@ func run(log Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := waitForFlexitype(ctx, c, 60*time.Second, log); err != nil {
+	err = waitForFlexitype(ctx, c, 60*time.Second, log)
+	if err != nil {
 		return err
 	}
-	if err := ensureSchema(ctx, c, log); err != nil {
+	err = ensureSchema(ctx, c, log)
+	if err != nil {
 		return err
 	}
 
@@ -71,7 +78,7 @@ func run(log Logger) error {
 	srv := &http.Server{Addr: addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
@@ -93,7 +100,7 @@ func waitForFlexitype(ctx context.Context, c *client.Client, timeout time.Durati
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return errors.New("flexitype did not become reachable in time")
+			return errFlexitypeDidNotBecomeReachable
 		}
 		select {
 		case <-ctx.Done():

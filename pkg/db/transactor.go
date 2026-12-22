@@ -10,6 +10,12 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errDBTransactionAlreadyFinished      = errors.New("db: transaction already finished")
+	errDBRollbackInsideNestedTransaction = errors.New("db: rollback inside nested transaction")
+)
+
 // ErrNotInTransaction is returned when Commit or Rollback is called on the
 // pool-level transactor.
 var ErrNotInTransaction = errors.New("db: not in a transaction")
@@ -18,6 +24,7 @@ var ErrNotInTransaction = errors.New("db: not in a transaction")
 // the pool; Begin returns a transaction-bound child.
 type sqlxTransactor struct {
 	TxMarker
+
 	db *sqlx.DB
 }
 
@@ -77,13 +84,22 @@ func (t *sqlxTransactor) InTransaction(ctx context.Context, fn func(tx Transacto
 
 // Pool-level hooks have no transaction to attach to; registering them is a
 // programming error we surface loudly during development.
-func (t *sqlxTransactor) OnPreCommit(Hook)  { panic("db: OnPreCommit outside transaction") }
+// A hook outside a transaction is a programming defect; db.Tx has no error here.
+// ast-grep-ignore: no-panic-in-library
+func (t *sqlxTransactor) OnPreCommit(Hook) { panic("db: OnPreCommit outside transaction") }
+
+// A hook outside a transaction is a programming defect; db.Tx has no error here.
+// ast-grep-ignore: no-panic-in-library
 func (t *sqlxTransactor) OnPostCommit(Hook) { panic("db: OnPostCommit outside transaction") }
-func (t *sqlxTransactor) OnRollback(Hook)   { panic("db: OnRollback outside transaction") }
+
+// A hook outside a transaction is a programming defect; db.Tx has no error here.
+// ast-grep-ignore: no-panic-in-library
+func (t *sqlxTransactor) OnRollback(Hook) { panic("db: OnRollback outside transaction") }
 
 // txTransactor is a transaction-bound Transactor carrying lifecycle hooks.
 type txTransactor struct {
 	TxMarker
+
 	tx         *sqlx.Tx
 	depth      int
 	done       bool
@@ -116,7 +132,7 @@ func (t *txTransactor) QueryRowContext(ctx context.Context, query string, args .
 // only commits when the outermost frame commits.
 func (t *txTransactor) Begin(context.Context) (Transactor, error) {
 	if t.done {
-		return nil, errors.New("db: transaction already finished")
+		return nil, errDBTransactionAlreadyFinished
 	}
 	t.depth++
 	return t, nil
@@ -124,7 +140,7 @@ func (t *txTransactor) Begin(context.Context) (Transactor, error) {
 
 func (t *txTransactor) Commit(ctx context.Context) error {
 	if t.done {
-		return errors.New("db: transaction already finished")
+		return errDBTransactionAlreadyFinished
 	}
 	if t.depth > 0 {
 		t.depth--
@@ -185,7 +201,7 @@ func (t *txTransactor) Rollback(ctx context.Context) error {
 	}
 	if t.depth > 0 {
 		t.depth--
-		return errors.New("db: rollback inside nested transaction")
+		return errDBRollbackInsideNestedTransaction
 	}
 	t.done = true
 
@@ -220,6 +236,8 @@ func runInTransaction(ctx context.Context, tx Transactor, fn func(tx Transactor)
 	defer func() {
 		if r := recover(); r != nil {
 			_ = tx.Rollback(ctx)
+			// It re-raises the caller's panic after the rollback, so a bug still crashes.
+			// ast-grep-ignore: no-panic-in-library
 			panic(r)
 		}
 	}()

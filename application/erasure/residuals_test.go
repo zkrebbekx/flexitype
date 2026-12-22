@@ -64,7 +64,7 @@ func TestRedactResiduals(t *testing.T) {
 	})
 
 	Convey("Given an eraser that fails", t, func() {
-		boom := errors.New("connection reset")
+		boom := errConnectionReset
 		i := &Interactor{residuals: []ResidualEraser{
 			stubEraser{name: "event log", n: 3},
 			stubEraser{name: "activity log", err: boom},

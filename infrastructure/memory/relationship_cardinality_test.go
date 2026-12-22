@@ -14,8 +14,6 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 )
 
-func intp(n int) *int { return &n }
-
 func TestRelationshipCardinality(t *testing.T) {
 	Convey("Given a directed definition with max 2 children and min 1 child", t, func() {
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
@@ -27,7 +25,7 @@ func TestRelationshipCardinality(t *testing.T) {
 		def, err := it.Relationships().CreateDefinition(ctx, apprelationship.CreateDefinitionInput{
 			InternalName: "contains", DisplayName: "Contains",
 			ParentTypeID: item.ID.String(), ChildTypeID: item.ID.String(),
-			MaxChildren: intp(2), MinChildren: intp(1),
+			MaxChildren: new(2), MinChildren: new(1),
 		})
 		So(err, ShouldBeNil)
 

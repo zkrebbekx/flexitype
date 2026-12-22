@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,8 +64,10 @@ func TestResponseContract(t *testing.T) {
 		}).str(t, "id")
 		depID := a.post("/api/v1/dependencies", map[string]any{
 			"source_attribute_id": statusID, "target_attribute_id": attrID,
-			"conditions": []any{map[string]any{"kind": "equals",
-				"value": map[string]any{"type": "string", "value": "active"}}},
+			"conditions": []any{map[string]any{
+				"kind":  "equals",
+				"value": map[string]any{"type": "string", "value": "active"},
+			}},
 			"effect": map[string]any{"required": true},
 		}).str(t, "id")
 		relDefID := a.post("/api/v1/relationship-definitions", map[string]any{
@@ -104,7 +106,7 @@ func TestResponseContract(t *testing.T) {
 					failures = append(failures, "GET "+p+": "+err.Error())
 				}
 			}
-			sort.Strings(failures)
+			slices.Sort(failures)
 			So(strings.Join(failures, "\n"), ShouldEqual, "")
 		})
 
@@ -156,12 +158,12 @@ func specRouter(t *testing.T) (routers.Router, *openapi3.T) {
 // validateResponse issues one request against the running handler and
 // validates the answer against the operation the spec matches for it.
 func validateResponse(router routers.Router, srv *httptest.Server, method, path string, body map[string]any) error {
-	resp, raw, err := doRequest(srv, method, path, body)
+	resp, err := doRequest(srv, method, path, body)
 	if err != nil {
 		return err
 	}
 
-	specReq, err := http.NewRequest(method, path, nil)
+	specReq, err := http.NewRequestWithContext(context.Background(), method, path, http.NoBody)
 	if err != nil {
 		return err
 	}
@@ -178,40 +180,47 @@ func validateResponse(router routers.Router, srv *httptest.Server, method, path 
 				AuthenticationFunc: openapi3filter.NoopAuthenticationFunc,
 			},
 		},
-		Status: resp.StatusCode,
-		Header: resp.Header,
-		Body:   io.NopCloser(bytes.NewReader(raw)),
+		Status: resp.status,
+		Header: resp.header,
+		Body:   io.NopCloser(bytes.NewReader(resp.body)),
 		Options: &openapi3filter.Options{
 			AuthenticationFunc: openapi3filter.NoopAuthenticationFunc,
 		},
 	})
 }
 
+// answer is a response whose body was read and closed.
+type answer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
 // doRequest issues one request against the running handler and returns the
-// response with its body already read.
-func doRequest(srv *httptest.Server, method, path string, body map[string]any) (*http.Response, []byte, error) {
+// answer with its body read, so the caller has nothing to close.
+func doRequest(srv *httptest.Server, method, path string, body map[string]any) (answer, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := jsonMarshal(body)
 		if err != nil {
-			return nil, nil, err
+			return answer{}, err
 		}
 		reader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequest(method, srv.URL+path, reader)
+	req, err := http.NewRequestWithContext(context.Background(), method, srv.URL+path, reader)
 	if err != nil {
-		return nil, nil, err
+		return answer{}, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := srv.Client().Do(req)
 	if err != nil {
-		return nil, nil, err
+		return answer{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
-	return resp, raw, err
+	return answer{status: resp.StatusCode, header: resp.Header, body: raw}, err
 }
 
 func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }

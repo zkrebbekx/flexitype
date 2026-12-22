@@ -41,6 +41,15 @@ const (
 	CodeCursorExpired ErrorCode = "CURSOR_EXPIRED"
 )
 
+// The errors that the client returns for a bad argument, before it sends a
+// request. Test for them with errors.Is.
+var (
+	// ErrInvalidBaseURL reports a base URL that New cannot use.
+	ErrInvalidBaseURL = errors.New("flexitype client: invalid base URL")
+	// ErrMissingArgument reports a required argument that is empty.
+	ErrMissingArgument = errors.New("flexitype: a required argument is missing")
+)
+
 // Sentinels for errors.Is. Each matches an APIError with the corresponding
 // code, so callers can branch without unwrapping:
 //
@@ -103,12 +112,10 @@ func (e *APIError) Is(target error) bool {
 func decodeError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var wire struct {
-		Error struct {
-			Code    string         `json:"code"`
-			Message string         `json:"message"`
-			Details map[string]any `json:"details,omitempty"`
-		} `json:"error"`
+		Error wireError `json:"error"`
 	}
+	// An HTTP-date Retry-After is relative to the real time of the response.
+	// ast-grep-ignore: no-time-now-in-library
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	if err := json.Unmarshal(body, &wire); err != nil || wire.Error.Code == "" {
 		return &APIError{
@@ -156,4 +163,11 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// wireError is the error object of an API error response.
+type wireError struct {
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Details map[string]any `json:"details,omitempty"`
 }

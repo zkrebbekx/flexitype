@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -13,7 +14,14 @@ import (
 
 	"github.com/zkrebbekx/flexitype/application/uow"
 	"github.com/zkrebbekx/flexitype/internal/safedial"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/events"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errDelivery  = errors.New("delivery")
+	errDiscarded = errors.New("discarded")
 )
 
 // Worker drains due deliveries: claim (short tx) → POST (no tx) → record
@@ -155,37 +163,7 @@ func (w *Worker) pass(ctx context.Context) {
 		// than to any consumer fault. The batch is bounded by the lease, so
 		// this cannot outlive the shutdown budget by more than that.
 		batchCtx := context.WithoutCancel(ctx)
-		outcomes := make([]Outcome, 0, len(claimed))
-		results := make([]Outcome, len(claimed))
-		skipped := make([]bool, len(claimed))
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, w.concurrency)
-		for idx, d := range claimed {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(idx int, d ClaimedDelivery) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				// A batch drains through the semaphore, so the last delivery
-				// can start long after the claim. Check the lease before
-				// spending an HTTP timeout on a delivery another worker may
-				// already own: ReleaseExpired on any replica returns an
-				// expired lease to pending, and Record would reject the
-				// outcome anyway.
-				if !w.now().Before(d.LeaseExpiresAt) {
-					skipped[idx] = true
-					w.report(fmt.Errorf("delivery %s: lease expired before the attempt started; abandoning to the new owner", d.ID))
-					return
-				}
-				results[idx] = w.deliver(batchCtx, d)
-			}(idx, d)
-		}
-		wg.Wait()
-		for idx := range results {
-			if !skipped[idx] {
-				outcomes = append(outcomes, results[idx])
-			}
-		}
+		outcomes := w.deliverBatch(batchCtx, claimed)
 
 		lost, err := w.deliveries.Record(batchCtx, w.now(), outcomes...)
 		if err != nil {
@@ -196,7 +174,7 @@ func (w *Worker) pass(ctx context.Context) {
 			// The lease lapsed while the POST was in flight and another worker
 			// took over. Its outcome stands; ours is dropped rather than
 			// overwriting it.
-			w.report(fmt.Errorf("discarded %d delivery outcome(s) whose lease was lost mid-attempt", lost))
+			w.report(xerr.New(errDiscarded, "discarded %d delivery outcome(s) whose lease was lost mid-attempt", lost))
 		}
 		// Stop claiming new work once shutdown began; the batch above was
 		// finished and recorded first.
@@ -209,6 +187,41 @@ func (w *Worker) pass(ctx context.Context) {
 		// in feed order — a backlog drains RTT-bound in one pass instead of one
 		// delivery per subscription per poll.
 	}
+}
+
+// deliverBatch delivers the claimed batch, at most w.concurrency at a time.
+// It returns the outcomes of the deliveries it attempted, in claim order.
+func (w *Worker) deliverBatch(ctx context.Context, claimed []ClaimedDelivery) []Outcome {
+	results := make([]Outcome, len(claimed))
+	skipped := make([]bool, len(claimed))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, w.concurrency)
+	for idx := range claimed {
+		d := claimed[idx]
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			// A batch drains through the semaphore, so the last delivery can
+			// start long after the claim. Check the lease before spending an
+			// HTTP timeout on a delivery another worker may already own:
+			// ReleaseExpired on any replica returns an expired lease to
+			// pending, and Record would reject the outcome anyway.
+			if !w.now().Before(d.LeaseExpiresAt) {
+				skipped[idx] = true
+				w.report(xerr.New(errDelivery, "delivery %s: lease expired before the attempt started; abandoning to the new owner", d.ID))
+				return
+			}
+			results[idx] = w.deliver(ctx, d)
+		})
+	}
+	wg.Wait()
+	outcomes := make([]Outcome, 0, len(claimed))
+	for idx := range results {
+		if !skipped[idx] {
+			outcomes = append(outcomes, results[idx])
+		}
+	}
+	return outcomes
 }
 
 // deliver POSTs one envelope and classifies the outcome. The claim's lease
@@ -289,6 +302,6 @@ func Backoff(attempts int) time.Duration {
 	if d > ceiling {
 		d = ceiling
 	}
-	jitter := 1 + (rand.Float64()*0.4 - 0.2)
+	jitter := 1 + (rand.Float64()*0.4 - 0.2) //nolint:gosec // G404: retry jitter spreads load; it is not a secret.
 	return time.Duration(float64(d) * jitter)
 }

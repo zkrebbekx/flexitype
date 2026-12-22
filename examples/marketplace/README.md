@@ -64,7 +64,7 @@ curl -s 'http://localhost:9200/api/products?q=merino' | jq           # full-text
 
 **A merchant is a tenant.** Onboarding creates a flexitype tenant, then a
 service account scoped to it. flexitype takes the tenant from the token
-(`internal/interfaces/http/middleware.go`), so **a client IS a tenant**: there
+(`internal/interfaces/httpapi/middleware.go`), so **a client IS a tenant**: there
 is no request that reads two merchants at once, and no way to write one
 merchant's data with another's credential.
 

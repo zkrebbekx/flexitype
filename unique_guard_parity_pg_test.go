@@ -32,10 +32,8 @@ import (
 //
 // Both backends now key on the same typed identity the write path uses:
 // Value.EqualityKey in memory, and the matching SQL expressions in Postgres.
-func runUniqueGuardParity(t *testing.T, label string, setup func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given stored values that differ only in rendering ("+label+")", t, func() {
+func uniqueGuardParityScenario(setup func() *flexitype.Service) func() {
+	return func() {
 		svc := setup()
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		it := svc.Interactors(ctx)
@@ -113,7 +111,7 @@ func runUniqueGuardParity(t *testing.T, label string, setup func() *flexitype.Se
 				So(makeUnique(name, true), ShouldBeNil)
 			})
 
-			Convey("And the write path then agrees with the guard", func() {
+			Convey("Then the write path then agrees with the guard", func() {
 				So(makeUnique(name, true), ShouldBeNil)
 				// Same value, same scope: refused.
 				So(domainerrors.IsConflict(
@@ -132,15 +130,15 @@ func runUniqueGuardParity(t *testing.T, label string, setup func() *flexitype.Se
 				So(makeUnique(cost, false), ShouldBeNil)
 			})
 		})
-	})
+	}
 }
 
 // TestUniqueGuardTypedComparison runs the guard scenarios against the
 // in-memory backend.
 func TestUniqueGuardTypedComparison(t *testing.T) {
-	runUniqueGuardParity(t, "memory", func() *flexitype.Service {
+	Convey("Given stored values that differ only in rendering (memory)", t, uniqueGuardParityScenario(func() *flexitype.Service {
 		return flexitype.NewInMemory()
-	})
+	}))
 }
 
 // TestUniqueGuardTypedComparisonPostgres re-runs them against Postgres, where
@@ -153,8 +151,8 @@ func TestUniqueGuardTypedComparisonPostgres(t *testing.T) {
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runUniqueGuardParity(t, "postgres", func() *flexitype.Service {
+	Convey("Given stored values that differ only in rendering (postgres)", t, uniqueGuardParityScenario(func() *flexitype.Service {
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }

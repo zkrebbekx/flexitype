@@ -42,7 +42,7 @@ func TestGuardAddress(t *testing.T) {
 			err := guardAddress("169.254.169.254:80")
 
 			Convey("Then it is blocked with a typed error", func() {
-				var blocked *ErrBlockedAddress
+				var blocked *BlockedAddressError
 				So(errors.As(err, &blocked), ShouldBeTrue)
 				So(blocked.IP, ShouldEqual, "169.254.169.254")
 			})

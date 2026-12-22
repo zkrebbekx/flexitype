@@ -6,6 +6,13 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errPanic = errors.New("panic")
 )
 
 // Handler consumes envelopes. Implementations must be safe for concurrent
@@ -120,14 +127,6 @@ func (d *Dispatcher) Register(h Handler, opts ...RegisterOption) {
 	d.registrations = next
 }
 
-// snapshot returns the current handler set. The caller delivers without
-// holding the lock, so a handler may itself register another handler.
-func (d *Dispatcher) snapshot() []registration {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.registrations
-}
-
 // RegisterFunc registers a plain function hook.
 func (d *Dispatcher) RegisterFunc(name string, fn func(ctx context.Context, env Envelope) error, opts ...RegisterOption) {
 	d.Register(NewHandlerFunc(name, fn), opts...)
@@ -157,6 +156,14 @@ func (d *Dispatcher) DispatchEnvelopes(ctx context.Context, envs ...Envelope) er
 	return errors.Join(d.deliverAll(ctx, envs)...)
 }
 
+// snapshot returns the current handler set. The caller delivers without
+// holding the lock, so a handler may itself register another handler.
+func (d *Dispatcher) snapshot() []registration {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.registrations
+}
+
 // deliverAll routes one dispatch's envelopes to every handler. It iterates
 // per registration (not per event) so a BatchHandler can see all of its
 // matching envelopes at once and coalesce redundant work; a plain Handler
@@ -167,17 +174,7 @@ func (d *Dispatcher) DispatchEnvelopes(ctx context.Context, envs ...Envelope) er
 func (d *Dispatcher) deliverAll(ctx context.Context, envs []Envelope) []error {
 	var errs []error
 	for _, reg := range d.snapshot() {
-		// Narrow to the envelopes this handler subscribes to. An unfiltered
-		// handler (empty type set) sees them all without copying.
-		matched := envs
-		if len(reg.types) != 0 {
-			matched = make([]Envelope, 0, len(envs))
-			for _, env := range envs {
-				if reg.wants(env.Type) {
-					matched = append(matched, env)
-				}
-			}
-		}
+		matched := reg.matching(envs)
 		if len(matched) == 0 {
 			continue
 		}
@@ -187,8 +184,8 @@ func (d *Dispatcher) deliverAll(ctx context.Context, envs []Envelope) []error {
 			}
 			continue
 		}
-		for _, env := range matched {
-			if err := d.deliver(ctx, reg.handler, env); err != nil {
+		for i := range matched {
+			if err := d.deliver(ctx, reg.handler, matched[i]); err != nil {
 				errs = append(errs, fmt.Errorf("handler %s: %w", reg.handler.Name(), err))
 			}
 		}
@@ -199,7 +196,7 @@ func (d *Dispatcher) deliverAll(ctx context.Context, envs []Envelope) []error {
 func (d *Dispatcher) deliver(ctx context.Context, h Handler, env Envelope) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic: %v", r)
+			err = xerr.New(errPanic, "panic: %v", r)
 		}
 	}()
 	return h.Handle(ctx, env)
@@ -208,8 +205,23 @@ func (d *Dispatcher) deliver(ctx context.Context, h Handler, env Envelope) (err 
 func (d *Dispatcher) deliverBatch(ctx context.Context, h BatchHandler, envs []Envelope) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic: %v", r)
+			err = xerr.New(errPanic, "panic: %v", r)
 		}
 	}()
 	return h.HandleBatch(ctx, envs)
+}
+
+// matching narrows envs to the envelopes this handler subscribes to. An
+// unfiltered handler (empty type set) sees them all without copying.
+func (r registration) matching(envs []Envelope) []Envelope {
+	if len(r.types) == 0 {
+		return envs
+	}
+	matched := make([]Envelope, 0, len(envs))
+	for i := range envs {
+		if r.wants(envs[i].Type) {
+			matched = append(matched, envs[i])
+		}
+	}
+	return matched
 }

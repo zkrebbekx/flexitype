@@ -18,7 +18,7 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
-// runTextDataType covers #551.
+// textDataTypeScenario covers #551.
 //
 // There was no data type for long text, so a description was a `string` with a
 // large `max_length`. From a form's side those two are identical: a renderer
@@ -30,10 +30,8 @@ import (
 // `text` stores and compares exactly as `string`. It differs in one declared
 // thing, and everything else must keep working — which is what these cases
 // pin.
-func runTextDataType(t *testing.T, label string, setup func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given a type with a long-form text attribute ("+label+")", t, func() {
+func textDataTypeScenario(setup func() *flexitype.Service) func() {
+	return func() {
 		svc := setup()
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		ia := svc.Interactors(ctx)
@@ -127,18 +125,18 @@ func runTextDataType(t *testing.T, label string, setup func() *flexitype.Service
 				So(run(`contains(description, "merino")`), ShouldResemble, []string{"p-4"})
 			})
 
-			Convey("And icontains() ignores case, as it does for a string", func() {
+			Convey("Then icontains() ignores case, as it does for a string", func() {
 				So(run(`icontains(description, "COTTON")`), ShouldResemble, []string{"p-5"})
 			})
 		})
-	})
+	}
 }
 
 // TestTextDataType runs the scenarios against the in-memory backend.
 func TestTextDataType(t *testing.T) {
-	runTextDataType(t, "memory", func() *flexitype.Service {
+	Convey("Given a type with a long-form text attribute (memory)", t, textDataTypeScenario(func() *flexitype.Service {
 		return flexitype.NewInMemory()
-	})
+	}))
 }
 
 // TestTextDataTypePostgres re-runs them against Postgres, where the value is a
@@ -151,10 +149,10 @@ func TestTextDataTypePostgres(t *testing.T) {
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runTextDataType(t, "postgres", func() *flexitype.Service {
+	Convey("Given a type with a long-form text attribute (postgres)", t, textDataTypeScenario(func() *flexitype.Service {
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }
 
 // TestTextIsSearchable pins that the search index covers long text.

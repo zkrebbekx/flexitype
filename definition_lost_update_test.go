@@ -17,7 +17,7 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 )
 
-// runDefinitionLostUpdate extends the #597 regression to every other
+// definitionLostUpdateScenario extends the #597 regression to every other
 // definition endpoint the console edits as a full replace.
 //
 // #597 was fixed for attributes and saved views. The type definition, the
@@ -30,10 +30,8 @@ import (
 // The dependency is the sharpest of the three. A dependency decides which
 // values are accepted, so a lost update there silently changes validation for
 // every later write.
-func runDefinitionLostUpdate(t *testing.T, label string, newService func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given definitions two operators are about to edit ("+label+")", t, func() {
+func definitionLostUpdateScenario(newService func() *flexitype.Service) func() {
+	return func() {
 		svc := newService()
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		ia := svc.Interactors(ctx)
@@ -62,7 +60,7 @@ func runDefinitionLostUpdate(t *testing.T, label string, newService func() *flex
 				So(current.DisplayName, ShouldEqual, "Article")
 			})
 
-			Convey("And omitting the version is still last-write-wins", func() {
+			Convey("Then omitting the version is still last-write-wins", func() {
 				So(update("Item", nil), ShouldBeNil)
 			})
 		})
@@ -90,7 +88,7 @@ func runDefinitionLostUpdate(t *testing.T, label string, newService func() *flex
 				So(domainerrors.CodeOf(serr), ShouldEqual, domainerrors.CodeConflict)
 			})
 
-			Convey("And omitting the version is still last-write-wins", func() {
+			Convey("Then omitting the version is still last-write-wins", func() {
 				So(update("Bundled with", nil), ShouldBeNil)
 			})
 		})
@@ -147,16 +145,16 @@ func runDefinitionLostUpdate(t *testing.T, label string, newService func() *flex
 				So(current.Effect.AllowedValues[0].String(), ShouldEqual, "sport")
 			})
 
-			Convey("And omitting the version is still last-write-wins", func() {
+			Convey("Then omitting the version is still last-write-wins", func() {
 				So(update("luxury", nil), ShouldBeNil)
 			})
 		})
-	})
+	}
 }
 
 // TestDefinitionLostUpdate runs the scenarios against the in-memory backend.
 func TestDefinitionLostUpdate(t *testing.T) {
-	runDefinitionLostUpdate(t, "memory", func() *flexitype.Service { return flexitype.NewInMemory() })
+	Convey("Given definitions two operators are about to edit (memory)", t, definitionLostUpdateScenario(func() *flexitype.Service { return flexitype.NewInMemory() }))
 }
 
 // TestDefinitionLostUpdatePostgres re-runs them against Postgres, where the
@@ -165,12 +163,12 @@ func TestDefinitionLostUpdatePostgres(t *testing.T) {
 	pool := openTestDB(t)
 	defer func() { _ = pool.Close() }()
 
-	runDefinitionLostUpdate(t, "postgres", func() *flexitype.Service {
+	Convey("Given definitions two operators are about to edit (postgres)", t, definitionLostUpdateScenario(func() *flexitype.Service {
 		svc := flexitype.New(pool)
 		if err := svc.Migrate(context.Background()); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -126,7 +127,7 @@ func TestEmbeddedMigrationDirectives(t *testing.T) {
 		So(err, ShouldBeNil)
 		downs, err := listMigrations(".down.sql")
 		So(err, ShouldBeNil)
-		names := append(append([]string{}, ups...), downs...)
+		names := slices.Concat(ups, downs)
 
 		for _, name := range names {
 			body, err := migrationsFS.ReadFile("migrations/" + name)
@@ -193,12 +194,14 @@ func TestEmbeddedMigrationDirectives(t *testing.T) {
 // rule. The directive check passed it, because a plain CREATE INDEX inside a
 // transactional file is consistent with itself. That is the gap this test
 // closes.
-var grandfatheredPlainIndexes = map[string][]string{
-	"000003_type_inheritance.up.sql":         {"idx_flexitype_type_definition_extends"},
-	"000005_event_delivery.up.sql":           {"idx_flexitype_event_outbox_feed_seq"},
-	"000008_outbox_lease.up.sql":             {"idx_flexitype_event_outbox_pending"},
-	"000027_role_index.up.sql":               {"idx_flexitype_service_account_roles"},
-	"000039_dependency_enforce_index.up.sql": {"idx_dependency_enforced_on_write"},
+func grandfatheredPlainIndexes() map[string][]string {
+	return map[string][]string{
+		"000003_type_inheritance.up.sql":         {"idx_flexitype_type_definition_extends"},
+		"000005_event_delivery.up.sql":           {"idx_flexitype_event_outbox_feed_seq"},
+		"000008_outbox_lease.up.sql":             {"idx_flexitype_event_outbox_pending"},
+		"000027_role_index.up.sql":               {"idx_flexitype_service_account_roles"},
+		"000039_dependency_enforce_index.up.sql": {"idx_dependency_enforced_on_write"},
+	}
 }
 
 // The comment stripper lives in migrate_statements.go, beside the statement
@@ -208,12 +211,7 @@ var grandfatheredPlainIndexes = map[string][]string{
 
 // grandfathered reports whether a file is allowed to build this index plainly.
 func grandfathered(file, index string) bool {
-	for _, allowed := range grandfatheredPlainIndexes[file] {
-		if allowed == index {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(grandfatheredPlainIndexes()[file], index)
 }
 
 // TestIndexesOnExistingTablesAreConcurrent enforces the rule docs/upgrades.md
@@ -274,7 +272,7 @@ func TestIndexesOnExistingTablesAreConcurrent(t *testing.T) {
 		Convey("Then the grandfathered list names only files that still exist", func() {
 			// A stale entry would silently license a future file that reused
 			// the name.
-			for name := range grandfatheredPlainIndexes {
+			for name := range grandfatheredPlainIndexes() {
 				_, ferr := migrationsFS.ReadFile("migrations/" + name)
 				So(ferr, ShouldBeNil)
 			}
@@ -307,10 +305,7 @@ func TestStripComments(t *testing.T) {
 	Convey("Given a `--` inside a string literal", t, func() {
 		// A naive stripper cut here and hid the rest of the file from every
 		// rule that scans it, including the one that requires CONCURRENTLY.
-		sql := stripComments(strings.Join([]string{
-			"SELECT 'a -- b';",
-			"CREATE INDEX idx_hidden ON t (a);",
-		}, "\n"))
+		sql := stripComments("SELECT 'a -- b';" + "\n" + "CREATE INDEX idx_hidden ON t (a);")
 
 		Convey("Then the literal and the SQL after it both survive", func() {
 			So(sql, ShouldContainSubstring, "a -- b")
@@ -319,10 +314,7 @@ func TestStripComments(t *testing.T) {
 	})
 
 	Convey("Given a `--` inside a dollar-quoted body", t, func() {
-		sql := stripComments(strings.Join([]string{
-			"DO $$ BEGIN EXECUTE 'x -- y'; END $$;",
-			"CREATE INDEX idx_after ON t (a);",
-		}, "\n"))
+		sql := stripComments("DO $$ BEGIN EXECUTE 'x -- y'; END $$;" + "\n" + "CREATE INDEX idx_after ON t (a);")
 
 		Convey("Then the body and the SQL after it both survive", func() {
 			So(sql, ShouldContainSubstring, "x -- y")
@@ -352,7 +344,7 @@ func TestMigrationsDoNotQueryTheCatalogueBlind(t *testing.T) {
 		downs, err := listMigrations(".down.sql")
 		So(err, ShouldBeNil)
 
-		for _, name := range append(append([]string{}, ups...), downs...) {
+		for _, name := range slices.Concat(ups, downs) {
 			body, rerr := migrationsFS.ReadFile("migrations/" + name)
 			So(rerr, ShouldBeNil)
 			sql := stripComments(string(body))

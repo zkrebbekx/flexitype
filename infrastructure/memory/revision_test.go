@@ -146,7 +146,7 @@ func TestEntityRevisionsScoped(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(locale, channel, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: desc.ID.String(), EntityID: "e1", TypeDefinitionID: typeID,
 				Locale: locale, Channel: channel, Value: raw,

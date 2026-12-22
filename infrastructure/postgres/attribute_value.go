@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -15,8 +16,21 @@ import (
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errPurgeStalled = errors.New("rows still match after the purge stalled")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errAttributeValueRepositoryGetForUpdateRequires   = errors.New("attribute value repository: GetForUpdate requires a transaction")
+	errAttributeValueRepositoryReanchorEntityRequires = errors.New("attribute value repository: ReanchorEntity requires a transaction")
+	errAttributeValueRepositoryLockMediaKeyRequires   = errors.New("attribute value repository: LockMediaKey requires a transaction")
 )
 
 const valueColumnList = `id, tenant_id, type_definition_id, attribute_definition_id, entity_id,
@@ -24,19 +38,20 @@ const valueColumnList = `id, tenant_id, type_definition_id, attribute_definition
 	definition_version, created_at, updated_at, archived_at`
 
 type valueRow struct {
-	ID                    ulid.ID `db:"id"`
-	TenantID              string  `db:"tenant_id"`
-	TypeDefinitionID      ulid.ID `db:"type_definition_id"`
-	AttributeDefinitionID ulid.ID `db:"attribute_definition_id"`
-	EntityID              string  `db:"entity_id"`
-	Locale                string  `db:"locale"`
-	Channel               string  `db:"channel"`
-	DataType              string  `db:"data_type"`
 	valueColumns
-	DefinitionVersion int          `db:"definition_version"`
-	CreatedAt         time.Time    `db:"created_at"`
-	UpdatedAt         time.Time    `db:"updated_at"`
-	ArchivedAt        sql.NullTime `db:"archived_at"`
+
+	ID                    ulid.ID      `db:"id"`
+	TenantID              string       `db:"tenant_id"`
+	TypeDefinitionID      ulid.ID      `db:"type_definition_id"`
+	AttributeDefinitionID ulid.ID      `db:"attribute_definition_id"`
+	EntityID              string       `db:"entity_id"`
+	Locale                string       `db:"locale"`
+	Channel               string       `db:"channel"`
+	DataType              string       `db:"data_type"`
+	DefinitionVersion     int          `db:"definition_version"`
+	CreatedAt             time.Time    `db:"created_at"`
+	UpdatedAt             time.Time    `db:"updated_at"`
+	ArchivedAt            sql.NullTime `db:"archived_at"`
 }
 
 func (r valueRow) snapshot() (domainvalue.Snapshot, error) {
@@ -79,16 +94,19 @@ type valueListFilter struct {
 	Cursor          string `json:"cursor,omitempty"`
 }
 
-func (f valueListFilter) key() string {
-	b, _ := json.Marshal(f)
-	return string(b)
+func (f valueListFilter) key() (string, error) {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return "", fmt.Errorf("encode list filter: %w", err)
+	}
+	return string(b), nil
 }
 
-func (f valueListFilter) where() ([]string, []any) {
-	where := []string{"tenant_id = ?"}
+func (f valueListFilter) where() (clauses []string, clauseArgs []any) {
+	where := []string{tenantFilter}
 	args := []any{f.Tenant}
 	if !f.IncludeArchived {
-		where = append(where, "archived_at IS NULL")
+		where = append(where, notArchived)
 	}
 	if f.TypeDefID != "" {
 		where = append(where, "type_definition_id = ?")
@@ -105,16 +123,16 @@ func (f valueListFilter) where() ([]string, []any) {
 	return where, args
 }
 
-func (f valueListFilter) arm(key string) (string, []any, error) {
+func (f valueListFilter) arm(key string) (query string, queryArgs []any, err error) {
 	where, filterArgs := f.where()
 	args := append([]any{key}, filterArgs...)
-	where, args, err := keysetWhere(where, args, idKeyset, f.Cursor)
+	where, args, err = keysetWhere(where, args, idKeyset(), f.Cursor)
 	if err != nil {
 		return "", nil, err
 	}
 	args = append(args, f.Limit+1)
 
-	query := `(SELECT ?::text AS loader_key, ` + valueColumnList + `
+	query = `(SELECT ?::text AS loader_key, ` + valueColumnList + `
 	 FROM flexitype_attribute_value
 	 WHERE ` + strings.Join(where, " AND ") + `
 	 ORDER BY id
@@ -122,7 +140,7 @@ func (f valueListFilter) arm(key string) (string, []any, error) {
 	return query, args, nil
 }
 
-func (f valueListFilter) countQuery() (string, []any) {
+func (f valueListFilter) countQuery() (query string, queryArgs []any) {
 	where, args := f.where()
 	return `SELECT count(*) FROM flexitype_attribute_value WHERE ` + strings.Join(where, " AND "), args
 }
@@ -139,6 +157,12 @@ type attributeValueRepository struct {
 // NewAttributeValueRepository builds a dataloader-backed repository over
 // the pool.
 func NewAttributeValueRepository(q db.QueryExecer) domainvalue.Repository {
+	return newValueRepository(q)
+}
+
+// newValueRepository returns the concrete repository, which also
+// implements the application read port.
+func newValueRepository(q db.QueryExecer) *attributeValueRepository {
 	r := &attributeValueRepository{q: q}
 	r.byID = newLoader(r.batchByID)
 	r.byEntity = newLoader(r.batchByEntity)
@@ -152,150 +176,9 @@ func (r *attributeValueRepository) WithTx(tx db.Tx) domainvalue.Repository {
 	return &attributeValueRepository{q: txExecer(tx), inTx: true}
 }
 
-func (r *attributeValueRepository) batchByID(ctx context.Context, ids []string) (map[string]domainvalue.Snapshot, error) {
-	var rows []valueRow
-	query := bind(`SELECT ` + valueColumnList + ` FROM flexitype_attribute_value WHERE id = ANY(?)`)
-	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
-		return nil, fmt.Errorf("batch values by id: %w", err)
-	}
-	out := make(map[string]domainvalue.Snapshot, len(rows))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		out[row.ID.String()] = snap
-	}
-	return out, nil
-}
-
-// batchByEntity collapses entity hydrations into one tuple-IN query.
-func (r *attributeValueRepository) batchByEntity(ctx context.Context, keys []entityLoaderKey) (map[entityLoaderKey][]domainvalue.Snapshot, error) {
-	tuples := make([]string, 0, len(keys))
-	args := make([]any, 0, len(keys)*3)
-	for _, k := range keys {
-		tuples = append(tuples, "(?, ?, ?)")
-		args = append(args, k.Tenant, k.TypeDefID, k.EntityID)
-	}
-	query := bind(`SELECT ` + valueColumnList + ` FROM flexitype_attribute_value
-	 WHERE archived_at IS NULL
-	   AND (tenant_id, type_definition_id, entity_id) IN (` + strings.Join(tuples, ", ") + `)
-	 ORDER BY id`)
-
-	var rows []valueRow
-	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
-		return nil, fmt.Errorf("batch values by entity: %w", err)
-	}
-	out := make(map[entityLoaderKey][]domainvalue.Snapshot, len(keys))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		k := entityLoaderKey{Tenant: row.TenantID, TypeDefID: row.TypeDefinitionID.String(), EntityID: row.EntityID}
-		out[k] = append(out[k], snap)
-	}
-	return out, nil
-}
-
-// batchByDefinitionPage collapses per-definition value pages into one keyset
-// windowed query per (limit, cursor) group. It over-fetches one row per
-// partition so the caller can detect a next page.
-func (r *attributeValueRepository) batchByDefinitionPage(ctx context.Context, keys []pageKey) (map[pageKey]pagedResult[domainvalue.Snapshot], error) {
-	out := make(map[pageKey]pagedResult[domainvalue.Snapshot], len(keys))
-
-	for group, parents := range pageKeyGroups(keys) {
-		limit, _ := strconv.Atoi(group[0])
-		cursor := group[1]
-		// WantTotal is part of the group key (pageKeyGroups), so it has to
-		// come back into the key this loop writes. Rebuilding the key without
-		// it defaulted it to false, and a WantTotal:true request would then
-		// map to no entry at all — an empty page with no error. Nothing sets
-		// it on this path today, which is why it stayed latent.
-		wantTotal := group[2] == "true"
-		inner := []string{"attribute_definition_id = ANY(?)", "archived_at IS NULL"}
-		qargs := []any{pq.Array(parents)}
-		inner, qargs, err := keysetWhere(inner, qargs, idKeyset, cursor)
-		if err != nil {
-			return nil, err
-		}
-		query := bind(`SELECT * FROM (
-		   SELECT ` + valueColumnList + `,
-		          row_number() OVER (PARTITION BY attribute_definition_id ORDER BY id) AS rn
-		   FROM flexitype_attribute_value
-		   WHERE ` + strings.Join(inner, " AND ") + `
-		 ) w
-		 WHERE rn <= ?
-		 ORDER BY attribute_definition_id, rn`)
-		qargs = append(qargs, limit+1)
-
-		var rows []struct {
-			valueRow
-			RN int `db:"rn"`
-		}
-		if err := r.q.SelectContext(ctx, &rows, query, qargs...); err != nil {
-			return nil, fmt.Errorf("batch values by definition: %w", err)
-		}
-
-		results := make(map[string]pagedResult[domainvalue.Snapshot], len(parents))
-		for _, row := range rows {
-			snap, err := row.snapshot()
-			if err != nil {
-				return nil, err
-			}
-			parent := row.AttributeDefinitionID.String()
-			pr := results[parent]
-			pr.Items = append(pr.Items, snap)
-			results[parent] = pr
-		}
-		for _, parent := range parents {
-			out[pageKey{Parent: parent, Limit: limit, Cursor: cursor, WantTotal: wantTotal}] = results[parent]
-		}
-	}
-	return out, nil
-}
-
-// batchList runs every unique filter key as one UNION ALL statement.
-func (r *attributeValueRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainvalue.Snapshot], error) {
-	arms := make([]string, 0, len(keys))
-	var args []any
-	for _, key := range keys {
-		var f valueListFilter
-		if err := json.Unmarshal([]byte(key), &f); err != nil {
-			return nil, fmt.Errorf("decode list key: %w", err)
-		}
-		arm, armArgs, err := f.arm(key)
-		if err != nil {
-			return nil, err
-		}
-		arms = append(arms, arm)
-		args = append(args, armArgs...)
-	}
-
-	var rows []struct {
-		LoaderKey string `db:"loader_key"`
-		valueRow
-	}
-	if err := r.q.SelectContext(ctx, &rows, bind(strings.Join(arms, "\nUNION ALL\n")), args...); err != nil {
-		return nil, fmt.Errorf("batch list values: %w", err)
-	}
-
-	out := make(map[string]pagedResult[domainvalue.Snapshot], len(keys))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		pr := out[row.LoaderKey]
-		pr.Items = append(pr.Items, snap)
-		out[row.LoaderKey] = pr
-	}
-	return out, nil
-}
-
 func (r *attributeValueRepository) Get(ctx context.Context, id valueobjects.AttributeValueID) (*domainvalue.AttributeValue, error) {
 	if r.inTx {
-		return r.getDirect(ctx, id, false)
+		return r.getDirect(ctx, id, noLock)
 	}
 	snap, err := load(ctx, r.byID, id.String())
 	if err != nil {
@@ -309,28 +192,9 @@ func (r *attributeValueRepository) Get(ctx context.Context, id valueobjects.Attr
 
 func (r *attributeValueRepository) GetForUpdate(ctx context.Context, id valueobjects.AttributeValueID) (*domainvalue.AttributeValue, error) {
 	if !r.inTx {
-		return nil, fmt.Errorf("attribute value repository: GetForUpdate requires a transaction")
+		return nil, errAttributeValueRepositoryGetForUpdateRequires
 	}
-	return r.getDirect(ctx, id, true)
-}
-
-func (r *attributeValueRepository) getDirect(ctx context.Context, id valueobjects.AttributeValueID, forUpdate bool) (*domainvalue.AttributeValue, error) {
-	query := `SELECT ` + valueColumnList + ` FROM flexitype_attribute_value WHERE id = ?`
-	if forUpdate {
-		query += " FOR UPDATE"
-	}
-	var row valueRow
-	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
-		if isNoRows(err) {
-			return nil, domainerrors.NewNotFound(domainvalue.AggregateType, id.String())
-		}
-		return nil, fmt.Errorf("get value: %w", err)
-	}
-	snap, err := row.snapshot()
-	if err != nil {
-		return nil, err
-	}
-	return domainvalue.Rehydrate(snap), nil
+	return r.getDirect(ctx, id, lockForUpdate)
 }
 
 func (r *attributeValueRepository) ListByEntity(ctx context.Context, key domainvalue.EntityKey) ([]*domainvalue.AttributeValue, error) {
@@ -340,24 +204,15 @@ func (r *attributeValueRepository) ListByEntity(ctx context.Context, key domainv
 		EntityID:  key.EntityID.String(),
 	}
 
-	var snaps []domainvalue.Snapshot
-	if r.inTx {
-		fetched, err := r.batchByEntity(ctx, []entityLoaderKey{loaderKey})
-		if err != nil {
-			return nil, err
-		}
-		snaps = fetched[loaderKey]
-	} else {
-		var err error
-		snaps, err = load(ctx, r.byEntity, loaderKey)
-		if err != nil {
-			return nil, err
-		}
+	snaps, err := pageFor(ctx, r.inTx, r.batchByEntity, r.byEntity, loaderKey)
+	if err != nil {
+		return nil, err
 	}
 
 	out := make([]*domainvalue.AttributeValue, 0, len(snaps))
-	for _, snap := range snaps {
-		out = append(out, domainvalue.Rehydrate(snap))
+	for i := range snaps {
+		snap := &snaps[i]
+		out = append(out, domainvalue.Rehydrate(*snap))
 	}
 	return out, nil
 }
@@ -365,24 +220,15 @@ func (r *attributeValueRepository) ListByEntity(ctx context.Context, key domainv
 func (r *attributeValueRepository) ListByDefinition(ctx context.Context, defID valueobjects.AttributeDefinitionID, page db.Page) ([]*domainvalue.AttributeValue, int, error) {
 	key := pageKey{Parent: defID.String(), Limit: page.Limit, Cursor: page.Cursor}
 
-	var result pagedResult[domainvalue.Snapshot]
-	if r.inTx {
-		fetched, err := r.batchByDefinitionPage(ctx, []pageKey{key})
-		if err != nil {
-			return nil, 0, err
-		}
-		result = fetched[key]
-	} else {
-		var err error
-		result, err = load(ctx, r.byDef, key)
-		if err != nil {
-			return nil, 0, err
-		}
+	result, err := pageFor(ctx, r.inTx, r.batchByDefinitionPage, r.byDef, key)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	out := make([]*domainvalue.AttributeValue, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domainvalue.Rehydrate(snap))
+	for i := range result.Items {
+		snap := &result.Items[i]
+		out = append(out, domainvalue.Rehydrate(*snap))
 	}
 	// ListByDefinition backs an internal full-scan (dedup) that follows the
 	// cursor and stops on a short page, so it does not need a total.
@@ -408,7 +254,8 @@ func (r *attributeValueRepository) ListByEntities(ctx context.Context, tenant va
 		return nil, fmt.Errorf("list values by entities: %w", err)
 	}
 	out := make([]*domainvalue.AttributeValue, 0, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		snap, err := row.snapshot()
 		if err != nil {
 			return nil, err
@@ -428,7 +275,8 @@ func (r *attributeValueRepository) FindByDefinitionAndEntity(ctx context.Context
 	}
 
 	out := make([]*domainvalue.AttributeValue, 0, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		snap, err := row.snapshot()
 		if err != nil {
 			return nil, err
@@ -486,42 +334,21 @@ func (r *attributeValueRepository) List(ctx context.Context, filter domainvalue.
 		IncludeArchived: filter.IncludeArchived,
 		Limit:           page.Limit,
 		Cursor:          page.Cursor,
+		TypeDefID:       idString(filter.TypeDefinitionID),
+		AttributeDefID:  idString(filter.AttributeDefinitionID),
+		EntityID:        idString(filter.EntityID),
 	}
-	if !filter.TypeDefinitionID.IsZero() {
-		f.TypeDefID = filter.TypeDefinitionID.String()
-	}
-	if !filter.AttributeDefinitionID.IsZero() {
-		f.AttributeDefID = filter.AttributeDefinitionID.String()
-	}
-	if !filter.EntityID.IsZero() {
-		f.EntityID = filter.EntityID.String()
-	}
-	key := f.key()
-
-	var result pagedResult[domainvalue.Snapshot]
-	var err error
-	if r.inTx {
-		fetched, ferr := r.batchList(ctx, []string{key})
-		if ferr != nil {
-			return nil, 0, ferr
-		}
-		result = fetched[key]
-	} else {
-		result, err = load(ctx, r.byList, key)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-
-	out := make([]*domainvalue.AttributeValue, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domainvalue.Rehydrate(snap))
-	}
-	total, err := countIf(ctx, r.q, page.WantTotal, f.countQuery)
+	key, err := f.key()
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, total, nil
+
+	result, err := pageFor(ctx, r.inTx, r.batchList, r.byList, key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return rehydratedPage(ctx, r.q, page, result, domainvalue.Rehydrate, f.countQuery)
 }
 
 func (r *attributeValueRepository) ListEntities(ctx context.Context, tenant valueobjects.TenantID, typeDefIDs []valueobjects.TypeDefinitionID, page db.Page) ([]domainvalue.EntitySummary, int, error) {
@@ -560,13 +387,13 @@ func (r *attributeValueRepository) ListEntities(ctx context.Context, tenant valu
 	// is skipped, silently. entity_id never changes, and it is the trailing
 	// column of the table's primary key, so this ordering is an index scan
 	// too.
-	entityKeyset := entitySummaryKeyset
+	entityKeyset := entitySummaryKeyset()
 	orderBy := "last_updated_at DESC, entity_id"
 	if page.Stable {
-		entityKeyset = []db.KeysetColumn{{Expr: "entity_id"}}
-		orderBy = "entity_id"
+		entityKeyset = []db.KeysetColumn{{Expr: colEntityID}}
+		orderBy = colEntityID
 	}
-	where := []string{"tenant_id = ?", typePred}
+	where := []string{tenantFilter, typePred}
 	args := []any{tenant.String(), typeArg}
 	where, args, kerr := keysetWhere(where, args, entityKeyset, page.Cursor)
 	if kerr != nil {
@@ -598,10 +425,11 @@ func (r *attributeValueRepository) ListEntities(ctx context.Context, tenant valu
 	if page.WantTotal {
 		// The projection holds exactly one row per live entity, so the total is
 		// a plain count of the matching summary rows.
-		if err := r.q.GetContext(ctx, &total, bind(
+		err := r.q.GetContext(ctx, &total, bind(
 			`SELECT count(*) FROM flexitype_entity_summary
 			 WHERE tenant_id = ? AND `+typePred),
-			tenant.String(), typeArg); err != nil {
+			tenant.String(), typeArg)
+		if err != nil {
 			return nil, 0, fmt.Errorf("count entities: %w", err)
 		}
 	}
@@ -612,7 +440,7 @@ func (r *attributeValueRepository) ListEntities(ctx context.Context, tenant valu
 // reads. A single type becomes an equality so the ordering index can serve the
 // page as a bounded index scan; multiple types (subtype browsing) fall back to
 // `= ANY`. It returns the `?`-placeholdered predicate and its bound argument.
-func typeDefPredicate(ids []string) (string, any) {
+func typeDefPredicate(ids []string) (pred string, arg any) {
 	if len(ids) == 1 {
 		return "type_definition_id = ?", ids[0]
 	}
@@ -624,7 +452,7 @@ func typeDefPredicate(ids []string) (string, any) {
 // archived rows.
 func (r *attributeValueRepository) EntityAnchor(ctx context.Context, tenant valueobjects.TenantID, entityID valueobjects.EntityID) (valueobjects.TypeDefinitionID, bool, error) {
 	var raw []string
-	if err := r.q.SelectContext(ctx, &raw, bind(
+	err := r.q.SelectContext(ctx, &raw, bind(
 		// id breaks the tie. Ordering on created_at alone left the anchor
 		// undefined for rows written in one batch, which share a timestamp —
 		// so the same entity could resolve to different anchors on different
@@ -633,7 +461,8 @@ func (r *attributeValueRepository) EntityAnchor(ctx context.Context, tenant valu
 		  WHERE tenant_id = ? AND entity_id = ?
 		  ORDER BY created_at, id
 		  LIMIT 1`),
-		tenant.String(), entityID.String()); err != nil {
+		tenant.String(), entityID.String())
+	if err != nil {
 		return valueobjects.TypeDefinitionID{}, false, fmt.Errorf("entity anchor: %w", err)
 	}
 	if len(raw) == 0 {
@@ -650,7 +479,7 @@ func (r *attributeValueRepository) EntityAnchor(ctx context.Context, tenant valu
 // (tenant_id, entity_id), so it is served by the non-partial index.
 func (r *attributeValueRepository) ReanchorEntity(ctx context.Context, tenant valueobjects.TenantID, entityID valueobjects.EntityID, to valueobjects.TypeDefinitionID) (int, error) {
 	if !r.inTx {
-		return 0, fmt.Errorf("attribute value repository: ReanchorEntity requires a transaction")
+		return 0, errAttributeValueRepositoryReanchorEntityRequires
 	}
 	res, err := r.q.ExecContext(ctx, bind(
 		`UPDATE flexitype_attribute_value
@@ -669,13 +498,14 @@ func (r *attributeValueRepository) ReanchorEntity(ctx context.Context, tenant va
 // download-authorization probe uses.
 func (r *attributeValueRepository) MediaValueForKey(ctx context.Context, tenant valueobjects.TenantID, objectKey string) (domainvalue.Snapshot, bool, error) {
 	var rows []valueRow
-	if err := r.q.SelectContext(ctx, &rows, bind(
+	err := r.q.SelectContext(ctx, &rows, bind(
 		`SELECT `+valueColumnList+`
 		   FROM flexitype_attribute_value
 		  WHERE tenant_id = ? AND data_type = ? AND value_json->>'object_key' = ?
 		  ORDER BY created_at, id
 		  LIMIT 1`),
-		tenant.String(), valueobjects.DataTypeMedia.String(), objectKey); err != nil {
+		tenant.String(), valueobjects.DataTypeMedia.String(), objectKey)
+	if err != nil {
 		return domainvalue.Snapshot{}, false, fmt.Errorf("media value for key: %w", err)
 	}
 	if len(rows) == 0 {
@@ -694,11 +524,12 @@ func (r *attributeValueRepository) MediaValueForKey(ctx context.Context, tenant 
 // index from 000021 cannot seek for a cross-tenant count.
 func (r *attributeValueRepository) MediaKeyRefCount(ctx context.Context, objectKey string, exclude valueobjects.AttributeValueID) (int, error) {
 	var n int
-	if err := r.q.GetContext(ctx, &n, bind(
+	err := r.q.GetContext(ctx, &n, bind(
 		`SELECT count(*) FROM flexitype_attribute_value
 		  WHERE data_type = ? AND value_json->>'object_key' = ? AND id <> ?
 		    AND archived_at IS NULL`),
-		valueobjects.DataTypeMedia.String(), objectKey, exclude.String()); err != nil {
+		valueobjects.DataTypeMedia.String(), objectKey, exclude.String())
+	if err != nil {
 		return 0, fmt.Errorf("media key reference count: %w", err)
 	}
 	return n, nil
@@ -745,11 +576,12 @@ func (r *attributeValueRepository) MediaKeyRefCounts(ctx context.Context, object
 // unrelated keys briefly serialize, which is safe.
 func (r *attributeValueRepository) LockMediaKey(ctx context.Context, objectKey string) error {
 	if !r.inTx {
-		return fmt.Errorf("attribute value repository: LockMediaKey requires a transaction")
+		return errAttributeValueRepositoryLockMediaKeyRequires
 	}
-	if _, err := r.q.ExecContext(ctx, bind(
+	_, err := r.q.ExecContext(ctx, bind(
 		`SELECT pg_advisory_xact_lock(hashtextextended('flexitype:media-key:' || ?, 0))`),
-		objectKey); err != nil {
+		objectKey)
+	if err != nil {
 		return fmt.Errorf("lock media key: %w", err)
 	}
 	return nil
@@ -763,12 +595,13 @@ func (r *attributeValueRepository) LockMediaKey(ctx context.Context, objectKey s
 // still the tenant's.
 func (r *attributeValueRepository) MediaKeyAttributes(ctx context.Context, tenant valueobjects.TenantID, objectKey string) ([]valueobjects.AttributeDefinitionID, error) {
 	var raw []string
-	if err := r.q.SelectContext(ctx, &raw, bind(
+	err := r.q.SelectContext(ctx, &raw, bind(
 		`SELECT DISTINCT attribute_definition_id
 		   FROM flexitype_attribute_value
 		  WHERE tenant_id = ? AND data_type = ? AND value_json->>'object_key' = ?
 		  ORDER BY attribute_definition_id`),
-		tenant.String(), valueobjects.DataTypeMedia.String(), objectKey); err != nil {
+		tenant.String(), valueobjects.DataTypeMedia.String(), objectKey)
+	if err != nil {
 		return nil, fmt.Errorf("media key attributes: %w", err)
 	}
 	out := make([]valueobjects.AttributeDefinitionID, 0, len(raw))
@@ -929,7 +762,7 @@ const purgeChunk = 5000
 // still match, so a purge racing a continuous writer terminates.
 const purgeStallLimit = 3
 
-func (r *attributeValueRepository) PurgeEntity(ctx context.Context, key domainvalue.EntityKey) ([]string, int, error) {
+func (r *attributeValueRepository) PurgeEntity(ctx context.Context, key domainvalue.EntityKey) (mediaKeys []string, rows int, err error) {
 	// DELETE ... RETURNING removes every row (archived included) and hands back
 	// the media metadata so the interactor can GC the blobs.
 	const where = `tenant_id = ? AND type_definition_id = ? AND entity_id = ?`
@@ -937,8 +770,156 @@ func (r *attributeValueRepository) PurgeEntity(ctx context.Context, key domainva
 		key.TenantID.String(), key.TypeDefinitionID.String(), key.EntityID.String())
 }
 
-func (r *attributeValueRepository) PurgeTenant(ctx context.Context, tenant valueobjects.TenantID) ([]string, int, error) {
-	return r.purgeChunked(ctx, "purge tenant values", `tenant_id = ?`, tenant.String())
+func (r *attributeValueRepository) PurgeTenant(ctx context.Context, tenant valueobjects.TenantID) (mediaKeys []string, rows int, err error) {
+	return r.purgeChunked(ctx, "purge tenant values", tenantFilter, tenant.String())
+}
+
+func (r *attributeValueRepository) batchByID(ctx context.Context, ids []string) (map[string]domainvalue.Snapshot, error) {
+	var rows []valueRow
+	query := bind(`SELECT ` + valueColumnList + ` FROM flexitype_attribute_value WHERE id = ANY(?)`)
+	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
+		return nil, fmt.Errorf("batch values by id: %w", err)
+	}
+	out := make(map[string]domainvalue.Snapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		snap, err := row.snapshot()
+		if err != nil {
+			return nil, err
+		}
+		out[row.ID.String()] = snap
+	}
+	return out, nil
+}
+
+// batchByEntity collapses entity hydrations into one tuple-IN query.
+func (r *attributeValueRepository) batchByEntity(ctx context.Context, keys []entityLoaderKey) (map[entityLoaderKey][]domainvalue.Snapshot, error) {
+	tuples := make([]string, 0, len(keys))
+	args := make([]any, 0, len(keys)*3)
+	for _, k := range keys {
+		tuples = append(tuples, "(?, ?, ?)")
+		args = append(args, k.Tenant, k.TypeDefID, k.EntityID)
+	}
+	query := bind(`SELECT ` + valueColumnList + ` FROM flexitype_attribute_value
+	 WHERE archived_at IS NULL
+	   AND (tenant_id, type_definition_id, entity_id) IN (` + strings.Join(tuples, ", ") + `)
+	 ORDER BY id`)
+
+	var rows []valueRow
+	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, fmt.Errorf("batch values by entity: %w", err)
+	}
+	out := make(map[entityLoaderKey][]domainvalue.Snapshot, len(keys))
+	for i := range rows {
+		row := &rows[i]
+		snap, err := row.snapshot()
+		if err != nil {
+			return nil, err
+		}
+		k := entityLoaderKey{Tenant: row.TenantID, TypeDefID: row.TypeDefinitionID.String(), EntityID: row.EntityID}
+		out[k] = append(out[k], snap)
+	}
+	return out, nil
+}
+
+// batchByDefinitionPage collapses per-definition value pages into one keyset
+// windowed query per (limit, cursor) group. It over-fetches one row per
+// partition so the caller can detect a next page.
+func (r *attributeValueRepository) batchByDefinitionPage(ctx context.Context, keys []pageKey) (map[pageKey]pagedResult[domainvalue.Snapshot], error) {
+	out := make(map[pageKey]pagedResult[domainvalue.Snapshot], len(keys))
+
+	for group, parents := range pageKeyGroups(keys) {
+		limit, _ := strconv.Atoi(group[0])
+		cursor := group[1]
+		// WantTotal is part of the group key (pageKeyGroups), so it has to
+		// come back into the key this loop writes. Rebuilding the key without
+		// it defaulted it to false, and a WantTotal:true request would then
+		// map to no entry at all — an empty page with no error. Nothing sets
+		// it on this path today, which is why it stayed latent.
+		wantTotal := group[2] == "true"
+		inner := []string{"attribute_definition_id = ANY(?)", notArchived}
+		qargs := []any{pq.Array(parents)}
+		inner, qargs, err := keysetWhere(inner, qargs, idKeyset(), cursor)
+		if err != nil {
+			return nil, err
+		}
+		query := bind(`SELECT * FROM (
+		   SELECT ` + valueColumnList + `,
+		          row_number() OVER (PARTITION BY attribute_definition_id ORDER BY id) AS rn
+		   FROM flexitype_attribute_value
+		   WHERE ` + strings.Join(inner, " AND ") + `
+		 ) w
+		 WHERE rn <= ?
+		 ORDER BY attribute_definition_id, rn`)
+		qargs = append(qargs, limit+1)
+
+		var rows []struct {
+			valueRow
+
+			RN int `db:"rn"`
+		}
+		if err := r.q.SelectContext(ctx, &rows, query, qargs...); err != nil {
+			return nil, fmt.Errorf("batch values by definition: %w", err)
+		}
+
+		results := make(map[string]pagedResult[domainvalue.Snapshot], len(parents))
+		for i := range rows {
+			row := &rows[i]
+			snap, err := row.snapshot()
+			if err != nil {
+				return nil, err
+			}
+			parent := row.AttributeDefinitionID.String()
+			pr := results[parent]
+			pr.Items = append(pr.Items, snap)
+			results[parent] = pr
+		}
+		for _, parent := range parents {
+			out[pageKey{Parent: parent, Limit: limit, Cursor: cursor, WantTotal: wantTotal}] = results[parent]
+		}
+	}
+	return out, nil
+}
+
+// batchList runs every unique filter key as one UNION ALL statement.
+func (r *attributeValueRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainvalue.Snapshot], error) {
+	query, args, err := unionOfArms[valueListFilter](keys)
+	if err != nil {
+		return nil, err
+	}
+	var rows []valueRowKeyed
+	if err := r.q.SelectContext(ctx, &rows, bind(query), args...); err != nil {
+		return nil, fmt.Errorf("batch list values: %w", err)
+	}
+	return groupByLoaderKey[valueRowKeyed, domainvalue.Snapshot](rows, len(keys))
+}
+
+// valueRowKeyed is one row of a batched list, tagged with the loader key it answers.
+type valueRowKeyed struct {
+	valueRow
+
+	LoaderKey string `db:"loader_key"`
+}
+
+func (r *valueRowKeyed) loaderKey() string { return r.LoaderKey }
+
+func (r *valueRowKeyed) loaded() (domainvalue.Snapshot, error) { return r.snapshot() }
+
+func (r *attributeValueRepository) getDirect(ctx context.Context, id valueobjects.AttributeValueID, lock rowLock) (*domainvalue.AttributeValue, error) {
+	query := `SELECT ` + valueColumnList + ` FROM flexitype_attribute_value WHERE id = ?`
+	query += string(lock)
+	var row valueRow
+	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
+		if isNoRows(err) {
+			return nil, domainerrors.NewNotFound(domainvalue.AggregateType, id.String())
+		}
+		return nil, fmt.Errorf("get value: %w", err)
+	}
+	snap, err := row.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return domainvalue.Rehydrate(snap), nil
 }
 
 // purgeChunked deletes every row matching the predicate, in bounded chunks,
@@ -972,7 +953,7 @@ func (r *attributeValueRepository) PurgeTenant(ctx context.Context, tenant value
 // success on an empty chunk is how a purge came to return a receipt with the
 // data still present, and erasure is the one operation where a false success
 // is a compliance failure rather than a bug.
-func (r *attributeValueRepository) purgeChunked(ctx context.Context, what, where string, args ...any) ([]string, int, error) {
+func (r *attributeValueRepository) purgeChunked(ctx context.Context, what, where string, args ...any) (mediaKeys []string, rows int, err error) {
 	del := bind(`WITH victim AS (
 	   SELECT id FROM flexitype_attribute_value
 	    WHERE ` + where + `
@@ -998,25 +979,37 @@ func (r *attributeValueRepository) purgeChunked(ctx context.Context, what, where
 		if len(rows) > 0 {
 			stalled = 0
 		} else {
-			var left int
-			if err := r.q.GetContext(ctx, &left, count, args...); err != nil {
-				return nil, 0, fmt.Errorf("%s: confirm empty: %w", what, err)
-			}
-			if left == 0 {
-				return keys, total, nil
-			}
-			// Rows match but the chunk removed none. A writer that committed
-			// after the chunk's snapshot explains one round, and the next
-			// chunk takes those rows. A run of them means the purge cannot
-			// make progress, and a purge that cannot make progress must
-			// report that rather than answer success.
 			stalled++
-			if stalled >= purgeStallLimit {
-				return nil, 0, fmt.Errorf("%s: %d rows still match after %d chunks removed none", what, left, stalled)
+			done, err := r.confirmEmpty(ctx, what, count, stalled, args)
+			if err != nil {
+				return nil, 0, err
+			}
+			if done {
+				return keys, total, nil
 			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
 	}
+}
+
+// confirmEmpty runs after a chunk that removed no rows. It reports done when
+// no row still matches. stalled is the number of empty chunks in a row.
+func (r *attributeValueRepository) confirmEmpty(ctx context.Context, what, count string, stalled int, args []any) (bool, error) {
+	var left int
+	if err := r.q.GetContext(ctx, &left, count, args...); err != nil {
+		return false, fmt.Errorf("%s: confirm empty: %w", what, err)
+	}
+	if left == 0 {
+		return true, nil
+	}
+	// Rows match but the chunk removed none. A writer that committed after
+	// the chunk's snapshot explains one round, and the next chunk takes those
+	// rows. A run of them means the purge cannot make progress, and a purge
+	// that cannot make progress must report that rather than answer success.
+	if stalled >= purgeStallLimit {
+		return false, xerr.New(errPurgeStalled, "%s: %d rows still match after %d chunks removed none", what, left, stalled)
+	}
+	return false, nil
 }

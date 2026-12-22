@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // --- values listing ----------------------------------------------------------
@@ -27,6 +28,7 @@ import (
 // none set the call pages the tenant's whole value set.
 type ListValuesOptions struct {
 	ListOptions
+
 	// TypeDefinitionID narrows to one type's entities.
 	TypeDefinitionID string
 	// AttributeDefinitionID narrows to one attribute across entities — the
@@ -93,8 +95,9 @@ func (s *RelationshipDefinitionsService) AttributeSets(ctx context.Context, id s
 	var out struct {
 		AttributeSetIDs []string `json:"attribute_set_ids"`
 	}
-	if err := s.c.do(ctx, http.MethodGet,
-		"/relationship-definitions/"+id+"/attribute-sets", nil, nil, &out); err != nil {
+	err := s.c.do(ctx, http.MethodGet,
+		"/relationship-definitions/"+id+"/attribute-sets", nil, nil, &out)
+	if err != nil {
 		return nil, err
 	}
 	return out.AttributeSetIDs, nil
@@ -153,8 +156,9 @@ type PurgeReport struct {
 // objects behind, and only the report names them.
 func (s *EntitiesService) Purge(ctx context.Context, typeID, entityID string) (*PurgeReport, error) {
 	var out PurgeReport
-	if err := s.c.do(ctx, http.MethodPost,
-		"/entities/"+typeID+"/"+url.PathEscape(entityID)+"/purge", nil, nil, &out); err != nil {
+	err := s.c.do(ctx, http.MethodPost,
+		"/entities/"+typeID+"/"+url.PathEscape(entityID)+"/purge", nil, nil, &out)
+	if err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -213,12 +217,12 @@ func (s *EventsService) ListPage(ctx context.Context, after int64, types []strin
 }
 
 func joinComma(in []string) string {
-	out := ""
+	var out strings.Builder
 	for i, s := range in {
 		if i > 0 {
-			out += ","
+			out.WriteString(",")
 		}
-		out += s
+		out.WriteString(s)
 	}
-	return out
+	return out.String()
 }

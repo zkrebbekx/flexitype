@@ -18,8 +18,10 @@ func TestTypeDefinitionConstruction(t *testing.T) {
 
 		Convey("When the internal name is malformed", func() {
 			Convey("Then non-snake_case, too-short and too-long names are rejected", func() {
-				for _, name := range []string{"", "P", "Product", "1product", "pro-duct", "pro duct",
-					strings.Repeat("a", 64)} {
+				for _, name := range []string{
+					"", "P", "Product", "1product", "pro-duct", "pro duct",
+					strings.Repeat("a", 64),
+				} {
 					_, _, err := New(NewInput{InternalName: name, DisplayName: "X"}, now)
 					So(domainerrors.IsValidation(err), ShouldBeTrue)
 				}
@@ -113,7 +115,7 @@ func TestTypeDefinitionConstruction(t *testing.T) {
 				So(evts, ShouldHaveLength, 1)
 			})
 
-			Convey("And a malformed name is still rejected", func() {
+			Convey("Then a malformed name is still rejected", func() {
 				_, _, err := NewAttributeSet(valueobjects.DefaultTenant, "Rel Attrs", "X", now)
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
 			})
@@ -185,14 +187,14 @@ func TestTypeDefinitionLifecycle(t *testing.T) {
 				So(evts[0].EventType(), ShouldNotEqual, events.Type(""))
 			})
 
-			Convey("And archiving or updating again is refused", func() {
+			Convey("Then archiving or updating again is refused", func() {
 				_, err := td.Archive(later)
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 				_, err = td.Update("X", "", later)
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And restoring clears the archive marker and emits an event", func() {
+			Convey("Then restoring clears the archive marker and emits an event", func() {
 				evts, err := td.Restore(later.Add(time.Hour))
 				So(err, ShouldBeNil)
 				So(td.IsArchived(), ShouldBeFalse)

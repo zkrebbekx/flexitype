@@ -15,6 +15,18 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
+// The errors that this file returns. Test for them with errors.Is.
+var (
+	errAlreadyBound     = errors.New("is already bound to tenant")
+	errNoStorefront     = errors.New("no storefront is deployed for")
+	errStorefrontStatus = errors.New("status")
+)
+
+// Errors that this file's tests inject.
+var (
+	errIDAndDisplayNameAre = errors.New("id and display_name are required")
+)
+
 // TemplateName is the curated schema bundle every merchant starts from. It
 // lives in application/schema/templates/ecommerce.json and ships inside the
 // flexitype binary.
@@ -49,7 +61,8 @@ func enforceActiveProductRules(ctx context.Context, c *client.Client) error {
 	if err != nil {
 		return fmt.Errorf("list dependencies: %w", err)
 	}
-	for _, dep := range page.Items {
+	for i := range page.Items {
+		dep := &page.Items[i]
 		if dep.Effect.Required == nil || !*dep.Effect.Required {
 			continue // not a demand, so there is nothing to enforce
 		}
@@ -71,13 +84,14 @@ func enforceActiveProductRules(ctx context.Context, c *client.Client) error {
 		}
 		// Update is a full replace, so the conditions and the rest of the
 		// effect are sent back as they were read.
-		if _, err := c.Dependencies().Update(ctx, dep.ID, client.CreateDependencyInput{
+		_, err = c.Dependencies().Update(ctx, dep.ID, client.CreateDependencyInput{
 			SourceAttributeID: dep.SourceAttributeID,
 			TargetAttributeID: dep.TargetAttributeID,
 			Conditions:        conditions,
 			Effect:            effect,
 			Description:       dep.Description,
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("update dependency %s: %w", dep.ID, err)
 		}
 	}
@@ -144,7 +158,7 @@ type OnboardInput struct {
 // that is idempotent by construction.
 func (o *Onboarder) Onboard(ctx context.Context, in OnboardInput) (Merchant, error) {
 	if in.ID == "" || in.DisplayName == "" {
-		return Merchant{}, errors.New("id and display_name are required")
+		return Merchant{}, errIDAndDisplayNameAre
 	}
 	tenant := in.Tenant
 	if tenant == "" {
@@ -158,13 +172,13 @@ func (o *Onboarder) Onboard(ctx context.Context, in OnboardInput) (Merchant, err
 	if found && existing.Tenant != tenant {
 		// Re-pointing a merchant at another tenant would silently orphan its
 		// whole catalog, so it is refused rather than applied.
-		return Merchant{}, fmt.Errorf("merchant %q is already bound to tenant %q", in.ID, existing.Tenant)
+		return Merchant{}, fmt.Errorf("merchant %q %w %q", in.ID, errAlreadyBound, existing.Tenant)
 	}
 
 	// 1. The tenant. A conflict means it already exists, which is the
 	//    idempotent outcome, not a failure.
-	if _, err := o.admin.Admin().CreateTenant(ctx, tenant); err != nil && !errors.Is(err, client.ErrConflict) {
-		return Merchant{}, fmt.Errorf("create tenant %q: %w", tenant, err)
+	if _, verr := o.admin.Admin().CreateTenant(ctx, tenant); verr != nil && !errors.Is(verr, client.ErrConflict) {
+		return Merchant{}, fmt.Errorf("create tenant %q: %w", tenant, verr)
 	}
 
 	// 2. The service account. flexitype returns a token ONCE, at creation, so
@@ -186,12 +200,14 @@ func (o *Onboarder) Onboard(ctx context.Context, in OnboardInput) (Merchant, err
 
 	// 3. The starter schema. Import is idempotent — an object that is already
 	//    present is skipped, never duplicated — so applying it again is safe.
-	if _, err := tenantClient.Schema().ApplyTemplate(ctx, TemplateName); err != nil {
+	_, err = tenantClient.Schema().ApplyTemplate(ctx, TemplateName)
+	if err != nil {
 		return Merchant{}, fmt.Errorf("apply template %q to %q: %w", TemplateName, tenant, err)
 	}
 
 	// 3b. Make the template's two "active product" rules refuse the write.
-	if err := enforceActiveProductRules(ctx, tenantClient); err != nil {
+	err = enforceActiveProductRules(ctx, tenantClient)
+	if err != nil {
 		return Merchant{}, fmt.Errorf("enforce active-product rules for %q: %w", tenant, err)
 	}
 
@@ -200,7 +216,8 @@ func (o *Onboarder) Onboard(ctx context.Context, in OnboardInput) (Merchant, err
 	if secret == "" {
 		secret = newSecret()
 	}
-	if err := o.ensureSubscription(ctx, tenantClient, tenant, secret); err != nil {
+	err = o.ensureSubscription(ctx, tenantClient, tenant, secret)
+	if err != nil {
 		return Merchant{}, err
 	}
 
@@ -208,7 +225,8 @@ func (o *Onboarder) Onboard(ctx context.Context, in OnboardInput) (Merchant, err
 		ID: in.ID, DisplayName: in.DisplayName, Tenant: tenant,
 		Token: token, WebhookSecret: secret,
 	}
-	if err := o.store.Save(ctx, merchant); err != nil {
+	err = o.store.Save(ctx, merchant)
+	if err != nil {
 		return Merchant{}, err
 	}
 
@@ -221,7 +239,8 @@ func (o *Onboarder) Onboard(ctx context.Context, in OnboardInput) (Merchant, err
 	if err != nil {
 		return Merchant{}, err
 	}
-	if err := storefront.RegisterMerchant(ctx, merchant); err != nil {
+	err = storefront.RegisterMerchant(ctx, merchant)
+	if err != nil {
 		return Merchant{}, err
 	}
 	projected, err := storefront.Backfill(ctx, tenant)
@@ -247,9 +266,9 @@ func (o *Onboarder) ensureAccount(ctx context.Context, tenant string) (string, e
 		// created token is shown once and never again, so rotating is the
 		// only way back to a working credential. The old one stops working,
 		// which is correct: nothing else holds it.
-		rotated, err := o.admin.Admin().RotateServiceAccount(ctx, a.ID)
-		if err != nil {
-			return "", fmt.Errorf("rotate service account of %q: %w", tenant, err)
+		rotated, rerr := o.admin.Admin().RotateServiceAccount(ctx, a.ID)
+		if rerr != nil {
+			return "", fmt.Errorf("rotate service account of %q: %w", tenant, rerr)
 		}
 		o.log.Info("rotated an existing service account with no stored token", "tenant", tenant)
 		return rotated.Token, nil
@@ -292,7 +311,8 @@ func (o *Onboarder) ensureSubscription(ctx context.Context, c *client.Client, te
 	if err != nil {
 		return fmt.Errorf("list webhook subscriptions of %q: %w", tenant, err)
 	}
-	for _, sub := range existing {
+	for i := range existing {
+		sub := &existing[i]
 		if sub.Name != subscriptionName {
 			continue
 		}
@@ -335,15 +355,6 @@ type StorefrontClient struct {
 	http    *http.Client
 }
 
-// HookURL is where this storefront receives a merchant's deliveries.
-//
-// It is derived from the storefront's own address rather than configured
-// separately: a merchant's webhook goes to that merchant's storefront, and two
-// settings that must agree are one more thing to get wrong.
-func (s *StorefrontClient) HookURL(tenant string) string {
-	return s.baseURL + "/hook/" + tenant
-}
-
 // NewStorefrontClient builds the internal client.
 func NewStorefrontClient(baseURL, token string) *StorefrontClient {
 	return &StorefrontClient{
@@ -351,6 +362,15 @@ func NewStorefrontClient(baseURL, token string) *StorefrontClient {
 		token:   token,
 		http:    &http.Client{Timeout: 60 * time.Second},
 	}
+}
+
+// HookURL is where this storefront receives a merchant's deliveries.
+//
+// It is derived from the storefront's own address rather than configured
+// separately: a merchant's webhook goes to that merchant's storefront, and two
+// settings that must agree are one more thing to get wrong.
+func (s *StorefrontClient) HookURL(tenant string) string {
+	return s.baseURL + "/hook/" + tenant
 }
 
 // StorefrontDirectory resolves a merchant to its own storefront.
@@ -375,7 +395,7 @@ func NewStorefrontDirectory(urls map[string]string, internalToken string) *Store
 		sf, ok := byTenant[tenant]
 		if !ok {
 			return nil, fmt.Errorf(
-				"no storefront is deployed for %q: one storefront serves one merchant", tenant)
+				"%w %q: one storefront serves one merchant", errNoStorefront, tenant)
 		}
 		return sf, nil
 	}}
@@ -434,7 +454,7 @@ func (s *StorefrontClient) do(ctx context.Context, method, path string, body []b
 	if reader != nil {
 		req, err = http.NewRequestWithContext(ctx, method, s.baseURL+path, reader)
 	} else {
-		req, err = http.NewRequestWithContext(ctx, method, s.baseURL+path, nil)
+		req, err = http.NewRequestWithContext(ctx, method, s.baseURL+path, http.NoBody)
 	}
 	if err != nil {
 		return nil, err
@@ -453,7 +473,7 @@ func (s *StorefrontClient) do(ctx context.Context, method, path string, body []b
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// The response body can echo the request, which carried a token, so
 		// only the status is reported.
-		return nil, fmt.Errorf("storefront %s %s: status %d", method, path, resp.StatusCode)
+		return nil, fmt.Errorf("storefront %s %s: %w %d", method, path, errStorefrontStatus, resp.StatusCode)
 	}
 	return out.Bytes(), nil
 }

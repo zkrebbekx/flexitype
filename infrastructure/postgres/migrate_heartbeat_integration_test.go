@@ -13,6 +13,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
+// Errors that this file's tests inject.
+var (
+	errTransientRenewalFailure = errors.New("transient renewal failure")
+)
+
 // failingExecer stands in for a pool whose renewal queries fail transiently.
 // Only GetContext is implemented, because a renewal is one GetContext call;
 // the embedded nil interface panics on anything else, which would expose an
@@ -20,7 +25,7 @@ import (
 type failingExecer struct{ db.QueryExecer }
 
 func (failingExecer) GetContext(context.Context, any, string, ...any) error {
-	return errors.New("transient renewal failure")
+	return errTransientRenewalFailure
 }
 
 // TestMigrationLeaseHeartbeatIntegration covers the mid-statement heartbeat:

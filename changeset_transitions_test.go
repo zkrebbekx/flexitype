@@ -77,7 +77,7 @@ func TestChangeSetTransitionGuards(t *testing.T) {
 				So(rerr, ShouldBeNil)
 				So(rejected.State, ShouldEqual, appchangeset.StateRejected)
 
-				Convey("And a rejected set cannot be approved", func() {
+				Convey("Then a rejected set cannot be approved", func() {
 					_, aerr := svc.Interactors(ctx).ChangeSets().Approve(ctx, created.ID.String())
 					So(aerr, ShouldNotBeNil)
 				})

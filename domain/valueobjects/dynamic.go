@@ -2,8 +2,26 @@ package valueobjects
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"time"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errNoPeriodOrAmount             = errors.New("the dynamic value kind does not accept period or amount")
+	errDynamicValuesRequireTemporal = errors.New("dynamic values require a temporal data type, got")
+	errUnknownRelativePeriod        = errors.New("unknown relative period")
+	errUnknownDynamicValueKind      = errors.New("unknown dynamic value kind")
+	errDefaultValueType             = errors.New("default value type")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errDefaultMustBeStaticOr  = errors.New("default must be static or dynamic, not both")
+	errDefaultMustSetStaticOr = errors.New("default must set static or dynamic")
+	errEmptyDefault           = errors.New("empty default")
 )
 
 // DynamicKind enumerates the runtime-computed value kinds.
@@ -30,12 +48,21 @@ const (
 	PeriodWeeks   RelativePeriod = "weeks"
 )
 
-var periodDurations = map[RelativePeriod]time.Duration{
-	PeriodSeconds: time.Second,
-	PeriodMinutes: time.Minute,
-	PeriodHours:   time.Hour,
-	PeriodDays:    24 * time.Hour,
-	PeriodWeeks:   7 * 24 * time.Hour,
+// periodDuration returns the length of one unit of a relative period.
+func periodDuration(p RelativePeriod) (time.Duration, bool) {
+	switch p {
+	case PeriodSeconds:
+		return time.Second, true
+	case PeriodMinutes:
+		return time.Minute, true
+	case PeriodHours:
+		return time.Hour, true
+	case PeriodDays:
+		return 24 * time.Hour, true
+	case PeriodWeeks:
+		return 7 * 24 * time.Hour, true
+	}
+	return 0, false
 }
 
 // DynamicValue is a value computed at evaluation time rather than stored:
@@ -51,21 +78,21 @@ type DynamicValue struct {
 // attribute's data type.
 func (d DynamicValue) Validate(dt DataType) error {
 	if !dt.IsTemporal() {
-		return fmt.Errorf("dynamic values require a temporal data type, got %s", dt)
+		return xerr.New(errDynamicValuesRequireTemporal, "dynamic values require a temporal data type, got %s", dt)
 	}
 	switch d.Kind {
 	case DynamicNow, DynamicToday:
 		if d.Period != "" || d.Amount != 0 {
-			return fmt.Errorf("%s does not accept period or amount", d.Kind)
+			return xerr.New(errNoPeriodOrAmount, "%s does not accept period or amount", d.Kind)
 		}
 		return nil
 	case DynamicRelative:
-		if _, ok := periodDurations[d.Period]; !ok {
-			return fmt.Errorf("unknown relative period %q", d.Period)
+		if _, ok := periodDuration(d.Period); !ok {
+			return xerr.New(errUnknownRelativePeriod, "unknown relative period %q", d.Period)
 		}
 		return nil
 	default:
-		return fmt.Errorf("unknown dynamic value kind %q", d.Kind)
+		return xerr.New(errUnknownDynamicValueKind, "unknown dynamic value kind %q", d.Kind)
 	}
 }
 
@@ -77,13 +104,13 @@ func (d DynamicValue) Resolve(dt DataType, now time.Time) (Value, error) {
 	case DynamicNow, DynamicToday:
 		t = now
 	case DynamicRelative:
-		dur, ok := periodDurations[d.Period]
+		dur, ok := periodDuration(d.Period)
 		if !ok {
-			return Value{}, fmt.Errorf("unknown relative period %q", d.Period)
+			return Value{}, xerr.New(errUnknownRelativePeriod, "unknown relative period %q", d.Period)
 		}
 		t = now.Add(time.Duration(d.Amount) * dur)
 	default:
-		return Value{}, fmt.Errorf("unknown dynamic value kind %q", d.Kind)
+		return Value{}, xerr.New(errUnknownDynamicValueKind, "unknown dynamic value kind %q", d.Kind)
 	}
 
 	switch dt {
@@ -94,7 +121,7 @@ func (d DynamicValue) Resolve(dt DataType, now time.Time) (Value, error) {
 	case DataTypeDateTime:
 		return NewDateTimeValue(t), nil
 	default:
-		return Value{}, fmt.Errorf("dynamic values require a temporal data type, got %s", dt)
+		return Value{}, xerr.New(errDynamicValuesRequireTemporal, "dynamic values require a temporal data type, got %s", dt)
 	}
 }
 
@@ -146,16 +173,16 @@ func (d *Default) UnmarshalJSON(b []byte) error {
 func (d Default) Validate(dt DataType) error {
 	switch {
 	case d.Static != nil && d.Dynamic != nil:
-		return fmt.Errorf("default must be static or dynamic, not both")
+		return errDefaultMustBeStaticOr
 	case d.Static != nil:
 		if d.Static.DataType() != dt {
-			return fmt.Errorf("default value type %s does not match attribute type %s", d.Static.DataType(), dt)
+			return xerr.New(errDefaultValueType, "default value type %s does not match attribute type %s", d.Static.DataType(), dt)
 		}
 		return nil
 	case d.Dynamic != nil:
 		return d.Dynamic.Validate(dt)
 	default:
-		return fmt.Errorf("default must set static or dynamic")
+		return errDefaultMustSetStaticOr
 	}
 }
 
@@ -167,5 +194,5 @@ func (d Default) Resolve(dt DataType, now time.Time) (Value, error) {
 	if d.Dynamic != nil {
 		return d.Dynamic.Resolve(dt, now)
 	}
-	return Value{}, fmt.Errorf("empty default")
+	return Value{}, errEmptyDefault
 }

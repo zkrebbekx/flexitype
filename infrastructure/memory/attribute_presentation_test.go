@@ -23,7 +23,7 @@ func TestAttributePresentationGrouping(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		mk := func(typeID, name, group string, order int, help string) {
-			_, err := it.Attributes().Create(ctx, appattribute.CreateInput{
+			_, err = it.Attributes().Create(ctx, appattribute.CreateInput{
 				TypeDefinitionID: typeID, InternalName: name, DisplayName: name, DataType: "string",
 				Group: group, SortOrder: order, HelpText: help,
 			})
@@ -59,7 +59,7 @@ func TestAttributePresentationGrouping(t *testing.T) {
 				So(groups, ShouldResemble, []string{"Basics", "Pricing", "Pricing", "Pricing"})
 			})
 
-			Convey("And help text is preserved", func() {
+			Convey("Then help text is preserved", func() {
 				byName := map[string]string{}
 				for _, e := range eff {
 					byName[e.Attribute.InternalName] = e.Attribute.HelpText

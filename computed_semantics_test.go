@@ -57,7 +57,7 @@ func TestComputedDecimalIsExact(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(attrID, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: "p1",
 				TypeDefinitionID: product.ID.String(), Value: raw,
@@ -135,7 +135,7 @@ func TestFormulaEditRecomputes(t *testing.T) {
 		})
 		So(err, ShouldBeNil)
 
-		raw, _ := json.Marshal(10)
+		raw := mustJSON(10)
 		_, err = svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: price.ID.String(), EntityID: "p1",
 			TypeDefinitionID: product.ID.String(), Value: raw,
@@ -162,15 +162,12 @@ func TestFormulaEditRecomputes(t *testing.T) {
 			So(uerr, ShouldBeNil)
 
 			Convey("Then the stored value converges without another write", func() {
-				// The rebuild runs off the request goroutine, so allow for it.
-				var got int64
-				for i := 0; i < 200; i++ {
-					if got = read(); got == 30 {
-						break
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
-				So(got, ShouldEqual, 30)
+				// The rebuild runs off the request goroutine. Drain waits for
+				// it to finish.
+				drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				So(svc.Drain(drainCtx), ShouldBeNil)
+				So(read(), ShouldEqual, 30)
 			})
 		})
 	})
@@ -246,7 +243,7 @@ func TestFormulaRefusesScopedSources(t *testing.T) {
 			})
 		})
 
-		Convey("And a formula already reading the plain attribute", func() {
+		Convey("When a formula already reading the plain attribute", func() {
 			_, err := svc.Interactors(ctx).Attributes().Create(ctx, appattribute.CreateInput{
 				TypeDefinitionID: product.ID.String(), InternalName: "double",
 				DisplayName: "Double", DataType: "integer",
@@ -349,18 +346,15 @@ func TestRebuildConvergesAgainstAConcurrentWrite(t *testing.T) {
 			// asserted after the join.
 			var wg sync.WaitGroup
 			var writeErr error
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				_, writeErr = svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 					AttributeDefinitionID: qty.ID.String(), EntityID: "p1",
 					TypeDefinitionID: product.ID.String(), Value: json.RawMessage(`7`),
 				})
-			}()
-			go func() {
-				defer wg.Done()
+			})
+			wg.Go(func() {
 				_, _ = svc.RecomputeComputed(ctx, valueobjects.DefaultTenant)
-			}()
+			})
 			wg.Wait()
 			So(writeErr, ShouldBeNil)
 
@@ -675,7 +669,7 @@ func TestComputedAggregates(t *testing.T) {
 			})
 		})
 
-		Convey("And a second formula reading it bare", func() {
+		Convey("When a second formula reading it bare", func() {
 			_, berr := svc.Interactors(ctx).Attributes().Create(ctx, appattribute.CreateInput{
 				TypeDefinitionID: order.ID.String(), InternalName: "doubled",
 				DisplayName: "Doubled", DataType: "integer",

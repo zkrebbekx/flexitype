@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -59,7 +58,7 @@ func TestEntityAnchorInvariantPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(attrID, typeID, v string) error {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: "e1",
 				TypeDefinitionID: typeID, Value: raw,
@@ -164,7 +163,7 @@ func TestEntityAnchorInvariantPostgres(t *testing.T) {
 		})
 
 		Convey("When two entities of different types are written", func() {
-			raw, _ := json.Marshal("Other")
+			raw := mustJSON("Other")
 			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: name.ID.String(), EntityID: "e2",
 				TypeDefinitionID: parent.ID.String(), Value: raw,
@@ -226,7 +225,7 @@ func TestRevisionsSurviveNarrowingPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// Anchor to the parent by writing the inherited attribute with no type.
-		raw, _ := json.Marshal("Alice Smith")
+		raw := mustJSON("Alice Smith")
 		_, err = ia.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: personName.ID.String(), EntityID: "e1", Value: raw,
 		})
@@ -235,7 +234,7 @@ func TestRevisionsSurviveNarrowingPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// Narrow: name the subtype on the next write.
-		raw, _ = json.Marshal("A-1")
+		raw = mustJSON("A-1")
 		_, err = svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: badge.ID.String(), EntityID: "e1",
 			TypeDefinitionID: child.ID.String(), Value: raw,

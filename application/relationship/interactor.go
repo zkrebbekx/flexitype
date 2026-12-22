@@ -73,99 +73,56 @@ func (i *Interactor) CreateDefinition(ctx context.Context, in CreateDefinitionIn
 
 	var snap domainrelationship.DefinitionSnapshot
 	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
-		typeDefs := i.typeDefs.WithTx(tx)
-		defs := i.defs.WithTx(tx)
-
-		existing, err := defs.GetByInternalName(ctx, tenant, in.InternalName)
-		if err != nil && !domainerrors.IsNotFound(err) {
-			return fmt.Errorf("check internal name: %w", err)
-		}
-		if existing != nil {
-			return domainerrors.NewConflict("internal name already in use", "internal_name", in.InternalName)
-		}
-
-		parentType, err := typeDefs.Get(ctx, parentTypeID)
-		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, parentType.TenantID(), "type_definition", in.ParentTypeID); err != nil {
-			return err
-		}
-		childType, err := typeDefs.Get(ctx, childTypeID)
-		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, childType.TenantID(), "type_definition", in.ChildTypeID); err != nil {
-			return err
-		}
-
-		var extends *domainrelationship.Definition
-		if in.ExtendsID != "" {
-			extendsID, perr := valueobjects.ParseRelationshipDefinitionID(in.ExtendsID)
-			if perr != nil {
-				return domainerrors.NewValidation("extends: " + perr.Error())
-			}
-			if extends, err = defs.Get(ctx, extendsID); err != nil {
-				return err
-			}
-			if err := uow.EnsureTenant(ctx, extends.TenantID(), domainrelationship.DefinitionAggregateType, in.ExtendsID); err != nil {
-				return err
-			}
-		}
-
-		// The hidden companion type that carries this definition's
-		// attributes; link values anchor to it with the relationship ID as
-		// the entity.
-		attrSet, setEvents, err := domaintypedef.NewAttributeSet(
-			tenant, "rel_"+in.InternalName+"_attrs", in.DisplayName+" (link attributes)", i.now())
-		if err != nil {
-			return err
-		}
-		if err := typeDefs.Save(ctx, attrSet); err != nil {
-			return fmt.Errorf("save attribute set: %w", err)
-		}
-
-		def, defEvents, err := domainrelationship.NewDefinition(domainrelationship.NewDefinitionInput{
-			TenantID:            tenant,
-			InternalName:        in.InternalName,
-			DisplayName:         in.DisplayName,
-			Description:         in.Description,
-			Kind:                domainrelationship.Kind(in.Kind),
-			ParentType:          parentType,
-			ChildType:           childType,
-			ParentLabel:         in.ParentLabel,
-			ChildLabel:          in.ChildLabel,
-			AttributeSet:        attrSet,
-			Extends:             extends,
-			ParentVersionPolicy: domainrelationship.VersionPolicy(in.ParentVersionPolicy),
-			ChildVersionPolicy:  domainrelationship.VersionPolicy(in.ChildVersionPolicy),
-			MinChildren:         in.MinChildren,
-			MaxChildren:         in.MaxChildren,
-			MinParents:          in.MinParents,
-			MaxParents:          in.MaxParents,
-		}, i.now())
-		if err != nil {
-			return err
-		}
-		if err := defs.Save(ctx, def); err != nil {
-			return fmt.Errorf("save relationship definition: %w", err)
-		}
-
-		snap = def.Snapshot()
-		c.CollectEvents(setEvents...)
-		c.CollectEvents(defEvents...)
-		c.RecordChange(activity.Change{
-			Entity:   domainrelationship.DefinitionAggregateType,
-			EntityID: def.ID().String(),
-			Action:   activity.ActionCreated,
-			After:    snap,
-		})
-		return nil
+		var cerr error
+		snap, cerr = i.createDefinitionWithin(ctx, tx, c, tenant, parentTypeID, childTypeID, in)
+		return cerr
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &snap, nil
+}
+
+// definitionEnds is what a new relationship definition refers to.
+type definitionEnds struct {
+	parent, child *domaintypedef.TypeDefinition
+	extends       *domainrelationship.Definition
+}
+
+// loadDefinitionEnds loads the two endpoint types and the extended
+// definition, if any. Each must be in the caller's tenant.
+func loadDefinitionEnds(ctx context.Context, typeDefs domaintypedef.Repository, defs domainrelationship.DefinitionRepository, parentTypeID, childTypeID valueobjects.TypeDefinitionID, in CreateDefinitionInput) (definitionEnds, error) {
+	var ends definitionEnds
+	var err error
+	ends.parent, err = typeDefs.Get(ctx, parentTypeID)
+	if err != nil {
+		return ends, err
+	}
+	err = uow.EnsureTenant(ctx, ends.parent.TenantID(), "type_definition", in.ParentTypeID)
+	if err != nil {
+		return ends, err
+	}
+	ends.child, err = typeDefs.Get(ctx, childTypeID)
+	if err != nil {
+		return ends, err
+	}
+	err = uow.EnsureTenant(ctx, ends.child.TenantID(), "type_definition", in.ChildTypeID)
+	if err != nil {
+		return ends, err
+	}
+	if in.ExtendsID == "" {
+		return ends, nil
+	}
+	extendsID, err := valueobjects.ParseRelationshipDefinitionID(in.ExtendsID)
+	if err != nil {
+		return ends, domainerrors.NewValidation("extends: " + err.Error())
+	}
+	ends.extends, err = defs.Get(ctx, extendsID)
+	if err != nil {
+		return ends, err
+	}
+	err = uow.EnsureTenant(ctx, ends.extends.TenantID(), domainrelationship.DefinitionAggregateType, in.ExtendsID)
+	return ends, err
 }
 
 // UpdateDefinitionInput holds data for updating a relationship definition.
@@ -202,14 +159,15 @@ func (i *Interactor) UpdateDefinition(ctx context.Context, in UpdateDefinitionIn
 	}
 
 	var snap domainrelationship.DefinitionSnapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		defs := i.defs.WithTx(tx)
 
 		def, err := defs.GetForUpdate(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := uow.EnsureTenant(ctx, def.TenantID(), domainrelationship.DefinitionAggregateType, in.ID); err != nil {
+		err = uow.EnsureTenant(ctx, def.TenantID(), domainrelationship.DefinitionAggregateType, in.ID)
+		if err != nil {
 			return err
 		}
 		before := def.Snapshot()
@@ -273,56 +231,6 @@ func (i *Interactor) RestoreDefinition(ctx context.Context, rawID string) (*doma
 	return i.transitionDefinition(ctx, rawID, activity.ActionRestored)
 }
 
-func (i *Interactor) transitionDefinition(ctx context.Context, rawID string, action activity.Action) (*domainrelationship.DefinitionSnapshot, error) {
-	id, err := valueobjects.ParseRelationshipDefinitionID(rawID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-
-	var snap domainrelationship.DefinitionSnapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
-		defs := i.defs.WithTx(tx)
-
-		def, err := defs.GetForUpdate(ctx, id)
-		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, def.TenantID(), domainrelationship.DefinitionAggregateType, rawID); err != nil {
-			return err
-		}
-		before := def.Snapshot()
-
-		var evts []events.Event
-		switch action {
-		case activity.ActionArchived:
-			evts, err = def.Archive(i.now())
-		default:
-			evts, err = def.Restore(i.now())
-		}
-		if err != nil {
-			return err
-		}
-		if err := defs.Save(ctx, def); err != nil {
-			return fmt.Errorf("save relationship definition: %w", err)
-		}
-
-		snap = def.Snapshot()
-		c.CollectEvents(evts...)
-		c.RecordChange(activity.Change{
-			Entity:   domainrelationship.DefinitionAggregateType,
-			EntityID: def.ID().String(),
-			Action:   action,
-			Before:   before,
-			After:    snap,
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &snap, nil
-}
-
 // GetDefinition loads one relationship definition by ID.
 func (i *Interactor) GetDefinition(ctx context.Context, rawID string) (*domainrelationship.DefinitionSnapshot, error) {
 	id, err := valueobjects.ParseRelationshipDefinitionID(rawID)
@@ -366,25 +274,9 @@ func (i *Interactor) ListDefinitions(ctx context.Context, in DefinitionListInput
 		IncludeArchived: in.IncludeArchived,
 	}
 	if in.TypeDefinitionID != "" {
-		typeID, perr := valueobjects.ParseTypeDefinitionID(in.TypeDefinitionID)
-		if perr != nil {
-			return nil, domainerrors.NewValidation(perr.Error())
-		}
-		// Endpoints are polymorphic: a subtype participates in every
-		// relationship its ancestors do, so match the whole chain.
-		t, terr := i.typeDefs.Get(ctx, typeID)
-		if terr != nil {
-			return nil, terr
-		}
-		if terr := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", in.TypeDefinitionID); terr != nil {
-			return nil, terr
-		}
-		chain, terr := apptypedef.Chain(ctx, i.typeDefs, t)
-		if terr != nil {
-			return nil, terr
-		}
-		for _, link := range chain {
-			filter.TypeDefinitionIDs = append(filter.TypeDefinitionIDs, link.ID())
+		filter.TypeDefinitionIDs, err = i.chainIDs(ctx, in.TypeDefinitionID)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -418,7 +310,7 @@ func (i *Interactor) AttributeSets(ctx context.Context, rawID string) ([]string,
 
 	var sets []string
 	seen := make(map[string]bool)
-	for depth := 0; depth < maxInheritanceDepth; depth++ {
+	for depth := range maxInheritanceDepth {
 		def, err := i.defs.Get(ctx, id)
 		if err != nil {
 			return nil, err
@@ -527,15 +419,7 @@ func enforceCardinality(
 	}
 
 	if def.IsSymmetric() {
-		if limit := def.MaxChildren(); limit != nil {
-			if pAsParent+pAsChild >= *limit {
-				return cardinalityError("max_links", *limit, parent.String())
-			}
-			if cAsParent+cAsChild >= *limit {
-				return cardinalityError("max_links", *limit, child.String())
-			}
-		}
-		return nil
+		return symmetricCardinality(def.MaxChildren(), parent, child, pAsParent+pAsChild, cAsParent+cAsChild)
 	}
 
 	if m := def.MaxChildren(); m != nil && pAsParent >= *m {
@@ -543,6 +427,21 @@ func enforceCardinality(
 	}
 	if m := def.MaxParents(); m != nil && cAsChild >= *m {
 		return cardinalityError("max_parents", *m, child.String())
+	}
+	return nil
+}
+
+// symmetricCardinality checks a symmetric link against its max_links bound.
+// A symmetric link counts on both ends, whichever side holds it.
+func symmetricCardinality(limit *int, parent, child valueobjects.EntityID, parentLinks, childLinks int) error {
+	if limit == nil {
+		return nil
+	}
+	if parentLinks >= *limit {
+		return cardinalityError("max_links", *limit, parent.String())
+	}
+	if childLinks >= *limit {
+		return cardinalityError("max_links", *limit, child.String())
 	}
 	return nil
 }
@@ -570,7 +469,7 @@ func (i *Interactor) Link(ctx context.Context, in LinkInput) (*domainrelationshi
 	}
 
 	var snap domainrelationship.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		defs := i.defs.WithTx(tx)
 		links := i.links.WithTx(tx)
 
@@ -579,7 +478,8 @@ func (i *Interactor) Link(ctx context.Context, in LinkInput) (*domainrelationshi
 		if err != nil {
 			return err
 		}
-		if err := uow.EnsureTenant(ctx, def.TenantID(), domainrelationship.DefinitionAggregateType, in.DefinitionID); err != nil {
+		err = uow.EnsureTenant(ctx, def.TenantID(), domainrelationship.DefinitionAggregateType, in.DefinitionID)
+		if err != nil {
 			return err
 		}
 
@@ -589,18 +489,8 @@ func (i *Interactor) Link(ctx context.Context, in LinkInput) (*domainrelationshi
 			parent, child = child, parent
 		}
 
-		existing, err := links.FindLive(ctx, defID, parent, child)
+		err = checkLinkAllowed(ctx, links, def, defID, parent, child)
 		if err != nil {
-			return err
-		}
-		if existing != nil {
-			return domainerrors.NewConflict("these entities are already linked under this definition",
-				"relationship_id", existing.ID().String())
-		}
-
-		// Enforce cardinality under the definition lock (which serializes
-		// concurrent links, so max can't be exceeded by a race).
-		if err := enforceCardinality(ctx, links, def, defID, parent, child); err != nil {
 			return err
 		}
 
@@ -634,6 +524,22 @@ func (i *Interactor) Link(ctx context.Context, in LinkInput) (*domainrelationshi
 	return &snap, nil
 }
 
+// checkLinkAllowed refuses a second live link between the pair and a link
+// past the definition's cardinality bounds.
+func checkLinkAllowed(ctx context.Context, links domainrelationship.Repository, def *domainrelationship.Definition, defID valueobjects.RelationshipDefinitionID, parent, child valueobjects.EntityID) error {
+	existing, err := links.FindLive(ctx, defID, parent, child)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		return domainerrors.NewConflict("these entities are already linked under this definition",
+			"relationship_id", existing.ID().String())
+	}
+	// Enforce cardinality under the definition lock (which serializes
+	// concurrent links, so max can't be exceeded by a race).
+	return enforceCardinality(ctx, links, def, defID, parent, child)
+}
+
 // Unlink archives a relationship.
 func (i *Interactor) Unlink(ctx context.Context, rawID string) (*domainrelationship.Snapshot, error) {
 	id, err := valueobjects.ParseRelationshipID(rawID)
@@ -642,14 +548,15 @@ func (i *Interactor) Unlink(ctx context.Context, rawID string) (*domainrelations
 	}
 
 	var snap domainrelationship.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		links := i.links.WithTx(tx)
 
 		rel, err := links.GetForUpdate(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := uow.EnsureTenant(ctx, rel.TenantID(), domainrelationship.AggregateType, rawID); err != nil {
+		err = uow.EnsureTenant(ctx, rel.TenantID(), domainrelationship.AggregateType, rawID)
+		if err != nil {
 			return err
 		}
 		before := rel.Snapshot()
@@ -853,4 +760,151 @@ func (i *Interactor) List(ctx context.Context, in ListInput) (*ListOutput, error
 		out.Items = append(out.Items, rel.Snapshot())
 	}
 	return out, nil
+}
+
+// chainIDs is the ids of a type and its ancestors. Endpoints are
+// polymorphic: a subtype participates in every relationship its ancestors
+// do, so a filter by type matches the whole chain.
+func (i *Interactor) chainIDs(ctx context.Context, rawTypeID string) ([]valueobjects.TypeDefinitionID, error) {
+	typeID, err := valueobjects.ParseTypeDefinitionID(rawTypeID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	t, err := i.typeDefs.Get(ctx, typeID)
+	if err != nil {
+		return nil, err
+	}
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID)
+	if err != nil {
+		return nil, err
+	}
+	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]valueobjects.TypeDefinitionID, 0, len(chain))
+	for _, link := range chain {
+		ids = append(ids, link.ID())
+	}
+	return ids, nil
+}
+
+// createDefinitionWithin creates a relationship definition inside the
+// caller's unit of work.
+func (i *Interactor) createDefinitionWithin(ctx context.Context, tx db.Transactor, c *uow.Collector, tenant valueobjects.TenantID, parentTypeID, childTypeID valueobjects.TypeDefinitionID, in CreateDefinitionInput) (domainrelationship.DefinitionSnapshot, error) {
+	typeDefs := i.typeDefs.WithTx(tx)
+	defs := i.defs.WithTx(tx)
+
+	existing, err := defs.GetByInternalName(ctx, tenant, in.InternalName)
+	if err != nil && !domainerrors.IsNotFound(err) {
+		return domainrelationship.DefinitionSnapshot{}, fmt.Errorf("check internal name: %w", err)
+	}
+	if existing != nil {
+		return domainrelationship.DefinitionSnapshot{}, domainerrors.NewConflict("internal name already in use", "internal_name", in.InternalName)
+	}
+	ends, err := loadDefinitionEnds(ctx, typeDefs, defs, parentTypeID, childTypeID, in)
+	if err != nil {
+		return domainrelationship.DefinitionSnapshot{}, err
+	}
+
+	// The hidden companion type that carries this definition's attributes;
+	// link values anchor to it with the relationship ID as the entity.
+	attrSet, setEvents, err := domaintypedef.NewAttributeSet(
+		tenant, "rel_"+in.InternalName+"_attrs", in.DisplayName+" (link attributes)", i.now())
+	if err != nil {
+		return domainrelationship.DefinitionSnapshot{}, err
+	}
+	err = typeDefs.Save(ctx, attrSet)
+	if err != nil {
+		return domainrelationship.DefinitionSnapshot{}, fmt.Errorf("save attribute set: %w", err)
+	}
+
+	def, defEvents, err := domainrelationship.NewDefinition(domainrelationship.NewDefinitionInput{
+		TenantID:            tenant,
+		InternalName:        in.InternalName,
+		DisplayName:         in.DisplayName,
+		Description:         in.Description,
+		Kind:                domainrelationship.Kind(in.Kind),
+		ParentType:          ends.parent,
+		ChildType:           ends.child,
+		ParentLabel:         in.ParentLabel,
+		ChildLabel:          in.ChildLabel,
+		AttributeSet:        attrSet,
+		Extends:             ends.extends,
+		ParentVersionPolicy: domainrelationship.VersionPolicy(in.ParentVersionPolicy),
+		ChildVersionPolicy:  domainrelationship.VersionPolicy(in.ChildVersionPolicy),
+		MinChildren:         in.MinChildren,
+		MaxChildren:         in.MaxChildren,
+		MinParents:          in.MinParents,
+		MaxParents:          in.MaxParents,
+	}, i.now())
+	if err != nil {
+		return domainrelationship.DefinitionSnapshot{}, err
+	}
+	err = defs.Save(ctx, def)
+	if err != nil {
+		return domainrelationship.DefinitionSnapshot{}, fmt.Errorf("save relationship definition: %w", err)
+	}
+
+	snap := def.Snapshot()
+	c.CollectEvents(setEvents...)
+	c.CollectEvents(defEvents...)
+	c.RecordChange(activity.Change{
+		Entity:   domainrelationship.DefinitionAggregateType,
+		EntityID: def.ID().String(),
+		Action:   activity.ActionCreated,
+		After:    snap,
+	})
+	return snap, nil
+}
+
+func (i *Interactor) transitionDefinition(ctx context.Context, rawID string, action activity.Action) (*domainrelationship.DefinitionSnapshot, error) {
+	id, err := valueobjects.ParseRelationshipDefinitionID(rawID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+
+	var snap domainrelationship.DefinitionSnapshot
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
+		defs := i.defs.WithTx(tx)
+
+		def, err := defs.GetForUpdate(ctx, id)
+		if err != nil {
+			return err
+		}
+		err = uow.EnsureTenant(ctx, def.TenantID(), domainrelationship.DefinitionAggregateType, rawID)
+		if err != nil {
+			return err
+		}
+		before := def.Snapshot()
+
+		var evts []events.Event
+		switch action {
+		case activity.ActionArchived:
+			evts, err = def.Archive(i.now())
+		default:
+			evts, err = def.Restore(i.now())
+		}
+		if err != nil {
+			return err
+		}
+		if err := defs.Save(ctx, def); err != nil {
+			return fmt.Errorf("save relationship definition: %w", err)
+		}
+
+		snap = def.Snapshot()
+		c.CollectEvents(evts...)
+		c.RecordChange(activity.Change{
+			Entity:   domainrelationship.DefinitionAggregateType,
+			EntityID: def.ID().String(),
+			Action:   action,
+			Before:   before,
+			After:    snap,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
 }

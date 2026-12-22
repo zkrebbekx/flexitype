@@ -3,10 +3,17 @@ package postgres
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errUnknownStoredDataType = errors.New("unknown stored data type")
 )
 
 // valueColumns is the polymorphic storage projection of a
@@ -27,15 +34,13 @@ func valueColumnName(dt valueobjects.DataType) string {
 		return "value_bool"
 	case valueobjects.DataTypeInteger:
 		return "value_int"
-	case valueobjects.DataTypeFloat:
+	case valueobjects.DataTypeFloat, valueobjects.DataTypeQuantity:
+		// Quantities compare on their base magnitude, held in value_float.
 		return "value_float"
 	case valueobjects.DataTypeDate, valueobjects.DataTypeTime, valueobjects.DataTypeDateTime:
 		return "value_time"
 	case valueobjects.DataTypeJSON, valueobjects.DataTypeMedia:
 		return "value_json"
-	case valueobjects.DataTypeQuantity:
-		// Quantities compare on their base magnitude, held in value_float.
-		return "value_float"
 	default:
 		return "value_text"
 	}
@@ -120,13 +125,16 @@ func valueFromColumns(dt valueobjects.DataType, c valueColumns) (valueobjects.Va
 	case valueobjects.DataTypeMedia:
 		return valueobjects.NewMediaValue(json.RawMessage(c.JSON))
 	case valueobjects.DataTypeQuantity:
-		var q struct{ Magnitude, Unit string }
+		var q struct {
+			Magnitude string `json:"magnitude"`
+			Unit      string `json:"unit"`
+		}
 		if err := json.Unmarshal(c.JSON, &q); err != nil {
 			return valueobjects.Value{}, fmt.Errorf("decode quantity: %w", err)
 		}
 		return valueobjects.NewQuantityValue(q.Magnitude, q.Unit, c.Float.Float64)
 	default:
-		return valueobjects.Value{}, fmt.Errorf("unknown stored data type %q", dt)
+		return valueobjects.Value{}, xerr.New(errUnknownStoredDataType, "unknown stored data type %q", dt)
 	}
 }
 

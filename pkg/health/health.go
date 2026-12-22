@@ -85,12 +85,20 @@ func (s *Service) ReadyHandler() http.HandlerFunc {
 		s.mu.RUnlock()
 
 		for i, fn := range fns {
+			// It measures elapsed time, which needs the real monotonic clock. A pinned
+			// evaluation clock would report every duration as zero.
+			// ast-grep-ignore: no-time-now-in-library
 			start := time.Now()
 			err := fn(ctx)
 			check := Check{
-				Name:        names[i],
-				Status:      StatusOK,
-				Duration:    time.Since(start),
+				Name:   names[i],
+				Status: StatusOK,
+				// It measures elapsed time, which needs the real monotonic clock. A pinned
+				// evaluation clock would report every duration as zero.
+				// ast-grep-ignore: no-time-now-in-library
+				Duration: time.Since(start),
+				// A health report states when the check ran, in real time.
+				// ast-grep-ignore: no-time-now-in-library
 				LastChecked: time.Now(),
 			}
 			if err != nil {
@@ -109,8 +117,15 @@ func (s *Service) ReadyHandler() http.HandlerFunc {
 	}
 }
 
+// writeJSON encodes v before it writes the header, so a value that cannot be
+// encoded becomes a 500 and not a success status with a broken body.
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	body, err := json.Marshal(v)
+	if err != nil {
+		code = http.StatusInternalServerError
+		body = []byte(`{"status":"down"}`)
+	}
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(body, '\n'))
 }

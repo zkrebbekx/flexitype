@@ -2,6 +2,7 @@ package shutdown
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +14,11 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/zkrebbekx/flexitype/pkg/logger"
+)
+
+// Errors that this file's tests inject.
+var (
+	errExporterUnreachable = errors.New("exporter unreachable")
 )
 
 // recorder collects the order tasks actually ran in.
@@ -151,7 +157,7 @@ func TestWaitContinuesPastFailingTasks(t *testing.T) {
 			rec.mu.Lock()
 			rec.order = append(rec.order, "flush-telemetry")
 			rec.mu.Unlock()
-			return fmt.Errorf("exporter unreachable")
+			return errExporterUnreachable
 		}})
 		h.RegisterTask(rec.task("close-database", 10))
 
@@ -268,16 +274,14 @@ func TestRegisterTaskIsConcurrencySafe(t *testing.T) {
 		h := New(Config{Timeout: 2 * time.Second})
 
 		var wg sync.WaitGroup
-		for i := 0; i < 50; i++ {
-			wg.Add(1)
-			go func(i int) {
-				defer wg.Done()
+		for i := range 50 {
+			wg.Go(func() {
 				h.RegisterTask(Task{
 					Name:     fmt.Sprintf("task-%d", i),
 					Priority: i,
 					Handler:  func(context.Context) error { return nil },
 				})
-			}(i)
+			})
 		}
 		wg.Wait()
 

@@ -71,10 +71,11 @@ func (s *matchStore) GetRule(ctx context.Context, tenant valueobjects.TenantID, 
 
 func (s *matchStore) ListRules(ctx context.Context, tenant valueobjects.TenantID, typeDefID string) ([]dedup.Rule, error) {
 	var rows []matchRuleRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT id, tenant_id, type_definition_id, attribute_definition_id, strategy, threshold, created_at
 		 FROM flexitype_match_rule WHERE tenant_id = ? AND type_definition_id = ? ORDER BY created_at`),
-		tenant.String(), typeDefID); err != nil {
+		tenant.String(), typeDefID)
+	if err != nil {
 		return nil, fmt.Errorf("list match rules: %w", err)
 	}
 	out := make([]dedup.Rule, 0, len(rows))
@@ -85,8 +86,9 @@ func (s *matchStore) ListRules(ctx context.Context, tenant valueobjects.TenantID
 }
 
 func (s *matchStore) DeleteRule(ctx context.Context, tenant valueobjects.TenantID, id ulid.ID) error {
-	if _, err := s.q.ExecContext(ctx, bind(
-		`DELETE FROM flexitype_match_rule WHERE id = ? AND tenant_id = ?`), id, tenant.String()); err != nil {
+	_, err := s.q.ExecContext(ctx, bind(
+		`DELETE FROM flexitype_match_rule WHERE id = ? AND tenant_id = ?`), id, tenant.String())
+	if err != nil {
 		return fmt.Errorf("delete match rule: %w", err)
 	}
 	// Dismissals cascade via ON DELETE CASCADE in the schema.
@@ -113,9 +115,10 @@ func (s *matchStore) ListDismissals(ctx context.Context, tenant valueobjects.Ten
 		EntityB  string  `db:"entity_b"`
 	}
 	var rows []row
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT rule_id, tenant_id, entity_a, entity_b
-		 FROM flexitype_match_dismissal WHERE rule_id = ? AND tenant_id = ?`), ruleID, tenant.String()); err != nil {
+		 FROM flexitype_match_dismissal WHERE rule_id = ? AND tenant_id = ?`), ruleID, tenant.String())
+	if err != nil {
 		return nil, fmt.Errorf("list match dismissals: %w", err)
 	}
 	out := make([]dedup.Dismissal, 0, len(rows))

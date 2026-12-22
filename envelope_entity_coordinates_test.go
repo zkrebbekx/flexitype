@@ -20,7 +20,7 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/events"
 )
 
-// runEntityCoordinates is the regression for #550.
+// entityCoordinatesScenario is the regression for #550.
 //
 // An envelope named the AGGREGATE that emitted it, which for a value event is
 // the attribute VALUE. A consumer that only wanted "entity E changed, re-read
@@ -31,10 +31,8 @@ import (
 //
 // The marketplace example is exactly that consumer, and it decoded three
 // payload types for one fact.
-func runEntityCoordinates(t *testing.T, label string, setup func(func(context.Context, events.Envelope) error) *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given a subscriber that reads the envelope only ("+label+")", t, func() {
+func entityCoordinatesScenario(setup func(func(context.Context, events.Envelope) error) *flexitype.Service) func() {
+	return func() {
 		var seen []events.Envelope
 		svc := setup(func(_ context.Context, env events.Envelope) error {
 			seen = append(seen, env)
@@ -57,7 +55,8 @@ func runEntityCoordinates(t *testing.T, label string, setup func(func(context.Co
 		// entities it must re-read.
 		routed := func() []string {
 			out := []string{}
-			for _, env := range seen {
+			for i := range seen {
+				env := &seen[i]
 				if env.EntityID == "" {
 					continue
 				}
@@ -78,7 +77,7 @@ func runEntityCoordinates(t *testing.T, label string, setup func(func(context.Co
 				So(routed(), ShouldResemble, []string{product.ID.String() + "/p-1"})
 			})
 
-			Convey("And the aggregate id is still the VALUE, which is a different thing", func() {
+			Convey("Then the aggregate id is still the VALUE, which is a different thing", func() {
 				So(seen, ShouldNotBeEmpty)
 				last := seen[len(seen)-1]
 				So(last.AggregateID, ShouldEqual, set.ID.String())
@@ -120,7 +119,8 @@ func runEntityCoordinates(t *testing.T, label string, setup func(func(context.Co
 
 			Convey("Then the envelope carries no entity: a schema change concerns none", func() {
 				So(seen, ShouldNotBeEmpty)
-				for _, env := range seen {
+				for i := range seen {
+					env := &seen[i]
 					So(env.EntityID, ShouldBeEmpty)
 					So(env.TypeDefinitionID, ShouldBeEmpty)
 				}
@@ -141,20 +141,21 @@ func runEntityCoordinates(t *testing.T, label string, setup func(func(context.Co
 
 			Convey("Then the envelope carries no entity: one pair of fields cannot name two", func() {
 				So(seen, ShouldNotBeEmpty)
-				for _, env := range seen {
+				for i := range seen {
+					env := &seen[i]
 					So(env.EntityID, ShouldBeEmpty)
 				}
 			})
 		})
-	})
+	}
 }
 
 // TestEntityCoordinates runs the scenarios against the in-memory backend,
 // where dispatch is direct.
 func TestEntityCoordinates(t *testing.T) {
-	runEntityCoordinates(t, "memory", func(h func(context.Context, events.Envelope) error) *flexitype.Service {
+	Convey("Given a subscriber that reads the envelope only (memory)", t, entityCoordinatesScenario(func(h func(context.Context, events.Envelope) error) *flexitype.Service {
 		return flexitype.NewInMemory(flexitype.WithHandlerFunc("test", h))
-	})
+	}))
 }
 
 // TestEntityCoordinatesPostgres re-runs them against Postgres WITHOUT the
@@ -163,14 +164,14 @@ func TestEntityCoordinatesPostgres(t *testing.T) {
 	pool := openTestDB(t)
 	defer func() { _ = pool.Close() }()
 
-	runEntityCoordinates(t, "postgres", func(h func(context.Context, events.Envelope) error) *flexitype.Service {
+	Convey("Given a subscriber that reads the envelope only (postgres)", t, entityCoordinatesScenario(func(h func(context.Context, events.Envelope) error) *flexitype.Service {
 		svc := flexitype.New(pool, flexitype.WithHandlerFunc("test", h))
 		if err := svc.Migrate(context.Background()); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }
 
 // TestEntityCoordinatesSurviveTheOutbox is the case that matters for a real
@@ -231,6 +232,9 @@ func TestEntityCoordinatesSurviveTheOutbox(t *testing.T) {
 						return out.Items
 					}
 				}
+				// It polls a condition: the relay runs in its own goroutine and has no
+				// completion signal.
+				// ast-grep-ignore: no-sleep-in-tests
 				time.Sleep(20 * time.Millisecond)
 			}
 			return nil
@@ -258,7 +262,7 @@ func TestEntityCoordinatesSurviveTheOutbox(t *testing.T) {
 			// A pre-000038 row has both columns NULL. It must read back as an
 			// envelope with empty coordinates rather than failing the scan,
 			// so a consumer that falls back to the payload keeps working.
-			_, uerr := pool.Exec(
+			_, uerr := pool.ExecContext(context.Background(),
 				`UPDATE flexitype_event_outbox SET type_definition_id = NULL, entity_id = NULL`)
 			So(uerr, ShouldBeNil)
 

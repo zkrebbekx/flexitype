@@ -23,12 +23,11 @@ import (
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/events"
 	"github.com/zkrebbekx/flexitype/pkg/serviceaccount"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // controlPlaneFixture opens the integration database, migrates it, and
@@ -54,7 +53,7 @@ func writeEnvelopesFor(ctx context.Context, tx db.Transactor, store outbox.Store
 	ids := make([]string, n)
 	envs := make([]events.Envelope, n)
 	now := time.Now().UTC()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		id := ulid.New().String()
 		ids[i] = id
 		envs[i] = events.Envelope{
@@ -70,9 +69,10 @@ func writeEnvelopesFor(ctx context.Context, tx db.Transactor, store outbox.Store
 			Payload:       []byte(`{}`),
 		}
 	}
-	if err := tx.InTransaction(ctx, func(t db.Transactor) error {
+	err := tx.InTransaction(ctx, func(t db.Transactor) error {
 		return store.Write(ctx, t, envs)
-	}); err != nil {
+	})
+	if err != nil {
 		panic(fmt.Sprintf("write envelopes: %v", err))
 	}
 	return ids
@@ -171,7 +171,7 @@ func TestAdminStoreTenantsIntegration(t *testing.T) {
 				So(other.Active, ShouldBeTrue)
 			})
 
-			Convey("And reactivating it restores the active flag", func() {
+			Convey("Then reactivating it restores the active flag", func() {
 				So(store.SetTenantActive(ctx, "mike", true, later.Add(time.Hour)), ShouldBeNil)
 				got, err := store.GetTenantByName(ctx, "mike")
 				So(err, ShouldBeNil)
@@ -835,19 +835,19 @@ func TestFeedStoreIntegration(t *testing.T) {
 		stampFeed(2, "other", "flexitype.entity.created")
 
 		Convey("When the tenant's feed is read from the beginning", func() {
-			events, err := feedStore.List(ctx, "default", 0, nil, 100)
+			feedEvents, err := feedStore.List(ctx, "default", 0, nil, 100)
 
 			Convey("Then only its events return in ascending feed order", func() {
 				So(err, ShouldBeNil)
-				So(events, ShouldHaveLength, 5)
-				for i := 1; i < len(events); i++ {
-					So(events[i].Seq, ShouldBeGreaterThan, events[i-1].Seq)
+				So(feedEvents, ShouldHaveLength, 5)
+				for i := 1; i < len(feedEvents); i++ {
+					So(feedEvents[i].Seq, ShouldBeGreaterThan, feedEvents[i-1].Seq)
 				}
-				for _, e := range events {
+				for _, e := range feedEvents {
 					So(e.Envelope.TenantID, ShouldEqual, "default")
 				}
-				So(events[0].Envelope.ID, ShouldEqual, created[0])
-				So(events[4].Envelope.ID, ShouldEqual, updated[1])
+				So(feedEvents[0].Envelope.ID, ShouldEqual, created[0])
+				So(feedEvents[4].Envelope.ID, ShouldEqual, updated[1])
 			})
 		})
 
@@ -865,44 +865,44 @@ func TestFeedStoreIntegration(t *testing.T) {
 		})
 
 		Convey("When the feed is filtered by event type", func() {
-			events, err := feedStore.List(ctx, "default", 0, []string{"flexitype.entity.updated"}, 100)
+			feedEvents, err := feedStore.List(ctx, "default", 0, []string{"flexitype.entity.updated"}, 100)
 
 			Convey("Then only matching types return", func() {
 				So(err, ShouldBeNil)
-				So(events, ShouldHaveLength, 2)
-				for _, e := range events {
+				So(feedEvents, ShouldHaveLength, 2)
+				for _, e := range feedEvents {
 					So(string(e.Envelope.Type), ShouldEqual, "flexitype.entity.updated")
 				}
 			})
 		})
 
 		Convey("When the feed is filtered by several event types", func() {
-			events, err := feedStore.List(ctx, "default", 0,
+			feedEvents, err := feedStore.List(ctx, "default", 0,
 				[]string{"flexitype.entity.created", "flexitype.entity.updated"}, 100)
 
 			Convey("Then the ANY() predicate matches all of them", func() {
 				So(err, ShouldBeNil)
-				So(events, ShouldHaveLength, 5)
+				So(feedEvents, ShouldHaveLength, 5)
 			})
 		})
 
 		Convey("When the feed is read with a limit", func() {
-			events, err := feedStore.List(ctx, "default", 0, nil, 2)
+			feedEvents, err := feedStore.List(ctx, "default", 0, nil, 2)
 
 			Convey("Then the page is truncated to the limit", func() {
 				So(err, ShouldBeNil)
-				So(events, ShouldHaveLength, 2)
-				So(events[0].Envelope.ID, ShouldEqual, created[0])
+				So(feedEvents, ShouldHaveLength, 2)
+				So(feedEvents[0].Envelope.ID, ShouldEqual, created[0])
 			})
 		})
 
 		Convey("When the envelope payload is read back", func() {
-			events, err := feedStore.List(ctx, "default", 0, nil, 1)
+			feedEvents, err := feedStore.List(ctx, "default", 0, nil, 1)
 
 			Convey("Then the jsonb payload round-trips as raw JSON with its metadata", func() {
 				So(err, ShouldBeNil)
-				So(events, ShouldHaveLength, 1)
-				e := events[0].Envelope
+				So(feedEvents, ShouldHaveLength, 1)
+				e := feedEvents[0].Envelope
 				So(string(e.Payload), ShouldEqual, `{}`)
 				So(e.AggregateType, ShouldEqual, "test")
 				So(e.Actor, ShouldEqual, "tester")
@@ -1016,7 +1016,7 @@ func TestCursorStoreIntegration(t *testing.T) {
 				So(pos, ShouldEqual, int64(12))
 			})
 
-			Convey("And a second first-commit from a racing replica is rejected", func() {
+			Convey("Then a second first-commit from a racing replica is rejected", func() {
 				// The ON CONFLICT guard only updates while position = 0, so
 				// a replica that also believes it is first must lose.
 				conflict := cursors.Commit(ctx, "default", "reporting", 99, 0, now)
@@ -1027,14 +1027,14 @@ func TestCursorStoreIntegration(t *testing.T) {
 				So(pos, ShouldEqual, int64(12))
 			})
 
-			Convey("And advancing it with the correct expected position succeeds", func() {
+			Convey("Then advancing it with the correct expected position succeeds", func() {
 				So(cursors.Commit(ctx, "default", "reporting", 40, 12, now), ShouldBeNil)
 				pos, getErr := cursors.Get(ctx, "default", "reporting")
 				So(getErr, ShouldBeNil)
 				So(pos, ShouldEqual, int64(40))
 			})
 
-			Convey("And advancing it with a stale expected position conflicts", func() {
+			Convey("Then advancing it with a stale expected position conflicts", func() {
 				err := cursors.Commit(ctx, "default", "reporting", 40, 7, now)
 				So(errors.Is(err, feed.ErrCursorConflict), ShouldBeTrue)
 
@@ -1235,7 +1235,7 @@ func TestRolesIntegration(t *testing.T) {
 			})
 		})
 
-		Convey("And an account holding both roles with one override of its own", func() {
+		Convey("When an account holding both roles with one override of its own", func() {
 			acct := admin.ServiceAccount{
 				ID: ulid.New(), TenantID: "acme", Name: "analyst",
 				Scopes: []serviceaccount.Scope{"values:read"},
@@ -1305,7 +1305,7 @@ func TestRolesIntegration(t *testing.T) {
 			})
 		})
 
-		Convey("And an account naming a role that belongs to another tenant", func() {
+		Convey("When an account naming a role that belongs to another tenant", func() {
 			acct := admin.ServiceAccount{
 				ID: ulid.New(), TenantID: "acme", Name: "borrower",
 				Roles: []string{"reader"}, Active: true,
@@ -1378,7 +1378,7 @@ func TestRolePermissionsDecodeFailure(t *testing.T) {
 			})
 		})
 
-		Convey("And an account holding that role", func() {
+		Convey("When an account holding that role", func() {
 			acct := admin.ServiceAccount{
 				ID: ulid.New(), TenantID: "acme", Name: "holder",
 				Roles: []string{"broken"}, Active: true, CreatedAt: now, UpdatedAt: now,
@@ -1631,12 +1631,6 @@ type countingQueryExecer struct {
 	roleQueries int
 }
 
-func (c *countingQueryExecer) count(query string) {
-	if strings.Contains(query, "flexitype_role") {
-		c.roleQueries++
-	}
-}
-
 func (c *countingQueryExecer) GetContext(ctx context.Context, dest any, query string, args ...any) error {
 	c.count(query)
 	return c.inner.GetContext(ctx, dest, query, args...)
@@ -1660,4 +1654,10 @@ func (c *countingQueryExecer) QueryContext(ctx context.Context, query string, ar
 func (c *countingQueryExecer) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	c.count(query)
 	return c.inner.QueryRowContext(ctx, query, args...)
+}
+
+func (c *countingQueryExecer) count(query string) {
+	if strings.Contains(query, "flexitype_role") {
+		c.roleQueries++
+	}
 }

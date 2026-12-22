@@ -59,7 +59,7 @@ func TestDependencyContextValues(t *testing.T) {
 		})
 		So(err, ShouldBeNil)
 
-		raw, _ := json.Marshal("first order")
+		raw := mustJSON("first order")
 		_, err = svc.Interactors(base).Values().Set(base, appvalue.SetInput{
 			AttributeDefinitionID: note, EntityID: "o1",
 			TypeDefinitionID: order.ID.String(), Value: raw,
@@ -218,7 +218,7 @@ func TestContextConditionsBindOnTheWritePath(t *testing.T) {
 		})
 
 		Convey("When a disallowed value is written with the same context", func() {
-			raw, _ := json.Marshal("phone")
+			raw := mustJSON("phone")
 			_, werr := svc.Interactors(locked).Values().Set(locked, appvalue.SetInput{
 				AttributeDefinitionID: channel, EntityID: "o1",
 				TypeDefinitionID: order.ID.String(), Value: raw,
@@ -230,7 +230,7 @@ func TestContextConditionsBindOnTheWritePath(t *testing.T) {
 		})
 
 		Convey("When an allowed value is written with that context", func() {
-			raw, _ := json.Marshal("web")
+			raw := mustJSON("web")
 			_, werr := svc.Interactors(locked).Values().Set(locked, appvalue.SetInput{
 				AttributeDefinitionID: channel, EntityID: "o2",
 				TypeDefinitionID: order.ID.String(), Value: raw,
@@ -242,7 +242,7 @@ func TestContextConditionsBindOnTheWritePath(t *testing.T) {
 		})
 
 		Convey("When the same value is written WITHOUT the context", func() {
-			raw, _ := json.Marshal("phone")
+			raw := mustJSON("phone")
 			_, werr := svc.Interactors(base).Values().Set(base, appvalue.SetInput{
 				AttributeDefinitionID: channel, EntityID: "o3",
 				TypeDefinitionID: order.ID.String(), Value: raw,
@@ -289,7 +289,7 @@ func TestCompletenessUsesContextValues(t *testing.T) {
 		})
 		So(err, ShouldBeNil)
 
-		raw, _ := json.Marshal("first order")
+		raw := mustJSON("first order")
 		_, err = svc.Interactors(base).Values().Set(base, appvalue.SetInput{
 			AttributeDefinitionID: note, EntityID: "o1",
 			TypeDefinitionID: order.ID.String(), Value: raw,

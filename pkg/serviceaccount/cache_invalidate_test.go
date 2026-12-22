@@ -10,6 +10,11 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 )
 
+// Errors that this file's tests inject.
+var (
+	errBadSecret = errors.New("bad secret")
+)
+
 // staticAuth resolves any token whose secret matches, to a fixed account.
 type staticAuth struct {
 	accountID string
@@ -24,7 +29,7 @@ func (s *staticAuth) Authenticate(token string) (Account, error) {
 		return Account{}, err
 	}
 	if secret != s.secret {
-		return Account{}, errors.New("bad secret")
+		return Account{}, errBadSecret
 	}
 	return Account{ID: id, TenantID: "acme"}, nil
 }
@@ -40,7 +45,7 @@ func (s *staticAuth) Authenticate(token string) (Account, error) {
 func TestCacheInvalidate(t *testing.T) {
 	Convey("Given a cached authentication for an account", t, func() {
 		inner := &staticAuth{accountID: "acct", secret: "s1"}
-		c := NewCachingAuthenticator(inner, 30*time.Second).(*cachingAuthenticator)
+		c := as[*cachingAuthenticator](NewCachingAuthenticator(inner, 30*time.Second))
 		token := MintToken("acct", "s1")
 
 		_, err := c.AuthenticateCtx(context.Background(), token)
@@ -137,11 +142,11 @@ func TestCacheInvalidate(t *testing.T) {
 func TestCacheEvictsExpiredEntriesWhenLarge(t *testing.T) {
 	Convey("Given a cache holding more than 1024 expired entries", t, func() {
 		inner := &staticAuth{secret: "s1"}
-		c := NewCachingAuthenticator(inner, time.Minute).(*cachingAuthenticator)
+		c := as[*cachingAuthenticator](NewCachingAuthenticator(inner, time.Minute))
 
 		clock := time.Now()
 		c.now = func() time.Time { return clock }
-		for i := 0; i < 1100; i++ {
+		for i := range 1100 {
 			_, err := c.AuthenticateCtx(context.Background(),
 				MintToken("acct"+strconv.Itoa(i), "s1"))
 			So(err, ShouldBeNil)
@@ -187,7 +192,7 @@ func TestCacheInvalidateTenant(t *testing.T) {
 		inner := &tenantAuth{secret: "s1", tenantOf: map[string]string{
 			"acme-a": "acme", "acme-b": "acme", "other-a": "other",
 		}}
-		c := NewCachingAuthenticator(inner, 30*time.Second).(*cachingAuthenticator)
+		c := as[*cachingAuthenticator](NewCachingAuthenticator(inner, 30*time.Second))
 
 		tokens := map[string]string{}
 		for id := range inner.tenantOf {
@@ -257,7 +262,7 @@ func (t *tenantAuth) Authenticate(token string) (Account, error) {
 		return Account{}, err
 	}
 	if secret != t.secret {
-		return Account{}, errors.New("bad secret")
+		return Account{}, errBadSecret
 	}
 	return Account{ID: id, TenantID: t.tenantOf[id]}, nil
 }

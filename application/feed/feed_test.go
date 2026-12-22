@@ -3,6 +3,7 @@ package feed
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,13 @@ import (
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/events"
+)
+
+// Errors that this file's tests inject.
+var (
+	errFloorUnavailable = errors.New("floor unavailable")
+	errLogUnavailable   = errors.New("log unavailable")
+	errPruneFailed      = errors.New("prune failed")
 )
 
 // fakeFeedStore serves a fixed ordered log.
@@ -26,7 +34,8 @@ type fakeFeedStore struct {
 
 func (s *fakeFeedStore) List(_ context.Context, _ valueobjects.TenantID, after int64, types []string, limit int) ([]Event, error) {
 	var out []Event
-	for _, ev := range s.events {
+	for i := range s.events {
+		ev := &s.events[i]
 		if ev.Seq <= after {
 			continue
 		}
@@ -42,7 +51,7 @@ func (s *fakeFeedStore) List(_ context.Context, _ valueobjects.TenantID, after i
 				continue
 			}
 		}
-		out = append(out, ev)
+		out = append(out, *ev)
 		if len(out) == limit {
 			break
 		}
@@ -82,10 +91,6 @@ type fakeCursorStore struct {
 	positions map[string]int64
 }
 
-func (s *fakeCursorStore) key(tenant valueobjects.TenantID, consumer string) string {
-	return tenant.String() + "/" + consumer
-}
-
 func (s *fakeCursorStore) Get(_ context.Context, tenant valueobjects.TenantID, consumer string) (int64, error) {
 	return s.positions[s.key(tenant, consumer)], nil
 }
@@ -99,11 +104,15 @@ func (s *fakeCursorStore) Commit(_ context.Context, tenant valueobjects.TenantID
 	return nil
 }
 
+func (s *fakeCursorStore) key(tenant valueobjects.TenantID, consumer string) string {
+	return tenant.String() + "/" + consumer
+}
+
 func feedEvent(seq int64, eventType string) Event {
 	return Event{
 		Seq: seq,
 		Envelope: events.Envelope{
-			ID:   "env-" + string(rune('a'+seq)),
+			ID:   "env-" + strconv.FormatInt(seq, 10),
 			Type: events.Type(eventType),
 		},
 	}
@@ -341,7 +350,7 @@ func TestFeedListStoreErrors(t *testing.T) {
 		ctx := context.Background()
 
 		Convey("When the retention floor cannot be read", func() {
-			store.floorErr = errors.New("floor unavailable")
+			store.floorErr = errFloorUnavailable
 			out, err := i.List(ctx, ListInput{After: 9})
 
 			Convey("Then the store error surfaces unwrapped and no page is returned", func() {
@@ -351,7 +360,7 @@ func TestFeedListStoreErrors(t *testing.T) {
 		})
 
 		Convey("When the event page cannot be read", func() {
-			store.listErr = errors.New("log unavailable")
+			store.listErr = errLogUnavailable
 			out, err := i.List(ctx, ListInput{})
 
 			Convey("Then the store error surfaces and no page is returned", func() {
@@ -424,7 +433,7 @@ func TestPruner(t *testing.T) {
 		})
 
 		Convey("When Run ticks repeatedly and the store keeps failing", func() {
-			store.err = errors.New("prune failed")
+			store.err = errPruneFailed
 			p.interval = time.Millisecond
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
@@ -450,7 +459,7 @@ func TestPruner(t *testing.T) {
 		})
 
 		Convey("When the pruner has no error observer and the store fails", func() {
-			store.err = errors.New("prune failed")
+			store.err = errPruneFailed
 			silent := NewPruner(store, time.Hour, nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()

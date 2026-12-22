@@ -40,6 +40,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/zkrebbekx/flexitype/client/internal/xerr"
 )
 
 // defaultTimeout bounds a single API request when the caller supplies no
@@ -90,7 +92,7 @@ func WithUserAgent(ua string) Option {
 // automatically.
 func New(baseURL string, opts ...Option) (*Client, error) {
 	if baseURL == "" {
-		return nil, fmt.Errorf("flexitype client: base URL is required")
+		return nil, xerr.New(ErrInvalidBaseURL, "flexitype client: base URL is required")
 	}
 	// url.Parse alone accepts almost anything: it reads "localhost:8080" as
 	// the scheme "localhost" with opaque "8080", so the most natural thing to
@@ -102,12 +104,12 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 		return nil, fmt.Errorf("flexitype client: invalid base URL %q: %w", baseURL, err)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return nil, fmt.Errorf(
+		return nil, xerr.New(ErrInvalidBaseURL,
 			"flexitype client: base URL must include a scheme, e.g. http://%s (got %q)",
 			baseURL, baseURL)
 	}
 	if parsed.Host == "" {
-		return nil, fmt.Errorf("flexitype client: base URL must include a host (got %q)", baseURL)
+		return nil, xerr.New(ErrInvalidBaseURL, "flexitype client: base URL must include a host (got %q)", baseURL)
 	}
 	base := strings.TrimRight(baseURL, "/")
 	if !strings.HasSuffix(base, "/api/v1") {
@@ -206,9 +208,7 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 	}
 	var res struct {
 		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
+		Errors []graphQLError  `json:"errors"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/graphql", nil, body, &res); err != nil {
 		return err
@@ -256,7 +256,10 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if err != nil {
 			return fmt.Errorf("flexitype client: build request: %w", err)
 		}
-		c.setHeaders(req, body != nil)
+		c.setHeaders(req)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 
 		resp, err := c.http.Do(req)
 		if err != nil {
@@ -311,30 +314,28 @@ func (c *Client) attempt(ctx context.Context, method string, fn func() error) er
 
 // doRaw performs a GET returning the raw body and its content type — for
 // endpoints that stream bytes (CSV export, media download).
-func (c *Client) doRaw(ctx context.Context, path string, query url.Values) ([]byte, string, error) {
+func (c *Client) doRaw(ctx context.Context, path string, query url.Values) (body []byte, contentType string, err error) {
 	u := c.base + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	var body []byte
-	var contentType string
-	err := c.attempt(ctx, http.MethodGet, func() error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return fmt.Errorf("flexitype client: build request: %w", err)
+	err = c.attempt(ctx, http.MethodGet, func() error {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+		if rerr != nil {
+			return fmt.Errorf("flexitype client: build request: %w", rerr)
 		}
-		c.setHeaders(req, false)
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return fmt.Errorf("flexitype client: GET %s: %w", path, err)
+		c.setHeaders(req)
+		resp, rerr := c.http.Do(req)
+		if rerr != nil {
+			return fmt.Errorf("flexitype client: GET %s: %w", path, rerr)
 		}
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return decodeError(resp)
 		}
-		body, err = io.ReadAll(resp.Body)
-		if err != nil {
-			return fmt.Errorf("flexitype client: read response: %w", err)
+		body, rerr = io.ReadAll(resp.Body)
+		if rerr != nil {
+			return fmt.Errorf("flexitype client: read response: %w", rerr)
 		}
 		contentType = resp.Header.Get("Content-Type")
 		return nil
@@ -362,11 +363,13 @@ func (c *Client) doMultipart(ctx context.Context, path string, fields map[string
 	if err != nil {
 		return fmt.Errorf("flexitype client: build upload: %w", err)
 	}
-	if _, err := io.Copy(part, file); err != nil {
+	_, err = io.Copy(part, file)
+	if err != nil {
 		return fmt.Errorf("flexitype client: build upload: %w", err)
 	}
 	contentType := mw.FormDataContentType()
-	if err := mw.Close(); err != nil {
+	err = mw.Close()
+	if err != nil {
 		return fmt.Errorf("flexitype client: build upload: %w", err)
 	}
 
@@ -375,7 +378,7 @@ func (c *Client) doMultipart(ctx context.Context, path string, fields map[string
 		return fmt.Errorf("flexitype client: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", contentType)
-	c.setHeaders(req, false)
+	c.setHeaders(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("flexitype client: POST %s: %w", path, err)
@@ -391,10 +394,7 @@ func (c *Client) doMultipart(ctx context.Context, path string, fields map[string
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-func (c *Client) setHeaders(req *http.Request, hasBody bool) {
-	if hasBody {
-		req.Header.Set("Content-Type", "application/json")
-	}
+func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/json")
 	if c.userAgent != "" {
 		req.Header.Set("User-Agent", c.userAgent)
@@ -402,4 +402,9 @@ func (c *Client) setHeaders(req *http.Request, hasBody bool) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+}
+
+// graphQLError is one entry of a GraphQL response's errors list.
+type graphQLError struct {
+	Message string `json:"message"`
 }

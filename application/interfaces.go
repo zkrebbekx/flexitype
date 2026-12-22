@@ -8,8 +8,6 @@ import (
 	"context"
 	"encoding/json"
 
-	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
-
 	"github.com/zkrebbekx/flexitype/application/activity"
 	"github.com/zkrebbekx/flexitype/application/appctx"
 	appattribute "github.com/zkrebbekx/flexitype/application/attribute"
@@ -30,6 +28,7 @@ import (
 	"github.com/zkrebbekx/flexitype/application/uow"
 	appvalue "github.com/zkrebbekx/flexitype/application/value"
 	appwebhook "github.com/zkrebbekx/flexitype/application/webhook"
+	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
@@ -66,6 +65,8 @@ func WithInteractors(ctx context.Context, i *Interactors) context.Context {
 func FromContext(ctx context.Context) *Interactors {
 	i, ok := ctx.Value(interactorsKey{}).(*Interactors)
 	if !ok {
+		// A missing middleware is a wiring defect, documented on FromContext.
+		// ast-grep-ignore: no-panic-in-library
 		panic("application: no interactors on context; is the middleware installed?")
 	}
 	return i
@@ -236,7 +237,8 @@ func (a *ActivityInteractor) redact(ctx context.Context, items []activity.Entry)
 		return items, nil
 	}
 	var ids []valueobjects.AttributeDefinitionID
-	for _, e := range items {
+	for i := range items {
+		e := &items[i]
 		for _, raw := range []json.RawMessage{e.Before, e.After} {
 			if id, ok := fieldacl.PayloadAttribute(raw); ok {
 				ids = append(ids, id)

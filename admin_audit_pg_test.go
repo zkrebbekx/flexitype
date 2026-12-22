@@ -73,7 +73,7 @@ func TestAdminControlPlaneAuditPostgres(t *testing.T) {
 		// only asserts that op adds exactly ONE activity entry, and returns
 		// it. The log is cleared first, so the count is the assertion.
 		only := func(op func() error) auditRow {
-			_, derr := pool.Exec(`DELETE FROM flexitype_activity_log`)
+			_, derr := pool.ExecContext(context.Background(), `DELETE FROM flexitype_activity_log`)
 			So(derr, ShouldBeNil)
 			So(op(), ShouldBeNil)
 			rows := readAuditRows(t, pool)
@@ -277,7 +277,7 @@ func TestAdminControlPlaneAuditPostgres(t *testing.T) {
 		Convey("When a usecase fails, it leaves no entry behind", func() {
 			_, err := a.CreateTenant(ctx, "acme")
 			So(err, ShouldBeNil)
-			_, derr := pool.Exec(`DELETE FROM flexitype_activity_log`)
+			_, derr := pool.ExecContext(context.Background(), `DELETE FROM flexitype_activity_log`)
 			So(derr, ShouldBeNil)
 
 			_, err = a.CreateTenant(ctx, "acme") // conflict

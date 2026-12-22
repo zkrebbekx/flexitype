@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
@@ -22,6 +22,12 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/events"
 )
 
+// Errors that this file's tests inject.
+var (
+	errIndexUnavailable    = errors.New("index unavailable")
+	errDatabaseUnavailable = errors.New("database unavailable")
+)
+
 // recordingStore is a search.DocumentStore that keeps the projection in a map
 // so tests can assert the INDEX CONTENTS after a rebuild, not merely that no
 // error came back.
@@ -34,10 +40,6 @@ type recordingStore struct {
 
 func newRecordingStore() *recordingStore {
 	return &recordingStore{docs: map[string]search.EntityDocument{}, failOn: map[string]error{}}
-}
-
-func (s *recordingStore) key(tenant valueobjects.TenantID, entityID valueobjects.EntityID) string {
-	return tenant.String() + "/" + entityID.String()
 }
 
 func (s *recordingStore) Upsert(_ context.Context, doc search.EntityDocument) error {
@@ -64,6 +66,10 @@ func (s *recordingStore) PurgeTenant(_ context.Context, tenant valueobjects.Tena
 		}
 	}
 	return n, nil
+}
+
+func (s *recordingStore) key(tenant valueobjects.TenantID, entityID valueobjects.EntityID) string {
+	return tenant.String() + "/" + entityID.String()
 }
 
 // fixture seeds an in-memory backend with one type and its attributes so the
@@ -298,7 +304,7 @@ func TestIndexerHandle(t *testing.T) {
 		})
 
 		Convey("When the document store rejects the upsert", func() {
-			f.docs.failOn["sku-1"] = errors.New("index unavailable")
+			f.docs.failOn["sku-1"] = errIndexUnavailable
 			err := f.indexer.Handle(ctx, envelopeFor(domainvalue.EventSet,
 				"acme", f.typeID.String(), "sku-1"))
 
@@ -328,7 +334,7 @@ func TestIndexerRebuildIsIdempotent(t *testing.T) {
 			Convey("Then both values are collected under one key and the doc is stable", func() {
 				So(len(first.Values["tag"]), ShouldEqual, 2)
 				sorted := append([]string(nil), first.Values["tag"]...)
-				sort.Strings(sorted)
+				slices.Sort(sorted)
 				So(sorted, ShouldResemble, []string{"alpha", "beta"})
 				So(second.Values["tag"], ShouldResemble, first.Values["tag"])
 				So(second.Text, ShouldEqual, first.Text)
@@ -397,7 +403,7 @@ func TestIndexerHandleBatch(t *testing.T) {
 		})
 
 		Convey("When the store fails for one entity of the batch", func() {
-			boom := errors.New("index unavailable")
+			boom := errIndexUnavailable
 			f.docs.failOn["sku-1"] = boom
 			err := f.indexer.HandleBatch(ctx, []events.Envelope{
 				envelopeFor(domainvalue.EventSet, "acme", f.typeID.String(), "sku-1"),
@@ -428,6 +434,7 @@ func TestIndexerHandleBatch(t *testing.T) {
 
 type failingValueReader struct {
 	appctx.ValueReader
+
 	listByEntityErr error
 	listEntitiesErr error
 }
@@ -448,6 +455,7 @@ func (r failingValueReader) ListEntities(ctx context.Context, tenant valueobject
 
 type failingAttributes struct {
 	domainattribute.Repository
+
 	err error
 }
 
@@ -460,6 +468,7 @@ func (r failingAttributes) GetMany(ctx context.Context, ids []valueobjects.Attri
 
 type failingTypeDefs struct {
 	domaintypedef.Repository
+
 	err error
 }
 
@@ -477,7 +486,7 @@ func TestIndexerRepositoryFailures(t *testing.T) {
 		f.addAttr("name", valueobjects.DataTypeString)
 		f.setValue("sku-1", "name", valueobjects.NewStringValue("Wrench"))
 		ctx := context.Background()
-		boom := errors.New("database unavailable")
+		boom := errDatabaseUnavailable
 
 		Convey("When loading the entity's values fails", func() {
 			repos := func() appctx.Repositories {
@@ -577,7 +586,7 @@ func TestIndexerReindex(t *testing.T) {
 		})
 
 		Convey("When the document store fails partway through the walk", func() {
-			boom := errors.New("index unavailable")
+			boom := errIndexUnavailable
 			f.docs.failOn["sku-1"] = boom
 			f.docs.failOn["sku-2"] = boom
 			f.docs.failOn["sku-3"] = boom
@@ -597,7 +606,7 @@ func TestIndexerReindex(t *testing.T) {
 			// The reindex page limit is 200; 201 entities forces a second page
 			// driven by the keyset cursor of the previous page's last row.
 			const total = 201
-			for n := 0; n < total; n++ {
+			for n := range total {
 				g.setValue(fmt.Sprintf("sku-%04d", n), "name",
 					valueobjects.NewStringValue(fmt.Sprintf("item %d", n)))
 			}

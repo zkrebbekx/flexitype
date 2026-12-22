@@ -67,7 +67,7 @@ func TestContextConditionsAreTypedAgainstTheFact(t *testing.T) {
 				So(err, ShouldBeNil)
 			})
 
-			Convey("And the rule fires only on a fact of the declared type", func() {
+			Convey("Then the rule fires only on a fact of the declared type", func() {
 				So(err, ShouldBeNil)
 				required := func(ctx context.Context) bool {
 					eff, eerr := svc.Interactors(ctx).Dependencies().EffectiveSchema(ctx, approver, "o1")
@@ -93,12 +93,12 @@ func TestContextConditionsAreTypedAgainstTheFact(t *testing.T) {
 				So(required(mistyped), ShouldBeFalse)
 			})
 
-			Convey("And a write to the target under a mistyped fact succeeds instead of failing", func() {
+			Convey("Then a write to the target under a mistyped fact succeeds instead of failing", func() {
 				So(err, ShouldBeNil)
 				mistyped := uow.WithContextValues(admin, map[string]valueobjects.Value{
 					"order_total": valueobjects.NewStringValue("9000"),
 				})
-				raw, _ := json.Marshal("alice")
+				raw := mustJSON("alice")
 				_, serr := svc.Interactors(mistyped).Values().Set(mistyped, appvalue.SetInput{
 					AttributeDefinitionID: approver, EntityID: "o1",
 					TypeDefinitionID: order.ID.String(), Value: raw,

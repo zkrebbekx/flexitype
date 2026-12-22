@@ -1,8 +1,9 @@
 package value
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"strings"
 
 	apptypedef "github.com/zkrebbekx/flexitype/application/typedef"
@@ -50,13 +51,14 @@ func (i *Interactor) Facets(ctx context.Context, rawTypeID string, attrNames, en
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID); err != nil {
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID)
+	if err != nil {
 		return nil, err
 	}
 	tenant := t.TenantID()
 
 	// Resolve the requested attribute names to ids over the effective schema.
-	_, idByName, err := i.effectiveAttrIndex(ctx, t)
+	idByName, err := i.effectiveAttrIndex(ctx, t)
 	if err != nil {
 		return nil, err
 	}
@@ -83,18 +85,19 @@ func (i *Interactor) Facets(ctx context.Context, rawTypeID string, attrNames, en
 	}
 	ids := make([]valueobjects.EntityID, 0, len(entityIDs))
 	for _, raw := range entityIDs {
-		id, err := valueobjects.ParseEntityID(raw)
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
+		id, ierr := valueobjects.ParseEntityID(raw)
+		if ierr != nil {
+			return nil, domainerrors.NewValidation(ierr.Error())
 		}
 		ids = append(ids, id)
 	}
 	// One batched query per chunk instead of one per entity (up to 5000).
-	if err := i.forEachValueBatched(ctx, tenant, ids, func(av *domainvalue.AttributeValue) {
+	err = i.forEachValueBatched(ctx, tenant, ids, func(av *domainvalue.AttributeValue) {
 		if name, ok := wanted[av.AttributeDefinitionID()]; ok {
 			counts[name][av.Value().String()]++
 		}
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -103,11 +106,11 @@ func (i *Interactor) Facets(ctx context.Context, rawTypeID string, attrNames, en
 		for v, c := range byValue {
 			buckets = append(buckets, FacetBucket{Value: v, Count: c})
 		}
-		sort.SliceStable(buckets, func(a, b int) bool {
-			if buckets[a].Count != buckets[b].Count {
-				return buckets[a].Count > buckets[b].Count
-			}
-			return buckets[a].Value < buckets[b].Value
+		slices.SortStableFunc(buckets, func(x, y FacetBucket) int {
+			return cmp.Or(
+				cmp.Compare(y.Count, x.Count),
+				cmp.Compare(x.Value, y.Value),
+			)
 		})
 		out.Facets[name] = buckets
 	}
@@ -138,11 +141,12 @@ func (i *Interactor) GridRows(ctx context.Context, rawTypeID string, attrNames, 
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID); err != nil {
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID)
+	if err != nil {
 		return nil, err
 	}
 
-	_, idByName, err := i.effectiveAttrIndex(ctx, t)
+	idByName, err := i.effectiveAttrIndex(ctx, t)
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +162,9 @@ func (i *Interactor) GridRows(ctx context.Context, rawTypeID string, attrNames, 
 
 	ids := make([]valueobjects.EntityID, 0, len(entityIDs))
 	for _, raw := range entityIDs {
-		id, err := valueobjects.ParseEntityID(raw)
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
+		id, idErr := valueobjects.ParseEntityID(raw)
+		if idErr != nil {
+			return nil, domainerrors.NewValidation(idErr.Error())
 		}
 		ids = append(ids, id)
 	}
@@ -205,10 +209,7 @@ func (i *Interactor) GridRows(ctx context.Context, rawTypeID string, attrNames, 
 func (i *Interactor) forEachValueBatched(ctx context.Context, tenant valueobjects.TenantID, ids []valueobjects.EntityID, fn func(*domainvalue.AttributeValue)) error {
 	const chunk = 500
 	for start := 0; start < len(ids); start += chunk {
-		end := start + chunk
-		if end > len(ids) {
-			end = len(ids)
-		}
+		end := min(start+chunk, len(ids))
 		vals, err := i.reads.ListByEntities(ctx, tenant, ids[start:end])
 		if err != nil {
 			return err
@@ -238,15 +239,14 @@ func (i *Interactor) dropUnreadable(ctx context.Context, idByName map[string]val
 	}
 }
 
-// effectiveAttrIndex maps an entity type's effective attributes both ways
-// (id↔internal name) across its inheritance chain.
-func (i *Interactor) effectiveAttrIndex(ctx context.Context, t *domaintypedef.TypeDefinition) (map[valueobjects.AttributeDefinitionID]string, map[string]valueobjects.AttributeDefinitionID, error) {
+// effectiveAttrIndex maps the internal name of each of an entity type's
+// effective attributes to its id, across the type's inheritance chain.
+func (i *Interactor) effectiveAttrIndex(ctx context.Context, t *domaintypedef.TypeDefinition) (idByName map[string]valueobjects.AttributeDefinitionID, err error) {
 	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	nameByID := map[valueobjects.AttributeDefinitionID]string{}
-	idByName := map[string]valueobjects.AttributeDefinitionID{}
+	idByName = map[string]valueobjects.AttributeDefinitionID{}
 	for _, link := range chain {
 		// ListAllForType rather than a fixed page: this was the seventh call
 		// site, left on a 500-row page while six were converted — and the cap
@@ -254,7 +254,7 @@ func (i *Interactor) effectiveAttrIndex(ctx context.Context, t *domaintypedef.Ty
 		// in which this one truncated a type's schema silently.
 		attrs, err := domainattribute.ListAllForType(ctx, i.attrs, link.ID())
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		for _, a := range attrs {
 			s := a.Snapshot()
@@ -262,8 +262,7 @@ func (i *Interactor) effectiveAttrIndex(ctx context.Context, t *domaintypedef.Ty
 				continue
 			}
 			idByName[s.InternalName] = s.ID
-			nameByID[s.ID] = s.InternalName
 		}
 	}
-	return nameByID, idByName, nil
+	return idByName, nil
 }

@@ -37,6 +37,7 @@ func (s *feedStore) List(ctx context.Context, tenant valueobjects.TenantID, afte
 
 	var rows []struct {
 		outboxRow
+
 		FeedSeq int64 `db:"feed_seq"`
 	}
 	if err := s.q.SelectContext(ctx, &rows, bind(query), args...); err != nil {
@@ -44,7 +45,8 @@ func (s *feedStore) List(ctx context.Context, tenant valueobjects.TenantID, afte
 	}
 
 	out := make([]feed.Event, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, feed.Event{Seq: r.FeedSeq, Envelope: envelopeFrom(r.outboxRow)})
 	}
 	return out, nil
@@ -52,9 +54,10 @@ func (s *feedStore) List(ctx context.Context, tenant valueobjects.TenantID, afte
 
 func (s *feedStore) Floor(ctx context.Context, tenant valueobjects.TenantID) (int64, error) {
 	var floor int64
-	if err := s.q.GetContext(ctx, &floor, bind(
+	err := s.q.GetContext(ctx, &floor, bind(
 		`SELECT COALESCE(min(feed_seq), 0) FROM flexitype_event_outbox
-		 WHERE tenant_id = ? AND feed_seq IS NOT NULL`), tenant.String()); err != nil {
+		 WHERE tenant_id = ? AND feed_seq IS NOT NULL`), tenant.String())
+	if err != nil {
 		return 0, fmt.Errorf("feed floor: %w", err)
 	}
 	return floor, nil
@@ -97,7 +100,7 @@ func (s *feedStore) Prune(ctx context.Context, cutoff time.Time) (int, error) {
 		}
 		// Give other writers a turn between batches, and stop promptly when
 		// the process is shutting down.
-		if err := ctx.Err(); err != nil {
+		if done(ctx) {
 			return total, nil
 		}
 	}
@@ -136,7 +139,7 @@ func (s *feedStore) PruneParked(ctx context.Context, cutoff time.Time) (int, err
 		if int(n) < pruneBatch {
 			return total, nil
 		}
-		if err := ctx.Err(); err != nil {
+		if done(ctx) {
 			return total, nil
 		}
 	}
@@ -241,7 +244,7 @@ func (s *feedStore) DeadLetterStranded(ctx context.Context, cutoff time.Time) (i
 		if int(n) < pruneBatch {
 			return total, nil
 		}
-		if err := ctx.Err(); err != nil {
+		if done(ctx) {
 			return total, nil
 		}
 	}
@@ -265,8 +268,19 @@ func (s *feedStore) PruneDeadLetters(ctx context.Context, cutoff time.Time) (int
 		if int(n) < pruneBatch {
 			return total, nil
 		}
-		if err := ctx.Err(); err != nil {
+		if done(ctx) {
 			return total, nil
 		}
+	}
+}
+
+// done reports whether ctx is cancelled. A batch loop checks it between
+// batches and stops with the work done so far, which is not an error.
+func done(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	default:
+		return false
 	}
 }

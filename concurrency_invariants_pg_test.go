@@ -2,7 +2,7 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +18,6 @@ import (
 	appvalue "github.com/zkrebbekx/flexitype/application/value"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
-
 	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
@@ -55,7 +54,7 @@ func TestConcurrencyInvariantsPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		Convey("When many writers set the same value on different entities at once", func() {
-			raw, _ := json.Marshal("SHARED-001")
+			raw := mustJSON("SHARED-001")
 			errs := runConcurrently(concurrentWriters, func(i int) error {
 				_, err := svc.Interactors(admin).Values().Set(admin, appvalue.SetInput{
 					AttributeDefinitionID: sku.ID.String(),
@@ -149,7 +148,7 @@ func TestConcurrencyInvariantsPostgres(t *testing.T) {
 			DataType: "string",
 		})
 		So(err, ShouldBeNil)
-		raw, _ := json.Marshal("Alpha")
+		raw := mustJSON("Alpha")
 		_, err = ia.Values().Set(admin, appvalue.SetInput{
 			AttributeDefinitionID: name.ID.String(), EntityID: "e1",
 			TypeDefinitionID: product.ID.String(), Value: raw,
@@ -221,7 +220,7 @@ func TestEntitySummaryDeadlockPostgres(t *testing.T) {
 			batch := func(order []string, attr string) error {
 				items := make([]appvalue.SetInput, 0, len(order))
 				for _, e := range order {
-					raw, _ := json.Marshal("v-" + e)
+					raw := mustJSON("v-" + e)
 					items = append(items, appvalue.SetInput{
 						AttributeDefinitionID: attr,
 						EntityID:              e,
@@ -235,12 +234,10 @@ func TestEntitySummaryDeadlockPostgres(t *testing.T) {
 
 			var wg sync.WaitGroup
 			errs := make([]error, 2)
-			wg.Add(2)
-			go func() { defer wg.Done(); errs[0] = batch(entities, attrs[0]) }()
-			go func() {
-				defer wg.Done()
+			wg.Go(func() { errs[0] = batch(entities, attrs[0]) })
+			wg.Go(func() {
 				errs[1] = batch([]string{entities[1], entities[0]}, attrs[1])
-			}()
+			})
 			wg.Wait()
 
 			Convey("Then neither deadlocks", func() {
@@ -271,13 +268,11 @@ func runConcurrently(n int, fn func(i int) error) []error {
 	start := make(chan struct{})
 	errs := make([]error, n)
 	var wg sync.WaitGroup
-	wg.Add(n)
-	for i := 0; i < n; i++ {
-		go func(i int) {
-			defer wg.Done()
+	for i := range n {
+		wg.Go(func() {
 			<-start
 			errs[i] = fn(i)
-		}(i)
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -287,7 +282,7 @@ func runConcurrently(n int, fn func(i int) error) []error {
 // entityName gives each writer its own entity, so the only contention is the
 // invariant under test rather than the row identity.
 func entityName(i int) string {
-	return string(rune('a' + i))
+	return "e" + strconv.Itoa(i)
 }
 
 // TestChangeSetPublishDeadlockPostgres extends the entity-summary ordering
@@ -332,7 +327,7 @@ func TestChangeSetPublishDeadlockPostgres(t *testing.T) {
 				appchangeset.CreateInput{Name: "cs-" + attr})
 			So(cerr, ShouldBeNil)
 			for _, e := range order {
-				raw, _ := json.Marshal("v-" + e)
+				raw := mustJSON("v-" + e)
 				_, aerr := svc.Interactors(admin).ChangeSets().AddMutation(admin, cs.ID.String(),
 					appvalue.Mutation{
 						Kind: appvalue.MutationSet, AttributeDefinitionID: attr,
@@ -351,16 +346,15 @@ func TestChangeSetPublishDeadlockPostgres(t *testing.T) {
 			// every time. One round would be a weak assertion.
 			const rounds = 10
 			var deadlocks int
-			for round := 0; round < rounds; round++ {
+			for range rounds {
 				testdb.TruncateTablesCascade(t, pool, "flexitype_attribute_value", "flexitype_entity_summary", "flexitype_changeset")
 				forward := stage(entities, attrs[0])
 				backward := stage([]string{entities[1], entities[0]}, attrs[1])
 
 				var wg sync.WaitGroup
 				errs := make([]error, 2)
-				wg.Add(2)
-				go func() { defer wg.Done(); errs[0] = forward() }()
-				go func() { defer wg.Done(); errs[1] = backward() }()
+				wg.Go(func() { errs[0] = forward() })
+				wg.Go(func() { errs[1] = backward() })
 				wg.Wait()
 
 				for _, err := range errs {

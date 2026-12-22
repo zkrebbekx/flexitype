@@ -34,17 +34,16 @@ func kitchen(t *testing.T) http.Handler {
 }
 
 // call drives the API and decodes the response.
-func call(handler http.Handler, method, path, body string) (int, map[string]any) {
+func call(handler http.Handler, method, path, body string) (status int, decoded map[string]any) {
 	var req *http.Request
 	if body == "" {
-		req = httptest.NewRequest(method, path, nil)
+		req = httptest.NewRequestWithContext(context.Background(), method, path, http.NoBody)
 	} else {
-		req = httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))
+		req = httptest.NewRequestWithContext(context.Background(), method, path, bytes.NewReader([]byte(body)))
 		req.Header.Set("Content-Type", "application/json")
 	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	var decoded map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
 	return rec.Code, decoded
 }
@@ -173,7 +172,7 @@ func TestUnitsConvertOnTheWayIn(t *testing.T) {
 				So(costs["butter-g"], ShouldEqual, "7.5")
 			})
 
-			Convey("And the pack keeps the unit it was entered in", func() {
+			Convey("Then the pack keeps the unit it was entered in", func() {
 				for _, raw := range items {
 					item, _ := raw.(map[string]any)
 					if item["id"] == "butter-lb" {
@@ -188,7 +187,7 @@ func TestUnitsConvertOnTheWayIn(t *testing.T) {
 
 // TestPriceIsPerChannelAndNamePerLocale covers scoped and localized values.
 func TestPriceIsPerChannelAndNamePerLocale(t *testing.T) {
-	Convey("Given a dish priced for three channels and named in two locales", t, func() {
+	Convey("Given a dish priced for three channels() and named in two locales()", t, func() {
 		handler := kitchen(t)
 		seedShortcrust(handler)
 
@@ -316,13 +315,13 @@ func TestAnUnknownScopeIsRefused(t *testing.T) {
 			status, body := call(handler, http.MethodPut, "/api/dishes/shortcrust",
 				`{"price":{"dinein":"9.00"}}`)
 
-			Convey("Then it is refused, and says which channels exist", func() {
+			Convey("Then it is refused, and says which channels() exist", func() {
 				So(status, ShouldEqual, http.StatusUnprocessableEntity)
 				message, _ := body["error"].(map[string]any)["message"].(string)
 				So(message, ShouldContainSubstring, "dine_in")
 			})
 
-			Convey("And nothing was written: the batch is refused whole", func() {
+			Convey("Then nothing was written: the batch is refused whole", func() {
 				_, dish := call(handler, http.MethodGet, "/api/dishes/shortcrust", "")
 				prices, _ := dish["price"].(map[string]any)
 				So(prices["dinein"], ShouldBeNil)

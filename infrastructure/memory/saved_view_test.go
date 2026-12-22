@@ -36,13 +36,13 @@ func TestSavedViews(t *testing.T) {
 				So(got.Sort, ShouldEqual, "name")
 			})
 
-			Convey("And it appears in the list", func() {
+			Convey("Then it appears in the list", func() {
 				list, err := a.List(ctxA)
 				So(err, ShouldBeNil)
 				So(list, ShouldHaveLength, 1)
 			})
 
-			Convey("And renaming then deleting works", func() {
+			Convey("Then renaming then deleting works", func() {
 				_, err := a.Update(ctxA, v.ID.String(), appsavedview.Input{
 					Name: "Bikes", RootType: "product", Query: v.Query, Columns: v.Columns,
 				})

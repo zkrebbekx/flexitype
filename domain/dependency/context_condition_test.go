@@ -62,7 +62,7 @@ func TestMatchesAnyWithContext(t *testing.T) {
 		d, _, err := New(NewInput{
 			TenantID: valueobjects.DefaultTenant, Source: source, Target: target,
 			Conditions: []Condition{{Kind: CondEquals, Value: &want, ContextKey: "customer_tier", ContextType: valueobjects.DataTypeString}},
-			Effect:     Effect{Required: boolPtr(true)},
+			Effect:     Effect{Required: new(true)},
 		}, now)
 		So(err, ShouldBeNil)
 

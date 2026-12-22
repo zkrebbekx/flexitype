@@ -68,7 +68,7 @@ func TestCursorRejectionPropagatesFromEveryList(t *testing.T) {
 					ListByTypeDefinition(ctx, valueobjects.TypeDefinitionID{}, twoValues)
 				rejected(err)
 
-				values := postgres.NewAttributeValueRepository(pool).(application.ValueReader)
+				values := as[application.ValueReader](postgres.NewAttributeValueRepository(pool))
 				_, _, err = values.List(ctx, domainvalue.Filter{TenantID: tenant}, twoValues)
 				rejected(err)
 
@@ -119,14 +119,14 @@ func TestCursorRejectionPropagatesFromEveryList(t *testing.T) {
 				rejected(err)
 			})
 
-			Convey("And the entity listing rejects it too", func() {
-				values := postgres.NewAttributeValueRepository(pool).(application.ValueReader)
+			Convey("Then the entity listing rejects it too", func() {
+				values := as[application.ValueReader](postgres.NewAttributeValueRepository(pool))
 				_, _, err := values.ListEntities(ctx, tenant,
 					[]valueobjects.TypeDefinitionID{{}}, badTime)
 				rejected(err)
 			})
 
-			Convey("And the FQL entity query rejects it too", func() {
+			Convey("Then the FQL entity query rejects it too", func() {
 				// An empty AND compiles cleanly, so the cursor check — which
 				// runs after the tree compiles — is what this leaf reaches.
 				node := &appquery.BoundLogical{Op: fql.OpAnd}

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,8 +15,29 @@ import (
 
 	"github.com/lib/pq"
 
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// unknownLabel stands in for a lease holder or a host name that cannot be read.
+const (
+	unknownLabel = "unknown"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errMigration              = errors.New("migration")
+	errAcquireMigrationLease  = errors.New("acquire migration lease")
+	errLostMigrationLease     = errors.New("lost the migration lease")
+	errNoDownMigrationFor     = errors.New("no down migration for version")
+	errMalformedMigrationName = errors.New("malformed migration name")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errLostMigrationLeaseMidStatement  = errors.New("lost the migration lease mid-statement: another runner holds it, so the statement was cancelled rather than finishing alongside it")
+	errMigrateDownThisTransactorCannot = errors.New("migrate down: this transactor cannot pin a connection")
 )
 
 //go:embed migrations/*.sql
@@ -122,25 +143,28 @@ func migrateInOneTransaction(ctx context.Context, tx db.Transactor) error {
 			return err
 		}
 		for _, m := range pending {
-			skip, err := extensionMissing(ctx, q, m)
-			if err != nil {
-				return err
-			}
-			if skip {
-				continue
-			}
-			if m.directives.NoTransaction {
-				return fmt.Errorf("migration %s declares no-transaction but this transactor cannot pin a connection", m.name)
-			}
-			if _, err := q.ExecContext(ctx, m.body); err != nil {
-				return fmt.Errorf("apply migration %s: %w", m.name, err)
-			}
-			if err := recordMigration(ctx, q, m.version); err != nil {
+			if err := applyInCallerTransaction(ctx, q, m); err != nil {
 				return err
 			}
 		}
 		return runBackfills(ctx, q)
 	})
+}
+
+// applyInCallerTransaction applies and records one migration inside the
+// caller's transaction. A migration whose extension is missing is skipped.
+func applyInCallerTransaction(ctx context.Context, q db.QueryExecer, m migration) error {
+	skip, err := extensionMissing(ctx, q, m)
+	if err != nil || skip {
+		return err
+	}
+	if m.directives.NoTransaction {
+		return xerr.New(errMigration, "migration %s declares no-transaction but this transactor cannot pin a connection", m.name)
+	}
+	if _, err := q.ExecContext(ctx, m.body); err != nil {
+		return fmt.Errorf("apply migration %s: %w", m.name, err)
+	}
+	return recordMigration(ctx, q, m.version)
 }
 
 // ensureMigrationTables creates the runner bookkeeping tables.
@@ -152,25 +176,28 @@ func migrateInOneTransaction(ctx context.Context, tx db.Transactor) error {
 // before any lock could be taken, since this is the step that creates the
 // table the lock lives in.
 func ensureMigrationTables(ctx context.Context, q db.QueryExecer) error {
-	if err := createTableIfNotExists(ctx, q, "migrations table",
+	err := createTableIfNotExists(ctx, q, "migrations table",
 		`CREATE TABLE IF NOT EXISTS flexitype_schema_migrations (
 		   version    INTEGER PRIMARY KEY,
 		   applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-		 )`); err != nil {
+		 )`)
+	if err != nil {
 		return err
 	}
-	if err := createTableIfNotExists(ctx, q, "migration lock table",
+	err = createTableIfNotExists(ctx, q, "migration lock table",
 		`CREATE TABLE IF NOT EXISTS flexitype_schema_lock (
 		   id          INTEGER PRIMARY KEY CHECK (id = 1),
 		   holder      TEXT NOT NULL,
 		   acquired_at TIMESTAMPTZ NOT NULL,
 		   expires_at  TIMESTAMPTZ NOT NULL
-		 )`); err != nil {
+		 )`)
+	if err != nil {
 		return err
 	}
-	if _, err := q.ExecContext(ctx,
+	_, err = q.ExecContext(ctx,
 		`INSERT INTO flexitype_schema_lock (id, holder, acquired_at, expires_at)
-		 VALUES (1, '', now(), now()) ON CONFLICT (id) DO NOTHING`); err != nil {
+		 VALUES (1, '', now(), now()) ON CONFLICT (id) DO NOTHING`)
+	if err != nil {
 		return fmt.Errorf("ensure migration lock row: %w", err)
 	}
 	// Backfills are tracked separately from schema versions: a backfill is
@@ -207,11 +234,9 @@ func isConcurrentCreate(err error) bool {
 		return false
 	}
 	switch pqErr.Code {
-	case "23505": // unique_violation, on a catalogue index
-		return true
-	case "42P07": // duplicate_table
-		return true
-	case "42710": // duplicate_object, e.g. a constraint
+	case "23505", // unique_violation, on a catalogue index
+		"42P07", // duplicate_table
+		"42710": // duplicate_object, e.g. a constraint
 		return true
 	}
 	return false
@@ -309,7 +334,7 @@ func acquireMigrationLease(ctx context.Context, q db.QueryExecer) (*migrateLease
 		}
 		if l.now().After(deadline) {
 			holder, expires := l.currentHolder(ctx)
-			return nil, fmt.Errorf(
+			return nil, xerr.New(errAcquireMigrationLease,
 				"acquire migration lease: %q has held it for more than %s (expires_at %s); "+
 					"if that runner is gone, the lease frees itself at that time",
 				holder, leaseWait, expires)
@@ -326,7 +351,7 @@ func acquireMigrationLease(ctx context.Context, q db.QueryExecer) (*migrateLease
 // are one transaction over the singleton row, so two runners cannot both win.
 func (l *migrateLease) tryAcquire(ctx context.Context) (bool, error) {
 	var taken bool
-	if err := l.q.GetContext(ctx, &taken,
+	err := l.q.GetContext(ctx, &taken,
 		`WITH claim AS (
 		   UPDATE flexitype_schema_lock
 		      SET holder = $1, acquired_at = now(), expires_at = now() + $2::interval
@@ -334,7 +359,8 @@ func (l *migrateLease) tryAcquire(ctx context.Context) (bool, error) {
 		    RETURNING 1
 		 )
 		 SELECT EXISTS (SELECT 1 FROM claim)`,
-		l.holder, leaseTTL.String()); err != nil {
+		l.holder, leaseTTL.String())
+	if err != nil {
 		return false, fmt.Errorf("acquire migration lease: %w", err)
 	}
 	if taken {
@@ -366,7 +392,7 @@ func (l *migrateLease) renewNow(ctx context.Context) error {
 		return fmt.Errorf("renew migration lease: %w", err)
 	}
 	if !held {
-		return fmt.Errorf("lost the migration lease: a statement outlasted the %s lease and another runner took over", leaseTTL)
+		return xerr.New(errLostMigrationLease, "lost the migration lease: a statement outlasted the %s lease and another runner took over", leaseTTL)
 	}
 	return nil
 }
@@ -377,7 +403,7 @@ func (l *migrateLease) renewNow(ctx context.Context) error {
 // rate limit.
 func (l *migrateLease) renewOn(ctx context.Context, q db.QueryExecer) (bool, error) {
 	var held bool
-	if err := q.GetContext(ctx, &held,
+	err := q.GetContext(ctx, &held,
 		`WITH renew AS (
 		   UPDATE flexitype_schema_lock
 		      SET expires_at = now() + $2::interval
@@ -385,7 +411,8 @@ func (l *migrateLease) renewOn(ctx context.Context, q db.QueryExecer) (bool, err
 		    RETURNING 1
 		 )
 		 SELECT EXISTS (SELECT 1 FROM renew)`,
-		l.holder, leaseTTL.String()); err != nil {
+		l.holder, leaseTTL.String())
+	if err != nil {
 		return false, err
 	}
 	if held {
@@ -468,7 +495,7 @@ func (l *migrateLease) heartbeat(ctx context.Context, stop <-chan struct{}, canc
 			return fmt.Errorf("cancelled the running migration statement: no lease renewal succeeded for %s, so the lease may have expired: %w", leaseTTL, err)
 		case !held:
 			cancelStmt()
-			return fmt.Errorf("lost the migration lease mid-statement: another runner holds it, so the statement was cancelled rather than finishing alongside it")
+			return errLostMigrationLeaseMidStatement
 		}
 	}
 }
@@ -495,9 +522,10 @@ func (l *migrateLease) currentHolder(ctx context.Context) (holder, expires strin
 		Holder    string    `db:"holder"`
 		ExpiresAt time.Time `db:"expires_at"`
 	}
-	if err := l.q.GetContext(ctx, &row,
-		`SELECT holder, expires_at FROM flexitype_schema_lock WHERE id = 1`); err != nil {
-		return "unknown", "unknown"
+	err := l.q.GetContext(ctx, &row,
+		`SELECT holder, expires_at FROM flexitype_schema_lock WHERE id = 1`)
+	if err != nil {
+		return unknownLabel, unknownLabel
 	}
 	return row.Holder, row.ExpiresAt.UTC().Format(time.RFC3339)
 }
@@ -507,7 +535,7 @@ func (l *migrateLease) currentHolder(ctx context.Context) (holder, expires strin
 func leaseHolderID() string {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
-		host = "unknown"
+		host = unknownLabel
 	}
 	return host + "/" + ulid.New().String()
 }
@@ -611,13 +639,14 @@ func extensionMissing(ctx context.Context, q db.QueryExecer, m migration) (bool,
 	// what this directive exists to do. One database holding several flexitype
 	// schemas is a supported deployment, so this is reachable.
 	var installed bool
-	if err := q.GetContext(ctx, &installed,
+	err := q.GetContext(ctx, &installed,
 		`SELECT EXISTS (
 		   SELECT 1 FROM pg_extension e
 		     JOIN pg_namespace n ON n.oid = e.extnamespace
 		    WHERE e.extname = $1
 		      AND n.nspname = ANY (current_schemas(true)))`,
-		m.directives.RequiresExtension); err != nil {
+		m.directives.RequiresExtension)
+	if err != nil {
 		return false, fmt.Errorf("check extension %s for migration %s: %w",
 			m.directives.RequiresExtension, m.name, err)
 	}
@@ -642,7 +671,8 @@ func extensionMissing(ctx context.Context, q db.QueryExecer, m migration) (bool,
 // lease has been lost. Both the claim and the DDL roll back together on
 // failure, so a failed migration leaves nothing recorded.
 func applyInTransaction(ctx context.Context, q db.QueryExecer, m migration) (err error) {
-	if _, err := q.ExecContext(ctx, `BEGIN`); err != nil {
+	_, err = q.ExecContext(ctx, `BEGIN`)
+	if err != nil {
 		return fmt.Errorf("begin migration %s: %w", m.name, err)
 	}
 	defer func() {
@@ -651,13 +681,14 @@ func applyInTransaction(ctx context.Context, q db.QueryExecer, m migration) (err
 		}
 	}()
 	var claimed bool
-	if err = q.GetContext(ctx, &claimed,
+	err = q.GetContext(ctx, &claimed,
 		`WITH claim AS (
 		   INSERT INTO flexitype_schema_migrations (version) VALUES ($1)
 		   ON CONFLICT (version) DO NOTHING
 		   RETURNING 1
 		 )
-		 SELECT EXISTS (SELECT 1 FROM claim)`, m.version); err != nil {
+		 SELECT EXISTS (SELECT 1 FROM claim)`, m.version)
+	if err != nil {
 		return fmt.Errorf("claim migration %s: %w", m.name, err)
 	}
 	if !claimed {
@@ -736,14 +767,15 @@ func reapInvalidIndexes(ctx context.Context, q db.QueryExecer, m migration) erro
 	for _, match := range concurrentIndexNames.FindAllStringSubmatch(m.body, -1) {
 		name := match[1]
 		var invalid bool
-		if err := q.GetContext(ctx, &invalid,
+		err := q.GetContext(ctx, &invalid,
 			`SELECT EXISTS (
 			   SELECT 1 FROM pg_index i
 			     JOIN pg_class c ON c.oid = i.indexrelid
 			     JOIN pg_namespace n ON n.oid = c.relnamespace
 			    WHERE c.relname = $1
 			      AND n.nspname = current_schema()
-			      AND NOT i.indisvalid)`, name); err != nil {
+			      AND NOT i.indisvalid)`, name)
+		if err != nil {
 			return fmt.Errorf("check index %s for migration %s: %w", name, m.name, err)
 		}
 		if !invalid {
@@ -752,8 +784,9 @@ func reapInvalidIndexes(ctx context.Context, q db.QueryExecer, m migration) erro
 		// Quoted with %q semantics via pq.QuoteIdentifier: the name comes
 		// from the embedded migration files, but the query is built by
 		// concatenation, so it is quoted rather than trusted.
-		if _, err := q.ExecContext(ctx,
-			`DROP INDEX CONCURRENTLY IF EXISTS `+pq.QuoteIdentifier(name)); err != nil {
+		_, err = q.ExecContext(ctx,
+			`DROP INDEX CONCURRENTLY IF EXISTS `+pq.QuoteIdentifier(name))
+		if err != nil {
 			return fmt.Errorf("reap invalid index %s for migration %s: %w", name, m.name, err)
 		}
 	}
@@ -762,9 +795,10 @@ func reapInvalidIndexes(ctx context.Context, q db.QueryExecer, m migration) erro
 
 // recordMigration marks a version applied.
 func recordMigration(ctx context.Context, q db.QueryExecer, version int) error {
-	if _, err := q.ExecContext(ctx,
+	_, err := q.ExecContext(ctx,
 		`INSERT INTO flexitype_schema_migrations (version) VALUES ($1)
-		 ON CONFLICT (version) DO NOTHING`, version); err != nil {
+		 ON CONFLICT (version) DO NOTHING`, version)
+	if err != nil {
 		return fmt.Errorf("record migration %06d: %w", version, err)
 	}
 	return nil
@@ -803,8 +837,9 @@ func UnknownSchemaVersions(ctx context.Context, q db.QueryExecer) ([]int, error)
 	// exists in the schema this connection actually writes to — not whether
 	// some other schema in the database happens to have one.
 	var exists bool
-	if err := q.GetContext(ctx, &exists,
-		`SELECT to_regclass('flexitype_schema_migrations') IS NOT NULL`); err != nil {
+	err := q.GetContext(ctx, &exists,
+		`SELECT to_regclass('flexitype_schema_migrations') IS NOT NULL`)
+	if err != nil {
 		return nil, fmt.Errorf("probe migrations table: %w", err)
 	}
 	if !exists {
@@ -815,8 +850,9 @@ func UnknownSchemaVersions(ctx context.Context, q db.QueryExecer) ([]int, error)
 		return nil, err
 	}
 	var newer []int
-	if err := q.SelectContext(ctx, &newer,
-		`SELECT version FROM flexitype_schema_migrations WHERE version > $1 ORDER BY version`, known); err != nil {
+	err = q.SelectContext(ctx, &newer,
+		`SELECT version FROM flexitype_schema_migrations WHERE version > $1 ORDER BY version`, known)
+	if err != nil {
 		return nil, fmt.Errorf("read applied migrations: %w", err)
 	}
 	return newer, nil
@@ -836,7 +872,7 @@ func UnknownSchemaVersions(ctx context.Context, q db.QueryExecer) ([]int, error)
 func MigrateDown(ctx context.Context, tx db.Transactor, target int) error {
 	conn, ok := tx.(db.SessionConnector)
 	if !ok {
-		return fmt.Errorf("migrate down: this transactor cannot pin a connection")
+		return errMigrateDownThisTransactorCannot
 	}
 	return conn.WithConn(ctx, func(q db.QueryExecer) error {
 		if err := ensureMigrationTables(ctx, q); err != nil {
@@ -855,33 +891,15 @@ func MigrateDown(ctx context.Context, tx db.Transactor, target int) error {
 		defer lease.release(ctx)
 
 		var versions []int
-		if err := q.SelectContext(ctx, &versions,
+		err = q.SelectContext(ctx, &versions,
 			`SELECT version FROM flexitype_schema_migrations WHERE version > $1 ORDER BY version DESC`,
-			target); err != nil {
+			target)
+		if err != nil {
 			return fmt.Errorf("read applied migrations: %w", err)
 		}
 
 		for _, version := range versions {
-			// RENEW between reverts, the way the up path does. A down-run of
-			// many versions can outlive the lease, and a lease nobody renews
-			// expires and lets a second runner start reverting the same
-			// schema underneath this one.
-			if err := lease.renewNow(ctx); err != nil {
-				return err
-			}
-			down, err := downMigration(version)
-			if err != nil {
-				return err
-			}
-			body, err := migrationsFS.ReadFile("migrations/" + down)
-			if err != nil {
-				return fmt.Errorf("read down migration %s: %w", down, err)
-			}
-			directives, err := parseDirectives(down, string(body))
-			if err != nil {
-				return err
-			}
-			if err := revert(ctx, q, lease, down, version, string(body), directives); err != nil {
+			if err := revertVersion(ctx, q, lease, version); err != nil {
 				return err
 			}
 		}
@@ -894,46 +912,49 @@ func MigrateDown(ctx context.Context, tx db.Transactor, target int) error {
 }
 
 // revert runs one down-migration and forgets its version.
+// revertVersion reads one version's down migration and reverts it.
+func revertVersion(ctx context.Context, q db.QueryExecer, lease *migrateLease, version int) error {
+	// RENEW between reverts, the way the up path does. A down-run of many
+	// versions can outlive the lease, and a lease nobody renews expires and
+	// lets a second runner start reverting the same schema underneath this
+	// one.
+	if err := lease.renewNow(ctx); err != nil {
+		return err
+	}
+	down, err := downMigration(version)
+	if err != nil {
+		return err
+	}
+	body, err := migrationsFS.ReadFile("migrations/" + down)
+	if err != nil {
+		return fmt.Errorf("read down migration %s: %w", down, err)
+	}
+	directives, err := parseDirectives(down, string(body))
+	if err != nil {
+		return err
+	}
+	return revert(ctx, q, lease, down, version, string(body), directives)
+}
+
 func revert(ctx context.Context, q db.QueryExecer, lease *migrateLease, name string, version int, body string, d migrationDirectives) (err error) {
 	forget := func() error {
-		if _, err := q.ExecContext(ctx,
-			`DELETE FROM flexitype_schema_migrations WHERE version = $1`, version); err != nil {
-			return fmt.Errorf("record reverting %06d: %w", version, err)
+		_, ferr := q.ExecContext(ctx,
+			`DELETE FROM flexitype_schema_migrations WHERE version = $1`, version)
+		if ferr != nil {
+			return fmt.Errorf("record reverting %06d: %w", version, ferr)
 		}
 		return nil
 	}
 
 	if d.NoTransaction {
-		// A down file builds indexes too — 000040's revert rebuilds the index
-		// 000040 replaced — so the down path needs both protections the up
-		// path has, for the same reasons.
-		//
-		// Reap first: a failed CREATE INDEX CONCURRENTLY leaves an INVALID
-		// namesake that IF NOT EXISTS then skips for ever, and this file is
-		// replayed in full after an interruption.
-		if err := reapInvalidIndexes(ctx, q, migration{body: body}); err != nil {
-			return err
-		}
-		for _, stmt := range splitStatements(body) {
-			if statementIsEmpty(stmt) {
-				continue
-			}
-			// Renew between statements, and heartbeat DURING each one on the
-			// pooled executor: a concurrent build can outlive the lease, and
-			// the runner that took it over would reap the half-built index out
-			// from under this one. Setting lease.pool without routing the
-			// statements through here left that protection claimed but absent.
-			if err := lease.renew(ctx); err != nil {
-				return err
-			}
-			if err := lease.execWithHeartbeat(ctx, q, stmt); err != nil {
-				return fmt.Errorf("revert migration %s: %w", name, err)
-			}
+		if rerr := revertStatementByStatement(ctx, q, lease, name, body); rerr != nil {
+			return rerr
 		}
 		return forget()
 	}
 
-	if _, err := q.ExecContext(ctx, `BEGIN`); err != nil {
+	_, err = q.ExecContext(ctx, `BEGIN`)
+	if err != nil {
 		return fmt.Errorf("begin reverting %s: %w", name, err)
 	}
 	defer func() {
@@ -944,11 +965,46 @@ func revert(ctx context.Context, q db.QueryExecer, lease *migrateLease, name str
 	if _, err = q.ExecContext(ctx, body); err != nil {
 		return fmt.Errorf("revert migration %s: %w", name, err)
 	}
-	if err = forget(); err != nil {
+	// err is the named result that the deferred rollback reads, so this
+	// assigns it and does not declare a new one.
+	err = forget()
+	if err != nil {
 		return err
 	}
 	if _, err = q.ExecContext(ctx, `COMMIT`); err != nil {
 		return fmt.Errorf("commit reverting %s: %w", name, err)
+	}
+	return nil
+}
+
+// revertStatementByStatement runs a no-transaction down migration one
+// statement at a time.
+//
+// A down file builds indexes too — 000040's revert rebuilds the index 000040
+// replaced — so the down path needs both protections the up path has, for
+// the same reasons.
+func revertStatementByStatement(ctx context.Context, q db.QueryExecer, lease *migrateLease, name, body string) error {
+	// Reap first: a failed CREATE INDEX CONCURRENTLY leaves an INVALID
+	// namesake that IF NOT EXISTS then skips for ever, and this file is
+	// replayed in full after an interruption.
+	if err := reapInvalidIndexes(ctx, q, migration{body: body}); err != nil {
+		return err
+	}
+	for _, stmt := range splitStatements(body) {
+		if statementIsEmpty(stmt) {
+			continue
+		}
+		// Renew between statements, and heartbeat DURING each one on the
+		// pooled executor: a concurrent build can outlive the lease, and the
+		// runner that took it over would reap the half-built index out from
+		// under this one. Setting lease.pool without routing the statements
+		// through here left that protection claimed but absent.
+		if err := lease.renew(ctx); err != nil {
+			return err
+		}
+		if err := lease.execWithHeartbeat(ctx, q, stmt); err != nil {
+			return fmt.Errorf("revert migration %s: %w", name, err)
+		}
 	}
 	return nil
 }
@@ -969,7 +1025,7 @@ func downMigration(version int) (string, error) {
 			return name, nil
 		}
 	}
-	return "", fmt.Errorf("no down migration for version %d", version)
+	return "", xerr.New(errNoDownMigrationFor, "no down migration for version %d", version)
 }
 
 func listMigrations(suffix string) ([]string, error) {
@@ -983,7 +1039,7 @@ func listMigrations(suffix string) ([]string, error) {
 			names = append(names, e.Name())
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names, nil
 }
 
@@ -991,7 +1047,7 @@ func listMigrations(suffix string) ([]string, error) {
 func migrationVersion(name string) (int, error) {
 	prefix, _, ok := strings.Cut(name, "_")
 	if !ok {
-		return 0, fmt.Errorf("malformed migration name %q", name)
+		return 0, xerr.New(errMalformedMigrationName, "malformed migration name %q", name)
 	}
 	version, err := strconv.Atoi(prefix)
 	if err != nil {

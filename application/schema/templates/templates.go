@@ -5,12 +5,15 @@
 package templates
 
 import (
+	"cmp"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 
 	appschema "github.com/zkrebbekx/flexitype/application/schema"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 )
 
 //go:embed *.json
@@ -31,14 +34,31 @@ type Summary struct {
 	Description string `json:"description"`
 }
 
-var registry = mustLoad()
+// errTemplate is the kind of a malformed embedded template.
+var errTemplate = errors.New("malformed template")
+
+// registry is parsed at package init, so a malformed embedded template stops
+// the binary at boot instead of failing a later request.
+var registry = mustLoad() //nolint:gochecknoglobals // Parsed once at boot; read-only after.
 
 // mustLoad parses every embedded template at startup; a malformed template is
 // a programming error (the content is curated and in-repo), so it panics.
 func mustLoad() map[string]Template {
+	out, err := load()
+	if err != nil {
+		// The templates are embedded in the binary, so a bad one is a build
+		// defect: stop at boot rather than fail a later request.
+		// ast-grep-ignore: no-panic-in-library
+		panic(err)
+	}
+	return out
+}
+
+// load parses every embedded template.
+func load() (map[string]Template, error) {
 	entries, err := files.ReadDir(".")
 	if err != nil {
-		panic(fmt.Sprintf("templates: read embedded dir: %v", err))
+		return nil, fmt.Errorf("templates: read embedded dir: %w", err)
 	}
 	out := make(map[string]Template, len(entries))
 	for _, e := range entries {
@@ -47,21 +67,21 @@ func mustLoad() map[string]Template {
 		}
 		raw, err := files.ReadFile(e.Name())
 		if err != nil {
-			panic(fmt.Sprintf("templates: read %s: %v", e.Name(), err))
+			return nil, fmt.Errorf("templates: read %s: %w", e.Name(), err)
 		}
 		var t Template
 		if err := json.Unmarshal(raw, &t); err != nil {
-			panic(fmt.Sprintf("templates: parse %s: %v", e.Name(), err))
+			return nil, fmt.Errorf("templates: parse %s: %w", e.Name(), err)
 		}
 		if t.Name == "" || t.Bundle == nil {
-			panic(fmt.Sprintf("templates: %s missing name or bundle", e.Name()))
+			return nil, xerr.New(errTemplate, "templates: %s missing name or bundle", e.Name())
 		}
 		if _, dup := out[t.Name]; dup {
-			panic(fmt.Sprintf("templates: duplicate template name %q", t.Name))
+			return nil, xerr.New(errTemplate, "templates: duplicate template name %q", t.Name)
 		}
 		out[t.Name] = t
 	}
-	return out
+	return out, nil
 }
 
 // List returns every template's metadata, sorted by name.
@@ -70,7 +90,9 @@ func List() []Summary {
 	for _, t := range registry {
 		out = append(out, Summary{Name: t.Name, Title: t.Title, Description: t.Description})
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	slices.SortFunc(out, func(x, y Summary) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
 	return out
 }
 

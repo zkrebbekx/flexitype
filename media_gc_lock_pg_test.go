@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,7 +44,7 @@ func TestMediaKeyRefCountsPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		insert := func(tenant, key string, archived bool) {
-			meta, _ := json.Marshal(map[string]any{"object_key": key, "mime": "text/plain", "size": 1})
+			meta := mustJSON(map[string]any{"object_key": key, "mime": "text/plain", "size": 1})
 			archivedAt := "NULL"
 			if archived {
 				archivedAt = "now()"
@@ -148,11 +147,15 @@ func TestMediaKeyLockPostgres(t *testing.T) {
 				}()
 
 				// Give the waiter time to block on the held lock, then commit.
+				// The holder is an opaque db.Tx, so testdb.AwaitBlocked cannot
+				// poll on it, and in CI a poll on a new connection finds none
+				// free (PgBouncer pool of two).
+				// ast-grep-ignore: no-sleep-in-tests
 				time.Sleep(150 * time.Millisecond)
 				committed.Store(true)
 				So(tx1.Commit(ctx), ShouldBeNil)
 
-				Convey("And the waiter acquired it only after that commit", func() {
+				Convey("Then the waiter acquired it only after that commit", func() {
 					So(<-sawCommit, ShouldBeTrue)
 				})
 			})

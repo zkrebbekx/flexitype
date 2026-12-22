@@ -37,7 +37,7 @@ and filters — are camelCase, because no document defines them.
 ## One client is one tenant
 
 **The tenant travels in the token.** The service reads it from the
-authenticated service account (`internal/interfaces/http/middleware.go` sets
+authenticated service account (`internal/interfaces/httpapi/middleware.go` sets
 the request tenant from `account.Tenant()`), never from a header or a
 parameter. So a client instance talks to exactly one tenant, and there is no
 way to make it talk to another.

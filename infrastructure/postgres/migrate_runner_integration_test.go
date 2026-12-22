@@ -118,13 +118,11 @@ func TestConcurrentMigrateIntegration(t *testing.T) {
 		errs := make([]error, runners)
 		var wg sync.WaitGroup
 		start := make(chan struct{})
-		for i := 0; i < runners; i++ {
-			wg.Add(1)
-			go func(i int) {
-				defer wg.Done()
+		for i := range runners {
+			wg.Go(func() {
 				<-start
 				errs[i] = Migrate(ctx, db.NewTransactor(pool))
-			}(i)
+			})
 		}
 		close(start)
 		wg.Wait()

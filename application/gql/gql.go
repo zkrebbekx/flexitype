@@ -12,13 +12,12 @@
 package gql
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,11 +25,9 @@ import (
 
 	"github.com/graphql-go/graphql"
 	"github.com/graphql-go/graphql/gqlerrors"
-
 	"github.com/graphql-go/graphql/language/ast"
 	"github.com/graphql-go/graphql/language/parser"
 	"github.com/graphql-go/graphql/language/source"
-	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 
 	"github.com/zkrebbekx/flexitype/application"
 	appquery "github.com/zkrebbekx/flexitype/application/query"
@@ -38,11 +35,26 @@ import (
 	apptypedef "github.com/zkrebbekx/flexitype/application/typedef"
 	"github.com/zkrebbekx/flexitype/application/uow"
 	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
+	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	domainrelationship "github.com/zkrebbekx/flexitype/domain/relationship"
 	domaintypedef "github.com/zkrebbekx/flexitype/domain/typedef"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/events"
+)
+
+// The Relay connection field names.
+const (
+	fieldEdges  = "edges"
+	fieldNode   = "node"
+	fieldCursor = "cursor"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errQueryTooComplex = errors.New("query too complex")
+	errGraphql         = errors.New("graphql")
 )
 
 // Limits bound query cost.
@@ -64,49 +76,63 @@ const (
 // amplified document up front. A syntactically invalid query passes here and is
 // reported by graphql.Do.
 func checkQueryCost(query string) error {
-	doc, err := parser.Parse(parser.ParseParams{Source: source.NewSource(&source.Source{Body: []byte(query)})})
-	if err != nil {
+	doc, ok := parseQuery(query)
+	if !ok {
 		return nil
 	}
-	frags := map[string]*ast.FragmentDefinition{}
+	c := fieldCounter{frags: map[string]*ast.FragmentDefinition{}}
 	for _, d := range doc.Definitions {
 		if f, ok := d.(*ast.FragmentDefinition); ok {
-			frags[f.Name.Value] = f
-		}
-	}
-	total := 0
-	var walk func(sel *ast.SelectionSet, depth int)
-	walk = func(sel *ast.SelectionSet, depth int) {
-		// depth guards against cyclic fragment spreads; total>max short-circuits.
-		if sel == nil || depth > 64 || total > maxQueryFields {
-			return
-		}
-		for _, s := range sel.Selections {
-			switch n := s.(type) {
-			case *ast.Field:
-				total++
-				walk(n.SelectionSet, depth+1)
-			case *ast.InlineFragment:
-				walk(n.SelectionSet, depth+1)
-			case *ast.FragmentSpread:
-				if f := frags[n.Name.Value]; f != nil {
-					walk(f.SelectionSet, depth+1)
-				}
-			}
-			if total > maxQueryFields {
-				return
-			}
+			c.frags[f.Name.Value] = f
 		}
 	}
 	for _, d := range doc.Definitions {
 		if op, ok := d.(*ast.OperationDefinition); ok {
-			walk(op.SelectionSet, 0)
+			c.walk(op.SelectionSet, 0)
 		}
 	}
-	if total > maxQueryFields {
-		return fmt.Errorf("query too complex: over %d total field selections", maxQueryFields)
+	if c.total > maxQueryFields {
+		return xerr.New(errQueryTooComplex, "query too complex: over %d total field selections", maxQueryFields)
 	}
 	return nil
+}
+
+// fieldCounter counts the field selections of a query document, with
+// fragment spreads expanded.
+type fieldCounter struct {
+	frags map[string]*ast.FragmentDefinition
+	total int
+}
+
+// walk counts the fields under sel. depth guards against cyclic fragment
+// spreads; a total over the limit stops the walk early.
+func (c *fieldCounter) walk(sel *ast.SelectionSet, depth int) {
+	if sel == nil || depth > 64 || c.total > maxQueryFields {
+		return
+	}
+	for _, s := range sel.Selections {
+		switch n := s.(type) {
+		case *ast.Field:
+			c.total++
+			c.walk(n.SelectionSet, depth+1)
+		case *ast.InlineFragment:
+			c.walk(n.SelectionSet, depth+1)
+		case *ast.FragmentSpread:
+			if f := c.frags[n.Name.Value]; f != nil {
+				c.walk(f.SelectionSet, depth+1)
+			}
+		}
+		if c.total > maxQueryFields {
+			return
+		}
+	}
+}
+
+// parseQuery parses a GraphQL document. It reports false for a syntax error,
+// which graphql.Do reports to the caller later.
+func parseQuery(query string) (*ast.Document, bool) {
+	doc, err := parser.Parse(parser.ParseParams{Source: source.NewSource(&source.Source{Body: []byte(query)})})
+	return doc, err == nil
 }
 
 // Engine builds and caches per-tenant GraphQL schemas and executes queries.
@@ -124,12 +150,12 @@ func checkQueryCost(query string) error {
 // grow without limit.
 type Engine struct {
 	mu       sync.Mutex
-	memo     map[string]versionMemo   // tenant -> last-read persisted version
-	memoTTL  time.Duration            // how long a memo entry is trusted
-	cacheCap int                      // max cached schemas (LRU-evicted past it)
-	ll       *list.List               // LRU recency order; front = most recent
-	cache    map[string]*list.Element // tenant|access -> *cacheEntry element
-	now      func() time.Time         // clock; swappable in tests
+	memo     map[string]versionMemo // tenant -> last-read persisted version
+	memoTTL  time.Duration          // how long a memo entry is trusted
+	cacheCap int                    // max cached schemas (LRU-evicted past it)
+	ll       *recency               // LRU recency order; front = most recent
+	cache    map[string]*cacheEntry // tenant|access -> entry in ll
+	now      func() time.Time       // clock; swappable in tests
 	// onError receives the original text of an error that was masked before
 	// it reached the client, so the detail is logged rather than lost.
 	onError func(error)
@@ -150,6 +176,55 @@ type cacheEntry struct {
 	key    string
 	gen    uint64
 	schema graphql.Schema
+	// prev and next link the entry into the recency list.
+	prev, next *cacheEntry
+}
+
+// recency is a doubly linked list of cache entries, most recently used first.
+// The links live in the entries, so the list needs no type assertion.
+type recency struct {
+	front, back *cacheEntry
+	n           int
+}
+
+// Len returns the entry count.
+func (l *recency) Len() int { return l.n }
+
+// pushFront inserts an entry at the front.
+func (l *recency) pushFront(e *cacheEntry) {
+	e.prev, e.next = nil, l.front
+	if l.front != nil {
+		l.front.prev = e
+	} else {
+		l.back = e
+	}
+	l.front = e
+	l.n++
+}
+
+// remove unlinks an entry.
+func (l *recency) remove(e *cacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		l.front = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		l.back = e.prev
+	}
+	e.prev, e.next = nil, nil
+	l.n--
+}
+
+// moveToFront makes an entry the most recently used.
+func (l *recency) moveToFront(e *cacheEntry) {
+	if l.front == e {
+		return
+	}
+	l.remove(e)
+	l.pushFront(e)
 }
 
 // Defaults balance a cross-replica staleness window against database load and
@@ -203,8 +278,8 @@ func NewEngine(opts ...EngineOption) *Engine {
 		memo:     map[string]versionMemo{},
 		memoTTL:  defaultMemoTTL,
 		cacheCap: defaultCacheCap,
-		ll:       list.New(),
-		cache:    map[string]*list.Element{},
+		ll:       &recency{},
+		cache:    map[string]*cacheEntry{},
 		now:      time.Now,
 	}
 	for _, opt := range opts {
@@ -260,7 +335,7 @@ func (e *Engine) Execute(ctx context.Context, query string, variables map[string
 	// with nothing anywhere naming the cause.
 	inter := application.FromContext(ctx)
 	if inter == nil {
-		return e.fail(fmt.Errorf("no interactors on context"))
+		return e.fail(errNoInteractorsOnContext)
 	}
 	if err := checkQueryCost(query); err != nil {
 		return e.fail(err)
@@ -309,18 +384,17 @@ func (e *Engine) fail(err error) *Result {
 // strings REST returns.
 func sanitize(res *graphql.Result, onError func(error)) *graphql.Result {
 	if res == nil {
-		return res
+		return nil
 	}
 	for i, ge := range res.Errors {
-		var domainErr *domainerrors.Error
-		if errors.As(unwrapLocated(ge.OriginalError()), &domainErr) {
+		if _, ok := errors.AsType[*domainerrors.Error](unwrapLocated(ge.OriginalError())); ok {
 			continue
 		}
 		if isGraphQLClientError(ge) {
 			continue
 		}
 		if onError != nil {
-			onError(fmt.Errorf("graphql: %s", ge.Message))
+			onError(xerr.New(errGraphql, "graphql: %s", ge.Message))
 		}
 		res.Errors[i].Message = "internal error"
 	}
@@ -379,7 +453,7 @@ func (e *Engine) schemaFor(ctx context.Context, inter *application.Interactors) 
 		return cached.schema, nil
 	}
 
-	schema, err := buildSchema(ctx, inter, e.federation)
+	schema, err := e.buildSchema(ctx, inter)
 	if err != nil {
 		return graphql.Schema{}, err
 	}
@@ -418,30 +492,31 @@ func (e *Engine) versionFor(ctx context.Context, inter *application.Interactors,
 // cacheGet returns key's cache entry and marks it most-recently-used. The
 // caller holds e.mu.
 func (e *Engine) cacheGet(key string) (cacheEntry, bool) {
-	el, ok := e.cache[key]
+	ent, ok := e.cache[key]
 	if !ok {
 		return cacheEntry{}, false
 	}
-	e.ll.MoveToFront(el)
-	return *el.Value.(*cacheEntry), true
+	e.ll.moveToFront(ent)
+	return *ent, true
 }
 
 // cachePut inserts or refreshes key's schema, marks it most-recently-used and
 // evicts the least-recently-used entry once the cap is exceeded. The caller
 // holds e.mu.
 func (e *Engine) cachePut(key string, gen uint64, schema graphql.Schema) {
-	if el, ok := e.cache[key]; ok {
-		ent := el.Value.(*cacheEntry)
+	if ent, ok := e.cache[key]; ok {
 		ent.gen = gen
 		ent.schema = schema
-		e.ll.MoveToFront(el)
+		e.ll.moveToFront(ent)
 		return
 	}
-	e.cache[key] = e.ll.PushFront(&cacheEntry{key: key, gen: gen, schema: schema})
+	ent := &cacheEntry{key: key, gen: gen, schema: schema}
+	e.ll.pushFront(ent)
+	e.cache[key] = ent
 	if e.cacheCap > 0 && e.ll.Len() > e.cacheCap {
-		if oldest := e.ll.Back(); oldest != nil {
-			e.ll.Remove(oldest)
-			delete(e.cache, oldest.Value.(*cacheEntry).key)
+		if oldest := e.ll.back; oldest != nil {
+			e.ll.remove(oldest)
+			delete(e.cache, oldest.key)
 		}
 	}
 }
@@ -474,7 +549,7 @@ func accessSignature(a uow.Access) string {
 	for name, perm := range a.Attr {
 		attrs = append(attrs, name+":"+string(perm))
 	}
-	sort.Strings(attrs)
+	slices.Sort(attrs)
 	parts = append(parts, attrs...)
 	sum := sha256.Sum256([]byte(strings.Join(parts, ",")))
 	return hex.EncodeToString(sum[:])
@@ -510,41 +585,36 @@ type typeMeta struct {
 
 // connectionArgs are the Relay forward-pagination arguments shared by every
 // connection field.
-func connectionArgs(withFilter bool) graphql.FieldConfigArgument {
-	args := graphql.FieldConfigArgument{
+func connectionArgs() graphql.FieldConfigArgument {
+	return graphql.FieldConfigArgument{
 		"first": &graphql.ArgumentConfig{Type: graphql.Int, Description: "page size (default 50, max 200)"},
 		"after": &graphql.ArgumentConfig{Type: graphql.String, Description: "opaque cursor: return items after it"},
 	}
-	if withFilter {
-		args["filter"] = &graphql.ArgumentConfig{Type: graphql.String, Description: "FQL filter expression"}
-	}
+}
+
+// filteredConnectionArgs adds an FQL filter to connectionArgs.
+func filteredConnectionArgs() graphql.FieldConfigArgument {
+	args := connectionArgs()
+	args["filter"] = &graphql.ArgumentConfig{Type: graphql.String, Description: "FQL filter expression"}
 	return args
 }
 
 // buildSchema reads the caller's live, readable schema and assembles a GraphQL
 // schema mirroring it, with Relay connections.
-func buildSchema(ctx context.Context, inter *application.Interactors, federation bool) (graphql.Schema, error) {
+func (e *Engine) buildSchema(ctx context.Context, inter *application.Interactors) (graphql.Schema, error) {
 	types, err := listEntityTypes(ctx, inter)
 	if err != nil {
 		return graphql.Schema{}, err
 	}
 	typeByID := make(map[string]string, len(types))
-	for _, t := range types {
+	for i := range types {
+		t := &types[i]
 		typeByID[t.ID.String()] = t.InternalName
 	}
 
-	metas := make(map[string]typeMeta, len(types))
-	for _, t := range types {
-		effs, err := inter.TypeDefinitions().EffectiveAttributes(ctx, t.ID.String())
-		if err != nil {
-			return graphql.Schema{}, err
-		}
-		tm := typeMeta{internalName: t.InternalName, attrByField: map[string]attrMeta{}, relByField: map[string]relMeta{}}
-		for _, e := range effs {
-			a := e.Attribute
-			tm.attrByField[a.InternalName] = attrMeta{attrID: a.ID.String(), dataType: a.DataType, multi: a.MultiValued}
-		}
-		metas[t.InternalName] = tm
+	metas, err := typeMetas(ctx, inter, types)
+	if err != nil {
+		return graphql.Schema{}, err
 	}
 
 	if err := addRelationshipFields(ctx, inter, typeByID, metas); err != nil {
@@ -564,23 +634,7 @@ func buildSchema(ctx context.Context, inter *application.Interactors, federation
 		})
 	}
 	for name := range metas {
-		obj := objects[name]
-		edge := graphql.NewObject(graphql.ObjectConfig{
-			Name: typeName(name) + "Edge",
-			Fields: graphql.Fields{
-				"node":   &graphql.Field{Type: obj},
-				"cursor": &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
-			},
-		})
-		connections[name] = graphql.NewObject(graphql.ObjectConfig{
-			Name: typeName(name) + "Connection",
-			Fields: graphql.Fields{
-				"edges":    &graphql.Field{Type: graphql.NewList(edge)},
-				"pageInfo": &graphql.Field{Type: graphql.NewNonNull(pageInfo)},
-				// Nullable: the total is computed only when this field is selected.
-				"totalCount": &graphql.Field{Type: graphql.Int, Description: "total matching rows; computed only when requested"},
-			},
-		})
+		connections[name] = connectionObject(name, objects[name], pageInfo)
 	}
 
 	rootFields := graphql.Fields{
@@ -593,7 +647,7 @@ func buildSchema(ctx context.Context, inter *application.Interactors, federation
 				for n := range metas {
 					names = append(names, n)
 				}
-				sort.Strings(names)
+				slices.Sort(names)
 				return names, nil
 			},
 		},
@@ -602,16 +656,57 @@ func buildSchema(ctx context.Context, inter *application.Interactors, federation
 		internal := name
 		rootFields[internal] = &graphql.Field{
 			Type:    connections[internal],
-			Args:    connectionArgs(true),
+			Args:    filteredConnectionArgs(),
 			Resolve: rootResolve(internal, metas),
 		}
 	}
-	if federation {
+	if e.federation {
 		addFederationFields(rootFields, metas, objects)
 	}
 
 	return graphql.NewSchema(graphql.SchemaConfig{
 		Query: graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: rootFields}),
+	})
+}
+
+// typeMetas reads each type's effective attributes into the field metadata
+// the resolvers use.
+func typeMetas(ctx context.Context, inter *application.Interactors, types []domaintypedef.Snapshot) (map[string]typeMeta, error) {
+	metas := make(map[string]typeMeta, len(types))
+	for k := range types {
+		t := &types[k]
+		effs, err := inter.TypeDefinitions().EffectiveAttributes(ctx, t.ID.String())
+		if err != nil {
+			return nil, err
+		}
+		tm := typeMeta{internalName: t.InternalName, attrByField: map[string]attrMeta{}, relByField: map[string]relMeta{}}
+		for i := range effs {
+			a := &effs[i].Attribute
+			tm.attrByField[a.InternalName] = attrMeta{attrID: a.ID.String(), dataType: a.DataType, multi: a.MultiValued}
+		}
+		metas[t.InternalName] = tm
+	}
+	return metas, nil
+}
+
+// connectionObject builds the Relay edge and connection types of one object
+// type.
+func connectionObject(name string, obj, pageInfo *graphql.Object) *graphql.Object {
+	edge := graphql.NewObject(graphql.ObjectConfig{
+		Name: typeName(name) + "Edge",
+		Fields: graphql.Fields{
+			fieldNode:   &graphql.Field{Type: obj},
+			fieldCursor: &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
+		},
+	})
+	return graphql.NewObject(graphql.ObjectConfig{
+		Name: typeName(name) + "Connection",
+		Fields: graphql.Fields{
+			fieldEdges: &graphql.Field{Type: graphql.NewList(edge)},
+			"pageInfo": &graphql.Field{Type: graphql.NewNonNull(pageInfo)},
+			// Nullable: the total is computed only when this field is selected.
+			"totalCount": &graphql.Field{Type: graphql.Int, Description: "total matching rows; computed only when requested"},
+		},
 	})
 }
 
@@ -632,13 +727,14 @@ func listEntityTypes(ctx context.Context, inter *application.Interactors) ([]dom
 	var out []domaintypedef.Snapshot
 	var cursor *string
 	for {
-		page, err := inter.TypeDefinitions().List(ctx, apptypedef.ListInput{Page: db.PageArgs{Limit: intPtr(typeListLimit), Cursor: cursor}})
+		page, err := inter.TypeDefinitions().List(ctx, apptypedef.ListInput{Page: db.PageArgs{Limit: new(typeListLimit), Cursor: cursor}})
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range page.Items {
+		for i := range page.Items {
+			t := &page.Items[i]
 			if t.Kind == domaintypedef.KindEntity && t.ArchivedAt == nil {
-				out = append(out, t)
+				out = append(out, *t)
 			}
 		}
 		if !page.PageInfo.HasNextPage {
@@ -654,11 +750,12 @@ func listEntityTypes(ctx context.Context, inter *application.Interactors) ([]dom
 func addRelationshipFields(ctx context.Context, inter *application.Interactors, typeByID map[string]string, metas map[string]typeMeta) error {
 	var cursor *string
 	for {
-		page, err := inter.Relationships().ListDefinitions(ctx, apprelationship.DefinitionListInput{Page: db.PageArgs{Limit: intPtr(typeListLimit), Cursor: cursor}})
+		page, err := inter.Relationships().ListDefinitions(ctx, apprelationship.DefinitionListInput{Page: db.PageArgs{Limit: new(typeListLimit), Cursor: cursor}})
 		if err != nil {
 			return err
 		}
-		for _, d := range page.Items {
+		for i := range page.Items {
+			d := &page.Items[i]
 			if d.ArchivedAt != nil {
 				continue
 			}
@@ -698,6 +795,13 @@ func addRelField(metas map[string]typeMeta, typeInternal, field string, rm relMe
 	tm.relByField[field] = rm
 }
 
+// nodeID returns the entity ID that buildNodes stores on every node. It
+// returns "" for a map without one.
+func nodeID(n map[string]any) string {
+	id, _ := n["entityId"].(string)
+	return id
+}
+
 // fieldsThunk lazily builds an object's fields once every connection exists.
 func fieldsThunk(typeInternal string, metas map[string]typeMeta, connections map[string]*graphql.Object) graphql.FieldsThunk {
 	return func() graphql.Fields {
@@ -706,11 +810,11 @@ func fieldsThunk(typeInternal string, metas map[string]typeMeta, connections map
 			"entityId": &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
 		}
 		for field, am := range tm.attrByField {
-			fields[field] = &graphql.Field{Type: gqlType(am.dataType, am.multi)}
+			fields[field] = &graphql.Field{Type: gqlType(am)}
 		}
 		for field, rm := range tm.relByField {
 			if conn, ok := connections[rm.otherType]; ok {
-				fields[field] = &graphql.Field{Type: conn, Args: connectionArgs(false)}
+				fields[field] = &graphql.Field{Type: conn, Args: connectionArgs()}
 			}
 		}
 		return fields
@@ -725,7 +829,7 @@ func rootResolve(typeInternal string, metas map[string]typeMeta) graphql.FieldRe
 	return func(p graphql.ResolveParams) (any, error) {
 		inter := application.FromContext(p.Context)
 		if inter == nil {
-			return nil, fmt.Errorf("no interactors on context")
+			return nil, errNoInteractorsOnContext
 		}
 		connSels := selectionsFromInfo(p.Info)
 		nodeSels := nodeSelections(connSels)
@@ -742,36 +846,45 @@ func rootResolve(typeInternal string, metas map[string]typeMeta) graphql.FieldRe
 		after, _ := p.Args["after"].(string)
 		wantTotal := selectionHasField(connSels, "totalCount")
 
-		ids, cursorByID, info, err := topLevelPage(p.Context, inter, typeInternal, filter, first, after, wantTotal)
+		page, err := topLevelPage(p.Context, inter, typeInternal, filter, first, after, wantTotal)
 		if err != nil {
 			return nil, err
 		}
-		nodes, err := buildNodes(p.Context, inter, typeInternal, ids, nodeSels, metas)
+		nodes, err := buildNodes(p.Context, inter, typeInternal, page.ids, nodeSels, metas)
 		if err != nil {
 			return nil, err
 		}
 		edges := make([]map[string]any, 0, len(nodes))
 		for _, n := range nodes {
-			edges = append(edges, map[string]any{"node": n, "cursor": cursorByID[n["entityId"].(string)]})
+			edges = append(edges, map[string]any{fieldNode: n, fieldCursor: page.cursorByID[nodeID(n)]})
 		}
-		return connection(edges, info.HasNextPage, after != "", info.TotalCount), nil
+		return connection(edges, page.info.HasNextPage, after != "", page.info.TotalCount), nil
 	}
+}
+
+// topPage is one page of a top-level connection: the entity IDs in order,
+// each entity's cursor, and the page info.
+type topPage struct {
+	ids        []string
+	cursorByID map[string]string
+	info       db.PageInfo
 }
 
 // topLevelPage resolves one page of a top-level field via the FQL filter, or —
 // when the filter is empty — every entity of the type (descendants included).
 // The page is keyset-paginated; each entity's opaque cursor rides back in
 // cursorByID, and the total is present in the PageInfo only when requested.
-func topLevelPage(ctx context.Context, inter *application.Interactors, typeInternal, filter string, first int, after string, wantTotal bool) (ids []string, cursorByID map[string]string, info db.PageInfo, err error) {
+func topLevelPage(ctx context.Context, inter *application.Interactors, typeInternal, filter string, first int, after string, wantTotal bool) (topPage, error) {
+	var ids []string
 	pa := db.PageArgs{Limit: &first, WantTotal: wantTotal}
 	if after != "" {
 		pa.Cursor = &after
 	}
-	cursorByID = map[string]string{}
+	cursorByID := map[string]string{}
 	if strings.TrimSpace(filter) == "" {
 		td, terr := inter.TypeDefinitions().GetByInternalName(ctx, typeInternal)
 		if terr != nil {
-			return nil, nil, db.PageInfo{}, terr
+			return topPage{}, terr
 		}
 		// The stable listing: a connection pages over many requests, and the
 		// newest-first order keys on last_updated_at, which every write
@@ -779,7 +892,7 @@ func topLevelPage(ctx context.Context, inter *application.Interactors, typeInter
 		// skipped.
 		out, lerr := inter.Values().ListEntitiesStable(ctx, td.ID.String(), true, pa)
 		if lerr != nil {
-			return nil, nil, db.PageInfo{}, lerr
+			return topPage{}, lerr
 		}
 		ids = make([]string, 0, len(out.Items))
 		for _, e := range out.Items {
@@ -790,18 +903,18 @@ func topLevelPage(ctx context.Context, inter *application.Interactors, typeInter
 			// alone.
 			cursorByID[e.EntityID] = db.EncodeKeyset(e.EntityID)
 		}
-		return ids, cursorByID, out.PageInfo, nil
+		return topPage{ids, cursorByID, out.PageInfo}, nil
 	}
 	out, qerr := inter.Query().Execute(ctx, appquery.ExecuteInput{Type: typeInternal, Query: filter, Page: pa})
 	if qerr != nil {
-		return nil, nil, db.PageInfo{}, qerr
+		return topPage{}, qerr
 	}
 	ids = make([]string, 0, len(out.Items))
 	for _, r := range out.Items {
 		ids = append(ids, r.EntityID)
 		cursorByID[r.EntityID] = db.EncodeKeyset(db.KeysetTime(r.LastUpdatedAt), r.EntityID)
 	}
-	return ids, cursorByID, out.PageInfo, nil
+	return topPage{ids, cursorByID, out.PageInfo}, nil
 }
 
 // buildNodes materializes a set of entities of one type into node maps,
@@ -819,7 +932,8 @@ func buildNodes(ctx context.Context, inter *application.Interactors, typeInterna
 		return nil, err
 	}
 	byEntity := make(map[string]map[string][]valueobjects.Value, len(entityIDs))
-	for _, v := range vals {
+	for i := range vals {
+		v := &vals[i]
 		eid := v.EntityID.String()
 		m := byEntity[eid]
 		if m == nil {
@@ -888,17 +1002,7 @@ func attachRelationship(ctx context.Context, inter *application.Interactors, sel
 	// Collect the deduped union of related entity ids across parents (each
 	// parent contributes at most first+1), build their nodes once (the batched
 	// recursion continues from here), then attach each parent's page.
-	seen := map[string]bool{}
-	var allChildren []string
-	for _, eid := range entityIDs {
-		for _, cid := range pages[eid].Others {
-			if !seen[cid] {
-				seen[cid] = true
-				allChildren = append(allChildren, cid)
-			}
-		}
-	}
-	childNodes, err := buildNodes(ctx, inter, rm.otherType, allChildren, nodeSelections(sel.sub), metas)
+	childNodes, err := buildNodes(ctx, inter, rm.otherType, unionOfOthers(entityIDs, pages), nodeSelections(sel.sub), metas)
 	if err != nil {
 		return err
 	}
@@ -916,26 +1020,45 @@ func attachRelationship(ctx context.Context, inter *application.Interactors, sel
 			if cn := childByID[cid]; cn != nil {
 				// Keyset the child entity id so the cursor shape matches the
 				// top-level connections' nested cursors.
-				edges = append(edges, map[string]any{"node": cn, "cursor": db.EncodeKeyset(cid)})
+				edges = append(edges, map[string]any{fieldNode: cn, fieldCursor: db.EncodeKeyset(cid)})
 			}
 		}
 		var total *int
 		if wantTotal {
-			t := 0
-			if page.Total != nil {
-				t = *page.Total
-			}
-			// maxRelChildren stays the documented upper bound on a relationship
-			// connection's reported size, so a pathological fan-out cannot claim
-			// an unbounded total.
-			if t > maxRelChildren {
-				t = maxRelChildren
-			}
-			total = &t
+			total = cappedTotal(page.Total)
 		}
 		nodeByID[eid][sel.name] = connection(edges, page.HasMore, after != "", total)
 	}
 	return nil
+}
+
+// unionOfOthers is the deduped union of related entity ids across parents,
+// in first-seen order. Each parent contributes at most first+1.
+func unionOfOthers(entityIDs []string, pages map[string]apprelationship.RelPage) []string {
+	seen := map[string]bool{}
+	var all []string
+	for _, eid := range entityIDs {
+		for _, cid := range pages[eid].Others {
+			if !seen[cid] {
+				seen[cid] = true
+				all = append(all, cid)
+			}
+		}
+	}
+	return all
+}
+
+// cappedTotal is a connection's reported size. A missing total counts as
+// zero. maxRelChildren stays the documented upper bound on a relationship
+// connection's reported size, so a pathological fan-out cannot claim an
+// unbounded total.
+func cappedTotal(total *int) *int {
+	t := 0
+	if total != nil {
+		t = *total
+	}
+	t = min(t, maxRelChildren)
+	return &t
 }
 
 // connection assembles a Relay connection from pre-built edges. total is nil
@@ -943,11 +1066,11 @@ func attachRelationship(ctx context.Context, inter *application.Interactors, sel
 func connection(edges []map[string]any, hasNext, hasPrev bool, total *int) map[string]any {
 	var startCursor, endCursor any
 	if len(edges) > 0 {
-		startCursor = edges[0]["cursor"]
-		endCursor = edges[len(edges)-1]["cursor"]
+		startCursor = edges[0][fieldCursor]
+		endCursor = edges[len(edges)-1][fieldCursor]
 	}
 	conn := map[string]any{
-		"edges": edges,
+		fieldEdges: edges,
 		"pageInfo": map[string]any{
 			"hasNextPage":     hasNext,
 			"hasPreviousPage": hasPrev,
@@ -990,9 +1113,9 @@ func projectScalar(v valueobjects.Value, dt valueobjects.DataType) any {
 	}
 }
 
-func gqlType(dt valueobjects.DataType, multi bool) graphql.Output {
-	base := gqlScalar(dt)
-	if multi {
+func gqlType(am attrMeta) graphql.Output {
+	base := gqlScalar(am.dataType)
+	if am.multi {
 		return graphql.NewList(base)
 	}
 	return base
@@ -1054,11 +1177,11 @@ func collectSelections(set *ast.SelectionSet, fragments map[string]ast.Definitio
 // selection set: connection → edges → node → <fields>.
 func nodeSelections(connSels []selection) []selection {
 	for _, s := range connSels {
-		if s.name != "edges" {
+		if s.name != fieldEdges {
 			continue
 		}
 		for _, e := range s.sub {
-			if e.name == "node" {
+			if e.name == fieldNode {
 				return e.sub
 			}
 		}
@@ -1190,5 +1313,3 @@ func firstNonEmpty(vals ...string) string {
 	}
 	return ""
 }
-
-func intPtr(n int) *int { return &n }

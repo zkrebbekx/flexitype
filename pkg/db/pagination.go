@@ -3,12 +3,18 @@ package db
 import (
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
 
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errLimitMustBePositiveInteger = errors.New("limit must be a positive integer")
+	errInvalidCursor              = errors.New("invalid cursor")
 )
 
 const (
@@ -65,12 +71,9 @@ func (a PageArgs) Resolve() (Page, error) {
 	limit := defaultPageSize
 	if a.Limit != nil {
 		if *a.Limit < 1 {
-			return Page{}, fmt.Errorf("limit must be a positive integer")
+			return Page{}, errLimitMustBePositiveInteger
 		}
-		limit = *a.Limit
-		if limit > maxPageSize {
-			limit = maxPageSize
-		}
+		limit = min(*a.Limit, maxPageSize)
 	}
 	cursor := ""
 	if a.Cursor != nil && *a.Cursor != "" {
@@ -78,7 +81,7 @@ func (a PageArgs) Resolve() (Page, error) {
 		// rejected before it reaches a repository; the column count is checked
 		// when the repository decodes it against its own ordering.
 		if _, err := DecodeKeyset(*a.Cursor); err != nil {
-			return Page{}, fmt.Errorf("invalid cursor")
+			return Page{}, errInvalidCursor
 		}
 		cursor = *a.Cursor
 	}
@@ -143,7 +146,7 @@ func KeysetTime(t time.Time) string { return t.UTC().Format(keysetTimeLayout) }
 // EncodeKeyset builds an opaque cursor from a row's ORDER BY column values, in
 // ORDER BY order (stringified: ids as-is, timestamps via KeysetTime).
 func EncodeKeyset(values ...string) string {
-	b, _ := json.Marshal(values)
+	b, _ := json.Marshal(values) //nolint:errchkjson // A []string always encodes, and the signature is released API.
 	return base64.StdEncoding.EncodeToString(b)
 }
 
@@ -203,7 +206,9 @@ func (c KeysetColumn) kind() castKind {
 // KeysetTime emits the first one. The others accept a cursor that a client
 // built by hand from an RFC 3339 timestamp, and a date-only value for a
 // "::date" column.
-var keysetTimeFormats = []string{keysetTimeLayout, time.RFC3339Nano, time.RFC3339, "2006-01-02"}
+func keysetTimeFormats() []string {
+	return []string{keysetTimeLayout, time.RFC3339Nano, time.RFC3339, "2006-01-02"}
+}
 
 // ValidateKeyset decodes a cursor and checks it against the ordering columns
 // it will be compared with, then returns the decoded column values.
@@ -249,7 +254,7 @@ func ValidateKeyset(cols []KeysetColumn, cursor string) ([]string, error) {
 // parsesAsTime reports whether the value is a timestamp a keyset cursor may
 // carry.
 func parsesAsTime(v string) bool {
-	for _, layout := range keysetTimeFormats {
+	for _, layout := range keysetTimeFormats() {
 		if _, err := time.Parse(layout, v); err == nil {
 			return true
 		}
@@ -269,7 +274,7 @@ func parsesAsTime(v string) bool {
 // It validates the cursor with ValidateKeyset first, so a cursor that carries
 // the wrong number of values, or a value the column's cast cannot parse, is a
 // validation error rather than a database error.
-func KeysetPredicate(cols []KeysetColumn, cursor string) (string, []any, error) {
+func KeysetPredicate(cols []KeysetColumn, cursor string) (pred string, predArgs []any, err error) {
 	if cursor == "" {
 		return "", nil, nil
 	}
@@ -281,8 +286,8 @@ func KeysetPredicate(cols []KeysetColumn, cursor string) (string, []any, error) 
 	var args []any
 	for i := range cols {
 		var ands []string
-		for j := 0; j < i; j++ {
-			ands = append(ands, cols[j].Expr+" = ?"+cols[j].Cast)
+		for j, prev := range cols[:i] {
+			ands = append(ands, prev.Expr+" = ?"+prev.Cast)
 			args = append(args, values[j])
 		}
 		cmp := ">"

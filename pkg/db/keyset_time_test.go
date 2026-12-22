@@ -28,7 +28,7 @@ func TestKeysetTimeOrdersLexically(t *testing.T) {
 			So(older.UTC().Format(time.RFC3339Nano) < newer.UTC().Format(time.RFC3339Nano), ShouldBeFalse)
 		})
 
-		Convey("And KeysetTime orders them chronologically", func() {
+		Convey("Then KeysetTime orders them chronologically", func() {
 			So(KeysetTime(older) < KeysetTime(newer), ShouldBeTrue)
 		})
 	})
@@ -50,7 +50,7 @@ func TestKeysetTimeOrdersLexically(t *testing.T) {
 			So(KeysetTime(base), ShouldEqual, "2026-07-18T06:04:04.000000000Z")
 		})
 
-		Convey("And it round-trips through RFC3339 parsing (Postgres casts it to timestamptz)", func() {
+		Convey("Then it round-trips through RFC3339 parsing (Postgres casts it to timestamptz)", func() {
 			parsed, err := time.Parse(time.RFC3339Nano, KeysetTime(base.Add(365800*time.Microsecond)))
 			So(err, ShouldBeNil)
 			So(parsed.Equal(base.Add(365800*time.Microsecond)), ShouldBeTrue)

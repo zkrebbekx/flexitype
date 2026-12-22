@@ -2,9 +2,10 @@
 package typedef
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/application/activity"
@@ -58,20 +59,9 @@ func (i *Interactor) Create(ctx context.Context, in CreateInput) (*domaintypedef
 			return domainerrors.NewConflict("internal name already in use", "internal_name", in.InternalName)
 		}
 
-		var extends *domaintypedef.TypeDefinition
-		if in.ExtendsID != "" {
-			extendsID, perr := valueobjects.ParseTypeDefinitionID(in.ExtendsID)
-			if perr != nil {
-				return domainerrors.NewValidation("extends: " + perr.Error())
-			}
-			if extends, err = repo.Get(ctx, extendsID); err != nil {
-				return err
-			}
-			// The chain walk both validates depth and proves the parent's
-			// lineage is acyclic before we hang a new subtype off it.
-			if _, err := Ancestors(ctx, repo, extends); err != nil {
-				return err
-			}
+		extends, err := parentType(ctx, repo, in.ExtendsID)
+		if err != nil {
+			return err
 		}
 
 		td, evts, err := domaintypedef.New(domaintypedef.NewInput{
@@ -104,6 +94,27 @@ func (i *Interactor) Create(ctx context.Context, in CreateInput) (*domaintypedef
 	return &snap, nil
 }
 
+// parentType loads the type a new subtype extends, or nil when rawID is
+// empty. The chain walk both validates depth and proves the parent's
+// lineage is acyclic before a new subtype hangs off it.
+func parentType(ctx context.Context, repo domaintypedef.Repository, rawID string) (*domaintypedef.TypeDefinition, error) {
+	if rawID == "" {
+		return nil, nil //nolint:nilnil // No parent is a valid answer: the new type is a root.
+	}
+	id, err := valueobjects.ParseTypeDefinitionID(rawID)
+	if err != nil {
+		return nil, domainerrors.NewValidation("extends: " + err.Error())
+	}
+	parent, err := repo.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := Ancestors(ctx, repo, parent); err != nil {
+		return nil, err
+	}
+	return parent, nil
+}
+
 // UpdateInput holds data for updating a type definition.
 type UpdateInput struct {
 	ID          string
@@ -130,14 +141,15 @@ func (i *Interactor) Update(ctx context.Context, in UpdateInput) (*domaintypedef
 	}
 
 	var snap domaintypedef.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		repo := i.typeDefs.WithTx(tx)
 
 		td, err := repo.GetForUpdate(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := uow.EnsureTenant(ctx, td.TenantID(), domaintypedef.AggregateType, in.ID); err != nil {
+		err = uow.EnsureTenant(ctx, td.TenantID(), domaintypedef.AggregateType, in.ID)
+		if err != nil {
 			return err
 		}
 		before := td.Snapshot()
@@ -192,56 +204,6 @@ func (i *Interactor) Restore(ctx context.Context, rawID string) (*domaintypedef.
 	return i.transition(ctx, rawID, activity.ActionRestored)
 }
 
-func (i *Interactor) transition(ctx context.Context, rawID string, action activity.Action) (*domaintypedef.Snapshot, error) {
-	id, err := valueobjects.ParseTypeDefinitionID(rawID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-
-	var snap domaintypedef.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
-		repo := i.typeDefs.WithTx(tx)
-
-		td, err := repo.GetForUpdate(ctx, id)
-		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, td.TenantID(), domaintypedef.AggregateType, rawID); err != nil {
-			return err
-		}
-		before := td.Snapshot()
-
-		var evts []events.Event
-		switch action {
-		case activity.ActionArchived:
-			evts, err = td.Archive(i.now())
-		default:
-			evts, err = td.Restore(i.now())
-		}
-		if err != nil {
-			return err
-		}
-		if err := repo.Save(ctx, td); err != nil {
-			return fmt.Errorf("save type definition: %w", err)
-		}
-
-		snap = td.Snapshot()
-		c.CollectEvents(evts...)
-		c.RecordChange(activity.Change{
-			Entity:   domaintypedef.AggregateType,
-			EntityID: td.ID().String(),
-			Action:   action,
-			Before:   before,
-			After:    snap,
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &snap, nil
-}
-
 // Get loads one type definition by ID.
 func (i *Interactor) Get(ctx context.Context, rawID string) (*domaintypedef.Snapshot, error) {
 	id, err := valueobjects.ParseTypeDefinitionID(rawID)
@@ -289,7 +251,8 @@ func (i *Interactor) EffectiveAttributes(ctx context.Context, rawID string) ([]E
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), domaintypedef.AggregateType, rawID); err != nil {
+	err = uow.EnsureTenant(ctx, t.TenantID(), domaintypedef.AggregateType, rawID)
+	if err != nil {
 		return nil, err
 	}
 	chain, err := Chain(ctx, i.typeDefs, t)
@@ -318,12 +281,9 @@ func (i *Interactor) EffectiveAttributes(ctx context.Context, rawID string) ([]E
 	// (ungrouped attributes sort first). The sort is stable, so attributes
 	// with equal (group, sort_order) — e.g. all ungrouped ones — keep their
 	// original declaration/inheritance order.
-	sort.SliceStable(out, func(x, y int) bool {
-		a, b := out[x].Attribute, out[y].Attribute
-		if a.Group != b.Group {
-			return a.Group < b.Group
-		}
-		return a.SortOrder < b.SortOrder
+	slices.SortStableFunc(out, func(x, y EffectiveAttribute) int {
+		a, b := x.Attribute, y.Attribute
+		return cmp.Or(cmp.Compare(a.Group, b.Group), cmp.Compare(a.SortOrder, b.SortOrder))
 	})
 	return out, nil
 }
@@ -338,7 +298,8 @@ func (i *Interactor) Children(ctx context.Context, rawID string) ([]domaintypede
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, parent.TenantID(), domaintypedef.AggregateType, rawID); err != nil {
+	err = uow.EnsureTenant(ctx, parent.TenantID(), domaintypedef.AggregateType, rawID)
+	if err != nil {
 		return nil, err
 	}
 	children, err := i.typeDefs.ListChildren(ctx, id)
@@ -392,4 +353,55 @@ func (i *Interactor) List(ctx context.Context, in ListInput) (*ListOutput, error
 		out.Items = append(out.Items, td.Snapshot())
 	}
 	return out, nil
+}
+
+func (i *Interactor) transition(ctx context.Context, rawID string, action activity.Action) (*domaintypedef.Snapshot, error) {
+	id, err := valueobjects.ParseTypeDefinitionID(rawID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+
+	var snap domaintypedef.Snapshot
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
+		repo := i.typeDefs.WithTx(tx)
+
+		td, err := repo.GetForUpdate(ctx, id)
+		if err != nil {
+			return err
+		}
+		err = uow.EnsureTenant(ctx, td.TenantID(), domaintypedef.AggregateType, rawID)
+		if err != nil {
+			return err
+		}
+		before := td.Snapshot()
+
+		var evts []events.Event
+		switch action {
+		case activity.ActionArchived:
+			evts, err = td.Archive(i.now())
+		default:
+			evts, err = td.Restore(i.now())
+		}
+		if err != nil {
+			return err
+		}
+		if err := repo.Save(ctx, td); err != nil {
+			return fmt.Errorf("save type definition: %w", err)
+		}
+
+		snap = td.Snapshot()
+		c.CollectEvents(evts...)
+		c.RecordChange(activity.Change{
+			Entity:   domaintypedef.AggregateType,
+			EntityID: td.ID().String(),
+			Action:   action,
+			Before:   before,
+			After:    snap,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
 }

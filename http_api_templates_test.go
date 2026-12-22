@@ -30,7 +30,7 @@ func TestTemplateEndpoints(t *testing.T) {
 		})
 
 		Convey("When one is read by name", func() {
-			name := a.get("/api/v1/schema/templates").items(t)[0].(map[string]any)["name"].(string)
+			name := as[string](as[map[string]any](a.get("/api/v1/schema/templates").items(t)[0])["name"])
 			resp := a.get("/api/v1/schema/templates/" + name)
 
 			Convey("Then it is returned", func() {
@@ -48,7 +48,7 @@ func TestTemplateEndpoints(t *testing.T) {
 		})
 
 		Convey("When a template is applied", func() {
-			name := a.get("/api/v1/schema/templates").items(t)[0].(map[string]any)["name"].(string)
+			name := as[string](as[map[string]any](a.get("/api/v1/schema/templates").items(t)[0])["name"])
 			resp := a.post("/api/v1/schema/templates/"+name+"/apply", nil)
 
 			Convey("Then the schema is created", func() {

@@ -8,6 +8,7 @@ package appctx
 
 import (
 	"context"
+	"errors"
 
 	appquery "github.com/zkrebbekx/flexitype/application/query"
 	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
@@ -38,6 +39,23 @@ type Repositories struct {
 	// SchemaVersions reports a tenant's persisted schema version; the GraphQL
 	// engine reads it to keep its per-replica schema cache correct (issue #192).
 	SchemaVersions SchemaVersionReader
+}
+
+// ErrNoValueReader reports a value repository whose transaction-bound view
+// does not implement ValueReader: a backend wiring error.
+var ErrNoValueReader = errors.New("appctx: the value repository has no ValueReader view")
+
+// ReaderOf returns the ValueReader view of a value repository, usually one
+// bound to a transaction, so that its reads observe the unit of work's
+// uncommitted writes. It returns ErrNoValueReader for a backend that does
+// not implement the view. A rule that refuses writes must fail closed on
+// such a backend, never pass silently.
+func ReaderOf(values domainvalue.Repository) (ValueReader, error) {
+	reads, ok := values.(ValueReader)
+	if !ok {
+		return nil, ErrNoValueReader
+	}
+	return reads, nil
 }
 
 // ValueReader is the application-owned read-model port over stored attribute

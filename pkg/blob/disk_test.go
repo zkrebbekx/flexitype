@@ -3,7 +3,6 @@ package blob
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -12,6 +11,12 @@ import (
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
+)
+
+// Errors that this file's tests inject.
+var (
+	errSourceExploded = errors.New("source exploded")
+	errBoom           = errors.New("boom")
 )
 
 // errReader fails partway through so Put's io.Copy error path is exercised.
@@ -136,6 +141,18 @@ func TestDiskStore(t *testing.T) {
 			})
 		})
 
+		Convey("When a directory under the root is a symlink to a directory outside it", func() {
+			outside := t.TempDir()
+			So(os.Symlink(outside, filepath.Join(root, "escape")), ShouldBeNil)
+			putErr := store.Put(ctx, "escape/planted", strings.NewReader("owned"), "text/plain")
+
+			Convey("Then Put fails and writes nothing outside the root", func() {
+				So(putErr, ShouldNotBeNil)
+				_, statErr := os.Stat(filepath.Join(outside, "planted"))
+				So(os.IsNotExist(statErr), ShouldBeTrue)
+			})
+		})
+
 		Convey("When a key retains a literal .. component after cleaning", func() {
 			Convey("Then every operation rejects it as an invalid key", func() {
 				for _, key := range []string{"v1/..hidden/file", "..secret"} {
@@ -174,7 +191,7 @@ func TestDiskStore(t *testing.T) {
 		})
 
 		Convey("When the reader fails mid-copy", func() {
-			sentinel := fmt.Errorf("source exploded")
+			sentinel := errSourceExploded
 			putErr := store.Put(ctx, "partial", errReader{err: sentinel}, "text/plain")
 
 			Convey("Then Put wraps the reader error", func() {
@@ -250,7 +267,7 @@ func TestMemoryStore(t *testing.T) {
 		})
 
 		Convey("When the reader fails", func() {
-			err := store.Put(ctx, "k", errReader{err: fmt.Errorf("boom")}, "text/plain")
+			err := store.Put(ctx, "k", errReader{err: errBoom}, "text/plain")
 
 			Convey("Then Put wraps the read error", func() {
 				So(err, ShouldNotBeNil)
@@ -309,7 +326,7 @@ func TestDiskStoreRefusesAnUnwritableRoot(t *testing.T) {
 				So(store, ShouldNotBeNil)
 			})
 
-			Convey("And the probe file it wrote is gone", func() {
+			Convey("Then the probe file it wrote is gone", func() {
 				So(err, ShouldBeNil)
 				entries, readErr := os.ReadDir(root)
 				So(readErr, ShouldBeNil)

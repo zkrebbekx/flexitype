@@ -43,7 +43,8 @@ func (c *captureHandler) types() []events.Type {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]events.Type, 0, len(c.seen))
-	for _, e := range c.seen {
+	for i := range c.seen {
+		e := &c.seen[i]
 		out = append(out, e.Type)
 	}
 	return out
@@ -64,7 +65,7 @@ func (p *capturePublisher) Publish(_ context.Context, topic string, message []by
 	return nil
 }
 
-func (p *capturePublisher) snapshot() ([]string, [][]byte) {
+func (p *capturePublisher) snapshot() (eventTypes []string, payloads [][]byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.topics...), append([][]byte(nil), p.bodies...)
@@ -331,6 +332,8 @@ func TestFacadeChangeSetScheduler(t *testing.T) {
 			done := make(chan struct{})
 			go func() { defer close(done); svc.RunChangeSetScheduler(ctx, time.Millisecond) }()
 
+			// The scheduler has no tick signal; the test lets it tick before it cancels.
+			// ast-grep-ignore: no-sleep-in-tests
 			time.Sleep(30 * time.Millisecond) // let several ticks fire
 			cancel()
 
@@ -371,7 +374,7 @@ func TestFacadeAPIHandlerDefaults(t *testing.T) {
 			defer srv.Close()
 
 			Convey("Then defaults are filled in and the liveness probe serves", func() {
-				resp, err := http.Get(srv.URL + "/healthz")
+				resp, err := httpGet(http.DefaultClient, srv.URL+"/healthz")
 				So(err, ShouldBeNil)
 				defer func() { _ = resp.Body.Close() }()
 				So(resp.StatusCode, ShouldEqual, http.StatusOK)
@@ -387,7 +390,7 @@ func TestFacadeAPIHandlerDefaults(t *testing.T) {
 			Convey("Then the handler is still built and serves the API", func() {
 				So(handler, ShouldNotBeNil)
 
-				resp, err := http.Get(srv.URL + "/readyz")
+				resp, err := httpGet(http.DefaultClient, srv.URL+"/readyz")
 				So(err, ShouldBeNil)
 				defer func() { _ = resp.Body.Close() }()
 				So(resp.StatusCode, ShouldBeLessThan, 500)

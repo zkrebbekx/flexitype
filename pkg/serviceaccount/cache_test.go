@@ -3,12 +3,16 @@ package serviceaccount
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
+)
+
+// Errors that this file's tests inject.
+var (
+	errRevoked = errors.New("revoked")
 )
 
 // ctxRecordingAuth is a context-aware store that records the context it was
@@ -36,7 +40,7 @@ func TestCachingAuthenticatorThreadsContext(t *testing.T) {
 		ctxAuth, ok := auth.(AuthenticatorCtx)
 		So(ok, ShouldBeTrue)
 
-		Convey("A cancelled context reaches the store and is honored", func() {
+		Convey("Then a cancelled context reaches the store and is honored", func() {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			_, err := ctxAuth.AuthenticateCtx(ctx, "ft_acct_secret")
@@ -44,7 +48,7 @@ func TestCachingAuthenticatorThreadsContext(t *testing.T) {
 			So(errors.Is(err, context.Canceled), ShouldBeTrue)
 		})
 
-		Convey("A live context is passed through to the store on a cache miss", func() {
+		Convey("Then a live context is passed through to the store on a cache miss", func() {
 			type ctxKey struct{}
 			ctx := context.WithValue(context.Background(), ctxKey{}, "v")
 			acct, err := ctxAuth.AuthenticateCtx(ctx, "ft_acct_secret")
@@ -65,7 +69,7 @@ type countingAuth struct {
 func (c *countingAuth) Authenticate(_ string) (Account, error) {
 	c.calls.Add(1)
 	if c.revoked.Load() {
-		return Account{}, fmt.Errorf("revoked")
+		return Account{}, errRevoked
 	}
 	return Account{ID: "acct", Name: "svc"}, nil
 }
@@ -103,7 +107,7 @@ func TestCachingAuthenticator(t *testing.T) {
 				So(err, ShouldBeNil)
 			})
 
-			Convey("But once the TTL elapses the revocation takes effect", func() {
+			Convey("Then once the TTL elapses the revocation takes effect", func() {
 				now = now.Add(31 * time.Second)
 				_, err := c.Authenticate("ft_acct_secret")
 				So(err, ShouldNotBeNil)

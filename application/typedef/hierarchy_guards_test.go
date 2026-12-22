@@ -13,12 +13,18 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 )
 
+// Errors that this file's tests inject.
+var (
+	errDatabaseIsDown = errors.New("database is down")
+)
+
 // failingRepo wraps a repository and fails the reads the hierarchy walkers
 // depend on, so their error propagation can be observed. A walker that
 // swallowed a read failure would silently return a TRUNCATED lineage, and an
 // effective-attribute set built from it would be missing inherited attributes.
 type failingRepo struct {
 	domaintypedef.Repository
+
 	getErr   error
 	childErr error
 }
@@ -108,7 +114,7 @@ func TestHierarchyWalkPropagatesRepositoryFailures(t *testing.T) {
 		leaf := mustType(t, repo, "bike", root)
 
 		Convey("When loading a parent fails mid-walk", func() {
-			failing := &failingRepo{Repository: repo, getErr: errors.New("database is down")}
+			failing := &failingRepo{Repository: repo, getErr: errDatabaseIsDown}
 
 			Convey("Then every walker surfaces the failure rather than a truncated lineage", func() {
 				_, err := Ancestors(ctx, failing, leaf)
@@ -127,7 +133,7 @@ func TestHierarchyWalkPropagatesRepositoryFailures(t *testing.T) {
 		})
 
 		Convey("When listing subtypes fails", func() {
-			failing := &failingRepo{Repository: repo, childErr: errors.New("database is down")}
+			failing := &failingRepo{Repository: repo, childErr: errDatabaseIsDown}
 			_, err := Descendants(ctx, failing, root)
 
 			Convey("Then the failure propagates rather than yielding a partial tree", func() {

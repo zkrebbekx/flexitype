@@ -4,8 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,11 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errAttributeDefinitionRepositoryGetForUpdateRequires = errors.New("attribute definition repository: GetForUpdate requires a transaction")
 )
 
 const attrColumns = `id, tenant_id, type_definition_id, internal_name, display_name, description,
@@ -115,18 +121,21 @@ type attrListFilter struct {
 	Cursor           string   `json:"cursor,omitempty"`
 }
 
-func (f attrListFilter) key() string {
-	sort.Strings(f.InternalNames)
-	sort.Strings(f.DataTypes)
-	b, _ := json.Marshal(f)
-	return string(b)
+func (f attrListFilter) key() (string, error) {
+	slices.Sort(f.InternalNames)
+	slices.Sort(f.DataTypes)
+	b, err := json.Marshal(f)
+	if err != nil {
+		return "", fmt.Errorf("encode list filter: %w", err)
+	}
+	return string(b), nil
 }
 
-func (f attrListFilter) where() ([]string, []any) {
-	where := []string{"tenant_id = ?"}
+func (f attrListFilter) where() (clauses []string, clauseArgs []any) {
+	where := []string{tenantFilter}
 	args := []any{f.Tenant}
 	if !f.IncludeArchived {
-		where = append(where, "archived_at IS NULL")
+		where = append(where, notArchived)
 	}
 	if f.TypeDefinitionID != "" {
 		where = append(where, "type_definition_id = ?")
@@ -147,16 +156,16 @@ func (f attrListFilter) where() ([]string, []any) {
 	return where, args
 }
 
-func (f attrListFilter) arm(key string) (string, []any, error) {
+func (f attrListFilter) arm(key string) (query string, queryArgs []any, err error) {
 	where, filterArgs := f.where()
 	args := append([]any{key}, filterArgs...)
-	where, args, err := keysetWhere(where, args, idKeyset, f.Cursor)
+	where, args, err = keysetWhere(where, args, idKeyset(), f.Cursor)
 	if err != nil {
 		return "", nil, err
 	}
 	args = append(args, f.Limit+1)
 
-	query := `(SELECT ?::text AS loader_key, ` + attrColumns + `
+	query = `(SELECT ?::text AS loader_key, ` + attrColumns + `
 	 FROM flexitype_attribute_definition
 	 WHERE ` + strings.Join(where, " AND ") + `
 	 ORDER BY id
@@ -164,7 +173,7 @@ func (f attrListFilter) arm(key string) (string, []any, error) {
 	return query, args, nil
 }
 
-func (f attrListFilter) countQuery() (string, []any) {
+func (f attrListFilter) countQuery() (query string, queryArgs []any) {
 	where, args := f.where()
 	return `SELECT count(*) FROM flexitype_attribute_definition WHERE ` + strings.Join(where, " AND "), args
 }
@@ -194,161 +203,9 @@ func (r *attributeDefinitionRepository) WithTx(tx db.Tx) domainattribute.Reposit
 	return &attributeDefinitionRepository{q: txExecer(tx), inTx: true}
 }
 
-func (r *attributeDefinitionRepository) batchByID(ctx context.Context, ids []string) (map[string]domainattribute.Snapshot, error) {
-	var rows []attrRow
-	query := bind(`SELECT ` + attrColumns + ` FROM flexitype_attribute_definition WHERE id = ANY(?)`)
-	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
-		return nil, fmt.Errorf("batch attribute definitions by id: %w", err)
-	}
-	out := make(map[string]domainattribute.Snapshot, len(rows))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		out[row.ID.String()] = snap
-	}
-	return out, nil
-}
-
-func (r *attributeDefinitionRepository) batchByName(ctx context.Context, keys []nameKey) (map[nameKey]domainattribute.Snapshot, error) {
-	tuples := make([]string, 0, len(keys))
-	args := make([]any, 0, len(keys)*2)
-	for _, k := range keys {
-		tuples = append(tuples, "(?, ?)")
-		args = append(args, k.Scope, k.Name) // Scope carries the type definition ID here.
-	}
-	query := bind(`SELECT ` + attrColumns + ` FROM flexitype_attribute_definition
-	 WHERE archived_at IS NULL AND (type_definition_id, internal_name) IN (` + strings.Join(tuples, ", ") + `)`)
-
-	var rows []attrRow
-	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
-		return nil, fmt.Errorf("batch attribute definitions by name: %w", err)
-	}
-	out := make(map[nameKey]domainattribute.Snapshot, len(rows))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		out[nameKey{Scope: row.TypeDefinitionID.String(), Name: row.InternalName}] = snap
-	}
-	return out, nil
-}
-
-// batchByTypePage collapses per-type-definition attribute pages into one
-// windowed query per (limit, offset) group.
-func (r *attributeDefinitionRepository) batchByTypePage(ctx context.Context, keys []pageKey) (map[pageKey]pagedResult[domainattribute.Snapshot], error) {
-	out := make(map[pageKey]pagedResult[domainattribute.Snapshot], len(keys))
-
-	for group, parents := range pageKeyGroups(keys) {
-		limit, _ := strconv.Atoi(group[0])
-		cursor := group[1]
-		wantTotal := group[2] == "true"
-		inner := []string{"type_definition_id = ANY(?)", "archived_at IS NULL"}
-		qargs := []any{pq.Array(parents)}
-		inner, qargs, err := keysetWhere(inner, qargs, idKeyset, cursor)
-		if err != nil {
-			return nil, err
-		}
-		query := bind(`SELECT * FROM (
-		   SELECT ` + attrColumns + `,
-		          row_number() OVER (PARTITION BY type_definition_id ORDER BY id) AS rn
-		   FROM flexitype_attribute_definition
-		   WHERE ` + strings.Join(inner, " AND ") + `
-		 ) w
-		 WHERE rn <= ?
-		 ORDER BY type_definition_id, rn`)
-		qargs = append(qargs, limit+1)
-
-		var rows []struct {
-			attrRow
-			RN int `db:"rn"`
-		}
-		if err := r.q.SelectContext(ctx, &rows, query, qargs...); err != nil {
-			return nil, fmt.Errorf("batch attributes by type definition: %w", err)
-		}
-
-		results := make(map[string]pagedResult[domainattribute.Snapshot], len(parents))
-		for _, row := range rows {
-			snap, err := row.snapshot()
-			if err != nil {
-				return nil, err
-			}
-			parent := row.TypeDefinitionID.String()
-			pr := results[parent]
-			pr.Items = append(pr.Items, snap)
-			results[parent] = pr
-		}
-
-		// The count is per partition and independent of the keyset cursor, so
-		// it is run once per group only when a caller asked for the total.
-		totals := map[string]int{}
-		if wantTotal {
-			var trows []struct {
-				TypeDefinitionID ulid.ID `db:"type_definition_id"`
-				Count            int     `db:"count"`
-			}
-			if err := r.q.SelectContext(ctx, &trows, bind(
-				`SELECT type_definition_id, count(*) AS count FROM flexitype_attribute_definition
-				 WHERE type_definition_id = ANY(?) AND archived_at IS NULL
-				 GROUP BY type_definition_id`), pq.Array(parents)); err != nil {
-				return nil, fmt.Errorf("count attributes by type definition: %w", err)
-			}
-			for _, t := range trows {
-				totals[t.TypeDefinitionID.String()] = t.Count
-			}
-		}
-		for _, parent := range parents {
-			pr := results[parent]
-			pr.Total = totals[parent]
-			out[pageKey{Parent: parent, Limit: limit, Cursor: cursor, WantTotal: wantTotal}] = pr
-		}
-	}
-	return out, nil
-}
-
-// batchList runs every unique filter key as one UNION ALL statement.
-func (r *attributeDefinitionRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainattribute.Snapshot], error) {
-	arms := make([]string, 0, len(keys))
-	var args []any
-	for _, key := range keys {
-		var f attrListFilter
-		if err := json.Unmarshal([]byte(key), &f); err != nil {
-			return nil, fmt.Errorf("decode list key: %w", err)
-		}
-		arm, armArgs, err := f.arm(key)
-		if err != nil {
-			return nil, err
-		}
-		arms = append(arms, arm)
-		args = append(args, armArgs...)
-	}
-
-	var rows []struct {
-		LoaderKey string `db:"loader_key"`
-		attrRow
-	}
-	if err := r.q.SelectContext(ctx, &rows, bind(strings.Join(arms, "\nUNION ALL\n")), args...); err != nil {
-		return nil, fmt.Errorf("batch list attribute definitions: %w", err)
-	}
-
-	out := make(map[string]pagedResult[domainattribute.Snapshot], len(keys))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		pr := out[row.LoaderKey]
-		pr.Items = append(pr.Items, snap)
-		out[row.LoaderKey] = pr
-	}
-	return out, nil
-}
-
 func (r *attributeDefinitionRepository) Get(ctx context.Context, id valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	if r.inTx {
-		return r.getDirect(ctx, id, false)
+		return r.getDirect(ctx, id, noLock)
 	}
 	snap, err := load(ctx, r.byID, id.String())
 	if err != nil {
@@ -390,46 +247,14 @@ func (r *attributeDefinitionRepository) GetMany(ctx context.Context, ids []value
 
 func (r *attributeDefinitionRepository) GetForUpdate(ctx context.Context, id valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	if !r.inTx {
-		return nil, fmt.Errorf("attribute definition repository: GetForUpdate requires a transaction")
+		return nil, errAttributeDefinitionRepositoryGetForUpdateRequires
 	}
-	return r.getDirect(ctx, id, true)
-}
-
-func (r *attributeDefinitionRepository) getDirect(ctx context.Context, id valueobjects.AttributeDefinitionID, forUpdate bool) (*domainattribute.Definition, error) {
-	query := `SELECT ` + attrColumns + ` FROM flexitype_attribute_definition WHERE id = ?`
-	if forUpdate {
-		query += " FOR UPDATE"
-	}
-	var row attrRow
-	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
-		if isNoRows(err) {
-			return nil, domainerrors.NewNotFound(domainattribute.AggregateType, id.String())
-		}
-		return nil, fmt.Errorf("get attribute definition: %w", err)
-	}
-	snap, err := row.snapshot()
-	if err != nil {
-		return nil, err
-	}
-	return domainattribute.Rehydrate(snap), nil
+	return r.getDirect(ctx, id, lockForUpdate)
 }
 
 func (r *attributeDefinitionRepository) GetByInternalName(ctx context.Context, typeDefID valueobjects.TypeDefinitionID, internalName string) (*domainattribute.Definition, error) {
 	if r.inTx {
-		query := bind(`SELECT ` + attrColumns + ` FROM flexitype_attribute_definition
-		 WHERE type_definition_id = ? AND internal_name = ? AND archived_at IS NULL`)
-		var row attrRow
-		if err := r.q.GetContext(ctx, &row, query, typeDefID.String(), internalName); err != nil {
-			if isNoRows(err) {
-				return nil, domainerrors.NewNotFound(domainattribute.AggregateType, internalName)
-			}
-			return nil, fmt.Errorf("get attribute definition by name: %w", err)
-		}
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		return domainattribute.Rehydrate(snap), nil
+		return r.getByNameDirect(ctx, typeDefID, internalName)
 	}
 
 	snap, err := load(ctx, r.byName, nameKey{Scope: typeDefID.String(), Name: internalName})
@@ -445,24 +270,15 @@ func (r *attributeDefinitionRepository) GetByInternalName(ctx context.Context, t
 func (r *attributeDefinitionRepository) ListByTypeDefinition(ctx context.Context, typeDefID valueobjects.TypeDefinitionID, page db.Page) ([]*domainattribute.Definition, int, error) {
 	key := pageKey{Parent: typeDefID.String(), Limit: page.Limit, Cursor: page.Cursor, WantTotal: page.WantTotal}
 
-	var result pagedResult[domainattribute.Snapshot]
-	if r.inTx {
-		fetched, err := r.batchByTypePage(ctx, []pageKey{key})
-		if err != nil {
-			return nil, 0, err
-		}
-		result = fetched[key]
-	} else {
-		var err error
-		result, err = load(ctx, r.byTypePage, key)
-		if err != nil {
-			return nil, 0, err
-		}
+	result, err := pageFor(ctx, r.inTx, r.batchByTypePage, r.byTypePage, key)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	out := make([]*domainattribute.Definition, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domainattribute.Rehydrate(snap))
+	for i := range result.Items {
+		snap := &result.Items[i]
+		out = append(out, domainattribute.Rehydrate(*snap))
 	}
 	// The per-partition total was computed in the windowed batch only when the
 	// page asked for it.
@@ -475,43 +291,26 @@ func (r *attributeDefinitionRepository) List(ctx context.Context, filter domaina
 		dataTypes = append(dataTypes, dt.String())
 	}
 	f := attrListFilter{
-		Tenant:          filter.TenantID.String(),
-		InternalNames:   filter.InternalNames,
-		DataTypes:       dataTypes,
-		UnitFamilyID:    filter.UnitFamilyID,
-		IncludeArchived: filter.IncludeArchived,
-		Limit:           page.Limit,
-		Cursor:          page.Cursor,
+		Tenant:           filter.TenantID.String(),
+		InternalNames:    filter.InternalNames,
+		DataTypes:        dataTypes,
+		UnitFamilyID:     filter.UnitFamilyID,
+		IncludeArchived:  filter.IncludeArchived,
+		Limit:            page.Limit,
+		Cursor:           page.Cursor,
+		TypeDefinitionID: idString(filter.TypeDefinitionID),
 	}
-	if !filter.TypeDefinitionID.IsZero() {
-		f.TypeDefinitionID = filter.TypeDefinitionID.String()
-	}
-	key := f.key()
-
-	var result pagedResult[domainattribute.Snapshot]
-	var err error
-	if r.inTx {
-		fetched, ferr := r.batchList(ctx, []string{key})
-		if ferr != nil {
-			return nil, 0, ferr
-		}
-		result = fetched[key]
-	} else {
-		result, err = load(ctx, r.byList, key)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-
-	out := make([]*domainattribute.Definition, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domainattribute.Rehydrate(snap))
-	}
-	total, err := countIf(ctx, r.q, page.WantTotal, f.countQuery)
+	key, err := f.key()
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, total, nil
+
+	result, err := pageFor(ctx, r.inTx, r.batchList, r.byList, key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return rehydratedPage(ctx, r.q, page, result, domainattribute.Rehydrate, f.countQuery)
 }
 
 func (r *attributeDefinitionRepository) Save(ctx context.Context, a *domainattribute.Definition) error {
@@ -573,4 +372,183 @@ func (r *attributeDefinitionRepository) Save(ctx context.Context, a *domainattri
 		return fmt.Errorf("save attribute definition: %w", err)
 	}
 	return nil
+}
+
+// getByNameDirect reads a live definition by name inside the transaction,
+// so the read sees the transaction's own writes.
+func (r *attributeDefinitionRepository) getByNameDirect(ctx context.Context, typeDefID valueobjects.TypeDefinitionID, internalName string) (*domainattribute.Definition, error) {
+	query := bind(`SELECT ` + attrColumns + ` FROM flexitype_attribute_definition
+	 WHERE type_definition_id = ? AND internal_name = ? AND archived_at IS NULL`)
+	var row attrRow
+	if err := r.q.GetContext(ctx, &row, query, typeDefID.String(), internalName); err != nil {
+		if isNoRows(err) {
+			return nil, domainerrors.NewNotFound(domainattribute.AggregateType, internalName)
+		}
+		return nil, fmt.Errorf("get attribute definition by name: %w", err)
+	}
+	snap, err := row.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return domainattribute.Rehydrate(snap), nil
+}
+
+func (r *attributeDefinitionRepository) batchByID(ctx context.Context, ids []string) (map[string]domainattribute.Snapshot, error) {
+	var rows []attrRow
+	query := bind(`SELECT ` + attrColumns + ` FROM flexitype_attribute_definition WHERE id = ANY(?)`)
+	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
+		return nil, fmt.Errorf("batch attribute definitions by id: %w", err)
+	}
+	out := make(map[string]domainattribute.Snapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		snap, err := row.snapshot()
+		if err != nil {
+			return nil, err
+		}
+		out[row.ID.String()] = snap
+	}
+	return out, nil
+}
+
+func (r *attributeDefinitionRepository) batchByName(ctx context.Context, keys []nameKey) (map[nameKey]domainattribute.Snapshot, error) {
+	tuples := make([]string, 0, len(keys))
+	args := make([]any, 0, len(keys)*2)
+	for _, k := range keys {
+		tuples = append(tuples, "(?, ?)")
+		args = append(args, k.Scope, k.Name) // Scope carries the type definition ID here.
+	}
+	query := bind(`SELECT ` + attrColumns + ` FROM flexitype_attribute_definition
+	 WHERE archived_at IS NULL AND (type_definition_id, internal_name) IN (` + strings.Join(tuples, ", ") + `)`)
+
+	var rows []attrRow
+	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, fmt.Errorf("batch attribute definitions by name: %w", err)
+	}
+	out := make(map[nameKey]domainattribute.Snapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		snap, err := row.snapshot()
+		if err != nil {
+			return nil, err
+		}
+		out[nameKey{Scope: row.TypeDefinitionID.String(), Name: row.InternalName}] = snap
+	}
+	return out, nil
+}
+
+// batchByTypePage collapses per-type-definition attribute pages into one
+// windowed query per (limit, offset) group.
+func (r *attributeDefinitionRepository) batchByTypePage(ctx context.Context, keys []pageKey) (map[pageKey]pagedResult[domainattribute.Snapshot], error) {
+	out := make(map[pageKey]pagedResult[domainattribute.Snapshot], len(keys))
+
+	for group, parents := range pageKeyGroups(keys) {
+		limit, _ := strconv.Atoi(group[0])
+		cursor := group[1]
+		wantTotal := group[2] == "true"
+		inner := []string{"type_definition_id = ANY(?)", notArchived}
+		qargs := []any{pq.Array(parents)}
+		inner, qargs, err := keysetWhere(inner, qargs, idKeyset(), cursor)
+		if err != nil {
+			return nil, err
+		}
+		query := bind(`SELECT * FROM (
+		   SELECT ` + attrColumns + `,
+		          row_number() OVER (PARTITION BY type_definition_id ORDER BY id) AS rn
+		   FROM flexitype_attribute_definition
+		   WHERE ` + strings.Join(inner, " AND ") + `
+		 ) w
+		 WHERE rn <= ?
+		 ORDER BY type_definition_id, rn`)
+		qargs = append(qargs, limit+1)
+
+		var rows []struct {
+			attrRow
+
+			RN int `db:"rn"`
+		}
+		if err := r.q.SelectContext(ctx, &rows, query, qargs...); err != nil {
+			return nil, fmt.Errorf("batch attributes by type definition: %w", err)
+		}
+
+		results := make(map[string]pagedResult[domainattribute.Snapshot], len(parents))
+		for i := range rows {
+			row := &rows[i]
+			snap, err := row.snapshot()
+			if err != nil {
+				return nil, err
+			}
+			parent := row.TypeDefinitionID.String()
+			pr := results[parent]
+			pr.Items = append(pr.Items, snap)
+			results[parent] = pr
+		}
+
+		// The count is per partition and independent of the keyset cursor, so
+		// it is run once per group only when a caller asked for the total.
+		totals := map[string]int{}
+		if wantTotal {
+			var trows []struct {
+				TypeDefinitionID ulid.ID `db:"type_definition_id"`
+				Count            int     `db:"count"`
+			}
+			err := r.q.SelectContext(ctx, &trows, bind(
+				`SELECT type_definition_id, count(*) AS count FROM flexitype_attribute_definition
+				 WHERE type_definition_id = ANY(?) AND archived_at IS NULL
+				 GROUP BY type_definition_id`), pq.Array(parents))
+			if err != nil {
+				return nil, fmt.Errorf("count attributes by type definition: %w", err)
+			}
+			for _, t := range trows {
+				totals[t.TypeDefinitionID.String()] = t.Count
+			}
+		}
+		for _, parent := range parents {
+			pr := results[parent]
+			pr.Total = totals[parent]
+			out[pageKey{Parent: parent, Limit: limit, Cursor: cursor, WantTotal: wantTotal}] = pr
+		}
+	}
+	return out, nil
+}
+
+// batchList runs every unique filter key as one UNION ALL statement.
+func (r *attributeDefinitionRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainattribute.Snapshot], error) {
+	query, args, err := unionOfArms[attrListFilter](keys)
+	if err != nil {
+		return nil, err
+	}
+	var rows []attrRowKeyed
+	if err := r.q.SelectContext(ctx, &rows, bind(query), args...); err != nil {
+		return nil, fmt.Errorf("batch list attribute definitions: %w", err)
+	}
+	return groupByLoaderKey[attrRowKeyed, domainattribute.Snapshot](rows, len(keys))
+}
+
+// attrRowKeyed is one row of a batched list, tagged with the loader key it answers.
+type attrRowKeyed struct {
+	attrRow
+
+	LoaderKey string `db:"loader_key"`
+}
+
+func (r *attrRowKeyed) loaderKey() string { return r.LoaderKey }
+
+func (r *attrRowKeyed) loaded() (domainattribute.Snapshot, error) { return r.snapshot() }
+
+func (r *attributeDefinitionRepository) getDirect(ctx context.Context, id valueobjects.AttributeDefinitionID, lock rowLock) (*domainattribute.Definition, error) {
+	query := `SELECT ` + attrColumns + ` FROM flexitype_attribute_definition WHERE id = ?`
+	query += string(lock)
+	var row attrRow
+	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
+		if isNoRows(err) {
+			return nil, domainerrors.NewNotFound(domainattribute.AggregateType, id.String())
+		}
+		return nil, fmt.Errorf("get attribute definition: %w", err)
+	}
+	snap, err := row.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return domainattribute.Rehydrate(snap), nil
 }

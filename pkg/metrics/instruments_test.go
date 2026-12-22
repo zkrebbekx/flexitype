@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,7 +16,7 @@ import (
 func scrape(t *testing.T, m *Metrics) string {
 	t.Helper()
 	w := httptest.NewRecorder()
-	m.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	m.Handler().ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", http.NoBody))
 	if w.Code != http.StatusOK {
 		t.Fatalf("scrape returned %d", w.Code)
 	}
@@ -25,7 +26,7 @@ func scrape(t *testing.T, m *Metrics) string {
 // seriesValue pulls one series' value out of the exposition text. It returns
 // -1 when the series is absent, which is distinguishable from a real 0.
 func seriesValue(body, series string) float64 {
-	for _, line := range strings.Split(body, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		name, value, ok := strings.Cut(line, " ")
 		if !ok || name != series {
 			continue
@@ -77,7 +78,7 @@ func TestTenantCounters(t *testing.T) {
 			})
 
 			Convey("Then extra collectors registered on it show up on scrape", func() {
-				reg.MustRegister(&deliveryCollector{stats: fakeStats{depth: DeliveryDepth{OutboxPending: 9}}})
+				reg.MustRegister(newDeliveryCollector(fakeStats{depth: DeliveryDepth{OutboxPending: 9}}))
 				So(seriesValue(scrape(t, m), "flexitype_outbox_pending"), ShouldEqual, 9)
 			})
 		})
@@ -155,12 +156,12 @@ func TestStatusWriter(t *testing.T) {
 		handler := m.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("chunk"))
-			w.(http.Flusher).Flush()
+			as[http.Flusher](w).Flush()
 		}))
 
 		Convey("When the response is streamed outside any chi route", func() {
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/events", nil))
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/events", http.NoBody))
 			body := scrape(t, m)
 
 			Convey("Then SSE still streams through and the request counts as unmatched", func() {

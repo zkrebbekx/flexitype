@@ -2,11 +2,18 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/zkrebbekx/flexitype/application/erasure"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/db"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errRedactionIncomplete = errors.New("rows still match after redaction")
 )
 
 // outboxEraser redacts an erased entity's values from the event log.
@@ -155,7 +162,8 @@ const redactChunk = 5000
 // success while the data is still there is exactly the failure erasure
 // cannot have.
 func redactChunked(ctx context.Context, tx db.Tx, what, table, setSQL string,
-	setArgs []any, whereSQL string, whereArgs []any) (int, error) {
+	setArgs []any, whereSQL string, whereArgs []any,
+) (int, error) {
 	q := txExecer(tx)
 	upd := bind(`WITH victim AS (
 	   SELECT id FROM ` + table + `
@@ -194,7 +202,7 @@ func redactChunked(ctx context.Context, tx db.Tx, what, table, setSQL string,
 		return total, fmt.Errorf("%s: %w", what, err)
 	}
 	if left > 0 {
-		return total, fmt.Errorf("%s: %d rows still match after redaction", what, left)
+		return total, xerr.New(errRedactionIncomplete, "%s: %d rows still match after redaction", what, left)
 	}
 	return total, nil
 }

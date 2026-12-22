@@ -163,7 +163,7 @@ func (a *API) getProductImage(w http.ResponseWriter, r *http.Request) {
 	var media struct {
 		ObjectKey string `json:"object_key"`
 	}
-	if err := json.Unmarshal(product.Image, &media); err != nil || media.ObjectKey == "" {
+	if verr := json.Unmarshal(product.Image, &media); verr != nil || media.ObjectKey == "" {
 		writeError(w, http.StatusNotFound, "no such image")
 		return
 	}
@@ -298,10 +298,17 @@ func (a *API) backfill(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"projected": count})
 }
 
+// writeJSON encodes body before it writes the header, so a value that cannot be
+// encoded becomes a 500 and not a success status with a broken body.
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
+	raw, err := json.Marshal(body)
+	if err != nil {
+		status = http.StatusInternalServerError
+		raw = []byte(`{"error":"internal error"}`)
+	}
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = w.Write(append(raw, '\n'))
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

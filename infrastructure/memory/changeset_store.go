@@ -2,7 +2,7 @@ package memory
 
 import (
 	"context"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -83,7 +83,7 @@ func (s *changesetStore) List(_ context.Context, tenant valueobjects.TenantID) (
 			out = append(out, cs)
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].CreatedAt.After(out[b].CreatedAt) })
+	slices.SortFunc(out, func(a, b changeset.ChangeSet) int { return b.CreatedAt.Compare(a.CreatedAt) })
 	return out, nil
 }
 
@@ -111,7 +111,7 @@ func (s *changesetStore) StalePublishing(_ context.Context, before time.Time) ([
 			out = append(out, cs)
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].UpdatedAt.Before(out[b].UpdatedAt) })
+	slices.SortFunc(out, func(a, b changeset.ChangeSet) int { return a.UpdatedAt.Compare(b.UpdatedAt) })
 	return out, nil
 }
 

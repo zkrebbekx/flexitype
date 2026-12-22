@@ -13,10 +13,9 @@ import (
 	domainrelationship "github.com/zkrebbekx/flexitype/domain/relationship"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // seedRelationshipDefinition inserts a relationship definition between two
@@ -37,16 +36,13 @@ func seedRelationshipDefinition(pool *sqlx.DB, tenant string, parentType, childT
 func seedRelationship(pool *sqlx.DB, tenant string, defID ulid.ID, parent, child string, archived bool) ulid.ID {
 	id := ulid.New()
 	now := time.Now().UTC()
-	var archivedAt any
-	if archived {
-		archivedAt = now
-	}
 	pool.MustExec(
 		`INSERT INTO flexitype_relationship
 		   (id, tenant_id, relationship_definition_id, parent_entity_id, child_entity_id,
 		    created_at, updated_at, archived_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $6, $7)`,
-		id.String(), tenant, defID.String(), parent, child, now, archivedAt)
+		 VALUES ($1, $2, $3, $4, $5, $6, $6,
+		         CASE WHEN $7::boolean THEN $6::timestamptz END)`,
+		id.String(), tenant, defID.String(), parent, child, now, archived)
 	return id
 }
 

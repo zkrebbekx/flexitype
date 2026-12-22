@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -12,13 +13,22 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
-// coreAttributes are the product fields the projection promotes to their own
-// column. Everything else a merchant declares on a subtype lands in the
-// attributes JSONB, which is how one storefront renders heterogeneous
-// schemas without knowing them in advance.
-var coreAttributes = map[string]bool{
-	"name": true, "description": true, "sku": true, "status": true,
-	"price": true, "currency": true, "in_stock": true, "image": true,
+// The errors that this file returns. Test for them with errors.Is.
+var (
+	errNoMerchant   = errors.New("no merchant registered for tenant")
+	errNotOnboarded = errors.New("tenant is not an onboarded merchant")
+)
+
+// isCoreAttribute reports whether name is a product field the projection
+// promotes to its own column. Everything else a merchant declares on a
+// subtype lands in the attributes JSONB, which is how one storefront renders
+// heterogeneous schemas without knowing them in advance.
+func isCoreAttribute(name string) bool {
+	switch name {
+	case "name", "description", "sku", "status", "price", "currency", "in_stock", "image":
+		return true
+	}
+	return false
 }
 
 // Projector rebuilds one catalog row from flexitype.
@@ -70,7 +80,7 @@ func (p *Projector) Project(ctx context.Context, tenant, typeID, entityID string
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("project %s/%s: tenant is not an onboarded merchant", tenant, entityID)
+		return fmt.Errorf("project %s/%s: %w", tenant, entityID, errNotOnboarded)
 	}
 
 	c, err := p.clients.get(ctx, tenant)
@@ -92,7 +102,8 @@ func (p *Projector) Project(ctx context.Context, tenant, typeID, entityID string
 	}
 	// An attribute the merchant added after the schema was cached is unknown
 	// here. Refresh once rather than projecting the new field as missing.
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		if _, known := schema.attrName[v.AttributeDefinitionID]; !known {
 			if schema, err = p.schemas.refresh(ctx, tenant, typeID); err != nil {
 				return err
@@ -117,7 +128,8 @@ func buildProduct(m Merchant, typeID, entityID string, schema typeSchema, values
 	}
 	extra := map[string]json.RawMessage{}
 
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		name, ok := schema.attrName[v.AttributeDefinitionID]
 		if !ok {
 			// An attribute this projector cannot name is still worth keeping,
@@ -133,7 +145,7 @@ func buildProduct(m Merchant, typeID, entityID string, schema typeSchema, values
 			extra[scopedKey(name, v.Locale, v.Channel)] = v.Value
 			continue
 		}
-		if !coreAttributes[name] {
+		if !isCoreAttribute(name) {
 			extra[name] = v.Value
 			continue
 		}
@@ -264,7 +276,8 @@ func (s *schemaCache) refresh(ctx context.Context, tenant, typeID string) (typeS
 		return typeSchema{}, fmt.Errorf("read attributes of %s: %w", typeID, err)
 	}
 	schema := typeSchema{internalName: def.InternalName, attrName: make(map[string]string, len(attrs))}
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		schema.attrName[a.Attribute.ID] = a.Attribute.InternalName
 	}
 	s.mu.Lock()
@@ -314,7 +327,7 @@ func (c *clientCache) get(ctx context.Context, tenant string) (*client.Client, e
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("no merchant registered for tenant %q", tenant)
+		return nil, fmt.Errorf("%w %q", errNoMerchant, tenant)
 	}
 	opts := []client.Option{client.WithToken(merchant.Token), client.WithUserAgent("marketplace-storefront")}
 	if c.timeout > 0 {

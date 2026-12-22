@@ -66,8 +66,6 @@ func TestPurgeSkipsNothingIntegration(t *testing.T) {
 		So(err, ShouldBeNil)
 		_, err = tx.ExecContext(context.Background(), `UPDATE flexitype_attribute_value SET value_int = 99 WHERE id = $1`, victim)
 		So(err, ShouldBeNil)
-		var holder int
-		So(tx.Get(&holder, `SELECT pg_backend_pid()`), ShouldBeNil)
 
 		Convey("When the entity is purged while that transaction commits", func() {
 			type result struct {
@@ -87,7 +85,7 @@ func TestPurgeSkipsNothingIntegration(t *testing.T) {
 			// Let the DELETE reach the locked row before releasing it, so the
 			// purge observes the post-UPDATE tuple version.
 			waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			So(testdb.AwaitBlocked(waitCtx, pool, holder), ShouldBeNil)
+			So(testdb.AwaitBlocked(waitCtx, tx), ShouldBeNil)
 			waitCancel()
 			So(tx.Commit(), ShouldBeNil)
 			got := <-done

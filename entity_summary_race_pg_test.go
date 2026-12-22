@@ -66,8 +66,6 @@ func TestEntitySummaryCountsAfterLockPostgres(t *testing.T) {
 			So(err, ShouldBeNil)
 			_, err = tx1.ExecContext(context.Background(), insertValue, ulid.New().String(), tenant, typeID, attr1, "e1")
 			So(err, ShouldBeNil) // T1's trigger ran; T1 holds the summary row lock.
-			var holder int
-			So(tx1.Get(&holder, `SELECT pg_backend_pid()`), ShouldBeNil)
 
 			done := make(chan error, 1)
 			go func() {
@@ -87,7 +85,7 @@ func TestEntitySummaryCountsAfterLockPostgres(t *testing.T) {
 
 			// Wait until T2 is blocked on T1's lock, then release it.
 			waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			So(testdb.AwaitBlocked(waitCtx, pool, holder), ShouldBeNil)
+			So(testdb.AwaitBlocked(waitCtx, tx1), ShouldBeNil)
 			waitCancel()
 			So(tx1.Commit(), ShouldBeNil)
 			So(<-done, ShouldBeNil)

@@ -14,7 +14,6 @@ import (
 	"github.com/zkrebbekx/flexitype/application/uow"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
@@ -147,12 +146,12 @@ func TestMediaKeyLockPostgres(t *testing.T) {
 					sawCommit <- committed.Load()
 				}()
 
-				// Wait until the waiter is blocked on the held lock, then commit.
-				holder, herr := testdb.AdvisoryHolder(ctx, pool, `hashtextextended('flexitype:media-key:' || 'k1', 0)`)
-				So(herr, ShouldBeNil)
-				waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				So(testdb.AwaitBlocked(waitCtx, pool, holder), ShouldBeNil)
-				waitCancel()
+				// Give the waiter time to block on the held lock, then commit.
+				// The holder is an opaque db.Tx, so testdb.AwaitBlocked cannot
+				// poll on it, and in CI a poll on a new connection finds none
+				// free (PgBouncer pool of two).
+				// ast-grep-ignore: no-sleep-in-tests
+				time.Sleep(150 * time.Millisecond)
 				committed.Store(true)
 				So(tx1.Commit(ctx), ShouldBeNil)
 

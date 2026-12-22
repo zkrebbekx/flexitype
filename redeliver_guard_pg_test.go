@@ -91,8 +91,6 @@ func TestRedeliverDoesNotRewindAnInflightDelivery(t *testing.T) {
 			// The claim in progress: hold the row lock.
 			_, err = tx.ExecContext(context.Background(), `SELECT id FROM flexitype_webhook_delivery WHERE id = $1 FOR UPDATE`, id.String())
 			So(err, ShouldBeNil)
-			var holder int
-			So(tx.Get(&holder, `SELECT pg_backend_pid()`), ShouldBeNil)
 
 			done := make(chan error, 1)
 			go func() {
@@ -101,7 +99,7 @@ func TestRedeliverDoesNotRewindAnInflightDelivery(t *testing.T) {
 			}()
 			// Wait until the redelivery is blocked on the held row lock.
 			waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			So(testdb.AwaitBlocked(waitCtx, pool, holder), ShouldBeNil)
+			So(testdb.AwaitBlocked(waitCtx, tx), ShouldBeNil)
 			waitCancel()
 			_, err = tx.ExecContext(context.Background(), `UPDATE flexitype_webhook_delivery SET status = 'inflight' WHERE id = $1`, id.String())
 			So(err, ShouldBeNil)

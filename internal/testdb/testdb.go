@@ -321,21 +321,29 @@ func truncateOnce(pool *sqlx.DB, stmt string) error {
 	return tx.Commit()
 }
 
-// AwaitBlocked waits until a session of the database is blocked by the
-// session with the PID holder, or until ctx ends. A test calls it in place of
-// a sleep, to know that a goroutine has reached the lock it must wait on.
+// AwaitBlocked waits until a session is blocked by the holder, or until ctx
+// ends. holder is the transaction that holds the lock; the poll runs on it.
+// A test calls AwaitBlocked in place of a sleep, to know that a goroutine has
+// reached the lock it must wait on.
 //
-// It asks pg_blocking_pids about the holder by PID, so a test of another
-// package that waits on its own locks in the same database does not satisfy
-// it.
-func AwaitBlocked(ctx context.Context, db *sqlx.DB, holder int) error {
+// The poll runs on the holder because the holder is idle while it waits. A
+// poll on a new connection can find no free connection: in CI, PgBouncer
+// runs the suites with a pool of two, and the holder and the waiter take both.
+// pg_blocking_pids names the holder by PID, so a test of another package
+// that waits on its own locks in the same database does not satisfy it.
+func AwaitBlocked(ctx context.Context, holder sqlx.ExtContext) error {
 	const pollEvery = 5 * time.Millisecond
 	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
 	for {
+		// A transaction keeps one snapshot of the activity statistics until
+		// it ends, so clear it, or every poll sees the first answer.
+		if _, err := holder.ExecContext(ctx, `SELECT pg_stat_clear_snapshot()`); err != nil {
+			return fmt.Errorf("testdb: clear stats snapshot: %w", err)
+		}
 		var blocked bool
-		err := db.GetContext(ctx, &blocked, `SELECT EXISTS (
-			SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, holder)
+		err := sqlx.GetContext(ctx, holder, &blocked, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))`)
 		if err != nil {
 			return fmt.Errorf("testdb: read blocked sessions: %w", err)
 		}
@@ -344,22 +352,8 @@ func AwaitBlocked(ctx context.Context, db *sqlx.DB, holder int) error {
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("testdb: no session blocked by %d: %w", holder, ctx.Err())
+			return fmt.Errorf("testdb: no session blocked by the holder: %w", ctx.Err())
 		case <-tick.C:
 		}
 	}
-}
-
-// AdvisoryHolder returns the PID of the session that holds the advisory lock
-// with the 64-bit key that keySQL computes, for example
-// hashtextextended('name', 0).
-func AdvisoryHolder(ctx context.Context, db *sqlx.DB, keySQL string) (int, error) {
-	var pid int
-	err := db.GetContext(ctx, &pid, `SELECT pid FROM pg_locks
-		WHERE locktype = 'advisory' AND granted AND objsubid = 1
-		  AND ((classid::bigint << 32) | objid::bigint) = `+keySQL)
-	if err != nil {
-		return 0, fmt.Errorf("testdb: find advisory holder: %w", err)
-	}
-	return pid, nil
 }

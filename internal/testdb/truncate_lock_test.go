@@ -100,18 +100,18 @@ func TestTruncateTablesRefusesAnythingButATableName(t *testing.T) {
 			"",
 		} {
 			Convey("Then "+bad+" is refused, and no statement is built", func() {
-				stmt, err := truncateStatement([]string{"flexitype_ok", bad}, true)
+				stmt, err := truncateStatement([]string{"flexitype_ok", bad}, cascade)
 				So(err, ShouldNotBeNil)
 				So(stmt, ShouldBeEmpty)
 			})
 		}
 
 		Convey("Then ordinary names build a sorted statement", func() {
-			stmt, err := truncateStatement([]string{"flexitype_b", "flexitype_a"}, true)
+			stmt, err := truncateStatement([]string{"flexitype_b", "flexitype_a"}, cascade)
 			So(err, ShouldBeNil)
 			So(stmt, ShouldEqual, "TRUNCATE flexitype_a, flexitype_b CASCADE")
 
-			plain, perr := truncateStatement([]string{"flexitype_b", "flexitype_a"}, false)
+			plain, perr := truncateStatement([]string{"flexitype_b", "flexitype_a"}, restrict)
 			So(perr, ShouldBeNil)
 			So(plain, ShouldEqual, "TRUNCATE flexitype_a, flexitype_b")
 		})

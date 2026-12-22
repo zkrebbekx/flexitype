@@ -21,6 +21,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
+// Errors that this file's tests inject.
+var (
+	errBlobStorageUnavailable = errors.New("blob storage unavailable")
+)
+
 // failingBlobStore stores objects normally but fails every Delete, so an
 // erasure's post-commit blob GC cannot complete. It proves the erasure reports
 // the residual data honestly rather than claiming a false success.
@@ -35,7 +40,7 @@ func (f failingBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, 
 }
 
 func (f failingBlobStore) Delete(context.Context, string) error {
-	return errors.New("blob storage unavailable")
+	return errBlobStorageUnavailable
 }
 
 // TestPurgeEntityReportsBlobFailures proves a right-to-erasure purge whose

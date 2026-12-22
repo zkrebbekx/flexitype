@@ -45,55 +45,62 @@ type backfill struct {
 
 // backfills are the registered steps, run in order. Order matters only when
 // one step depends on another's output; today they are independent.
-var backfills = []backfill{entitySummaryBackfill, entitySearchAttrBackfill}
+func backfills() []backfill {
+	return []backfill{entitySummaryBackfill(), entitySearchAttrBackfill()}
+}
 
 // runBackfills executes every registered step that has not completed. A step
 // runs to exhaustion — it is not spread across boots — but each of its batches
 // is a separate short statement, so an interrupted run resumes from where it
 // stopped rather than starting over.
 func runBackfills(ctx context.Context, q db.QueryExecer) error {
-	for _, b := range backfills {
-		done, err := backfillCompleted(ctx, q, b.name)
-		if err != nil {
+	for _, b := range backfills() {
+		if err := runBackfill(ctx, q, b); err != nil {
 			return err
 		}
-		if done {
-			continue
+	}
+	return nil
+}
+
+// runBackfill runs one backfill to exhaustion and records it, unless it is
+// already recorded or its migration is not applied.
+func runBackfill(ctx context.Context, q db.QueryExecer, b backfill) error {
+	done, err := backfillCompleted(ctx, q, b.name)
+	if err != nil || done {
+		return err
+	}
+	applied, err := versionApplied(ctx, q, b.requiresVersion)
+	if err != nil || !applied {
+		return err
+	}
+	for {
+		processed, perr := b.step(ctx, q, backfillBatch)
+		if perr != nil {
+			return fmt.Errorf("backfill %s: %w", b.name, perr)
 		}
-		applied, err := versionApplied(ctx, q, b.requiresVersion)
-		if err != nil {
-			return err
+		if processed == 0 {
+			break
 		}
-		if !applied {
-			continue
+		if cerr := ctx.Err(); cerr != nil {
+			// Shutdown mid-backfill is not a failure: the completed batches
+			// are durable and the next boot resumes.
+			return cerr
 		}
-		for {
-			processed, err := b.step(ctx, q, backfillBatch)
-			if err != nil {
-				return fmt.Errorf("backfill %s: %w", b.name, err)
-			}
-			if processed == 0 {
-				break
-			}
-			if err := ctx.Err(); err != nil {
-				// Shutdown mid-backfill is not a failure: the completed
-				// batches are durable and the next boot resumes.
-				return err
-			}
-		}
-		if _, err := q.ExecContext(ctx,
-			`INSERT INTO flexitype_schema_backfill (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`,
-			b.name); err != nil {
-			return fmt.Errorf("record backfill %s: %w", b.name, err)
-		}
+	}
+	_, err = q.ExecContext(ctx,
+		`INSERT INTO flexitype_schema_backfill (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`,
+		b.name)
+	if err != nil {
+		return fmt.Errorf("record backfill %s: %w", b.name, err)
 	}
 	return nil
 }
 
 func backfillCompleted(ctx context.Context, q db.QueryExecer, name string) (bool, error) {
 	var done bool
-	if err := q.GetContext(ctx, &done,
-		`SELECT EXISTS (SELECT 1 FROM flexitype_schema_backfill WHERE name = $1)`, name); err != nil {
+	err := q.GetContext(ctx, &done,
+		`SELECT EXISTS (SELECT 1 FROM flexitype_schema_backfill WHERE name = $1)`, name)
+	if err != nil {
 		return false, fmt.Errorf("read backfill state %s: %w", name, err)
 	}
 	return done, nil
@@ -101,8 +108,9 @@ func backfillCompleted(ctx context.Context, q db.QueryExecer, name string) (bool
 
 func versionApplied(ctx context.Context, q db.QueryExecer, version int) (bool, error) {
 	var applied bool
-	if err := q.GetContext(ctx, &applied,
-		`SELECT EXISTS (SELECT 1 FROM flexitype_schema_migrations WHERE version = $1)`, version); err != nil {
+	err := q.GetContext(ctx, &applied,
+		`SELECT EXISTS (SELECT 1 FROM flexitype_schema_migrations WHERE version = $1)`, version)
+	if err != nil {
 		return false, fmt.Errorf("read migration state %06d: %w", version, err)
 	}
 	return applied, nil
@@ -118,16 +126,17 @@ func versionApplied(ctx context.Context, q db.QueryExecer, version int) (bool, e
 // later timestamp is wrong here, so it recomputes each touched key from the
 // table rather than summing partial batches, which also makes a re-run
 // harmless.
-var entitySummaryBackfill = backfill{
-	name:            "000019_entity_summary",
-	requiresVersion: 19,
-	step: func(ctx context.Context, q db.QueryExecer, limit int) (int, error) {
-		// Claim a batch of entity keys that have no summary row yet, then
-		// recompute exactly those keys. DISTINCT over an indexed scan keeps the
-		// claim bounded; the recompute is per key, so the statement never
-		// aggregates the whole table.
-		var processed int
-		err := q.GetContext(ctx, &processed, `
+func entitySummaryBackfill() backfill {
+	return backfill{
+		name:            "000019_entity_summary",
+		requiresVersion: 19,
+		step: func(ctx context.Context, q db.QueryExecer, limit int) (int, error) {
+			// Claim a batch of entity keys that have no summary row yet, then
+			// recompute exactly those keys. DISTINCT over an indexed scan keeps the
+			// claim bounded; the recompute is per key, so the statement never
+			// aggregates the whole table.
+			var processed int
+			err := q.GetContext(ctx, &processed, `
 			WITH missing AS (
 			    SELECT DISTINCT v.tenant_id, v.type_definition_id, v.entity_id
 			      FROM flexitype_attribute_value v
@@ -157,11 +166,12 @@ var entitySummaryBackfill = backfill{
 			    RETURNING 1
 			)
 			SELECT count(*) FROM inserted`, limit)
-		if err != nil {
-			return 0, err
-		}
-		return processed, nil
-	},
+			if err != nil {
+				return 0, err
+			}
+			return processed, nil
+		},
+	}
 }
 
 // entitySearchAttrBackfill populates flexitype_entity_search_attr for
@@ -178,12 +188,13 @@ var entitySummaryBackfill = backfill{
 // A document value is a JSON ARRAY of value strings. The typeof guard skips
 // anything else rather than failing the batch on one malformed row, and the
 // empty attribute name carries the entity id, which no policy hides.
-var entitySearchAttrBackfill = backfill{
-	name:            "000037_entity_search_attr",
-	requiresVersion: 37,
-	step: func(ctx context.Context, q db.QueryExecer, limit int) (int, error) {
-		var processed int
-		err := q.GetContext(ctx, &processed, `
+func entitySearchAttrBackfill() backfill {
+	return backfill{
+		name:            "000037_entity_search_attr",
+		requiresVersion: 37,
+		step: func(ctx context.Context, q db.QueryExecer, limit int) (int, error) {
+			var processed int
+			err := q.GetContext(ctx, &processed, `
 			WITH missing AS (
 			    SELECT s.tenant_id, s.entity_id, s.document
 			      FROM flexitype_entity_search s
@@ -211,9 +222,10 @@ var entitySearchAttrBackfill = backfill{
 			    RETURNING 1
 			)
 			SELECT count(*) FROM inserted`, limit)
-		if err != nil {
-			return 0, err
-		}
-		return processed, nil
-	},
+			if err != nil {
+				return 0, err
+			}
+			return processed, nil
+		},
+	}
 }

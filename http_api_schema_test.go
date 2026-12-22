@@ -26,8 +26,8 @@ func TestHTTPSchemaRoutes(t *testing.T) {
 				So(resp.Status, ShouldEqual, http.StatusOK)
 				obj := resp.object(t)
 				So(obj["version"], ShouldEqual, float64(1))
-				So(len(obj["types"].([]any)), ShouldEqual, 1)
-				So(len(obj["attributes"].([]any)), ShouldEqual, 2)
+				So(len(as[[]any](obj["types"])), ShouldEqual, 1)
+				So(len(as[[]any](obj["attributes"])), ShouldEqual, 2)
 			})
 		})
 
@@ -39,17 +39,17 @@ func TestHTTPSchemaRoutes(t *testing.T) {
 			Convey("Then the types and attributes are created and reported", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
 				obj := resp.object(t)
-				So(obj["types"].(map[string]any)["created"], ShouldEqual, float64(1))
-				So(obj["attributes"].(map[string]any)["created"], ShouldEqual, float64(2))
+				So(as[map[string]any](obj["types"])["created"], ShouldEqual, float64(1))
+				So(as[map[string]any](obj["attributes"])["created"], ShouldEqual, float64(2))
 				So(len(fresh.get("/api/v1/type-definitions").items(t)), ShouldEqual, 1)
 			})
 
-			Convey("And re-importing is idempotent: everything is skipped", func() {
+			Convey("Then re-importing is idempotent: everything is skipped", func() {
 				again := fresh.post("/api/v1/schema/import", exported)
 				So(again.Status, ShouldEqual, http.StatusOK)
 				obj := again.object(t)
-				So(obj["types"].(map[string]any)["created"], ShouldEqual, float64(0))
-				So(obj["types"].(map[string]any)["skipped"], ShouldEqual, float64(1))
+				So(as[map[string]any](obj["types"])["created"], ShouldEqual, float64(0))
+				So(as[map[string]any](obj["types"])["skipped"], ShouldEqual, float64(1))
 			})
 		})
 
@@ -79,7 +79,7 @@ func TestHTTPSchemaRoutes(t *testing.T) {
 				items := resp.items(t)
 				So(len(items), ShouldBeGreaterThan, 0)
 				for _, it := range items {
-					tpl := it.(map[string]any)
+					tpl := as[map[string]any](it)
 					So(tpl["name"], ShouldNotBeNil)
 					So(tpl["title"], ShouldNotBeNil)
 				}
@@ -111,14 +111,14 @@ func TestHTTPSchemaRoutes(t *testing.T) {
 
 			Convey("Then its bundle is imported into the tenant", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
-				So(resp.object(t)["types"].(map[string]any)["created"], ShouldBeGreaterThan, float64(0))
+				So(as[map[string]any](resp.object(t)["types"])["created"], ShouldBeGreaterThan, float64(0))
 				So(len(fresh.get("/api/v1/type-definitions").items(t)), ShouldBeGreaterThan, 0)
 			})
 
-			Convey("And applying it twice is safe (import is idempotent)", func() {
+			Convey("Then applying it twice is safe (import is idempotent)", func() {
 				again := fresh.post("/api/v1/schema/templates/content-article/apply", nil)
 				So(again.Status, ShouldEqual, http.StatusOK)
-				So(again.object(t)["types"].(map[string]any)["created"], ShouldEqual, float64(0))
+				So(as[map[string]any](again.object(t)["types"])["created"], ShouldEqual, float64(0))
 			})
 		})
 
@@ -139,7 +139,7 @@ func TestHTTPSchemaRoutes(t *testing.T) {
 			Convey("Then the copy is created with the source's attributes", func() {
 				So(resp.Status, ShouldEqual, http.StatusCreated)
 				obj := resp.object(t)
-				So(obj["type"].(map[string]any)["internal_name"], ShouldEqual, "product_v2")
+				So(as[map[string]any](obj["type"])["internal_name"], ShouldEqual, "product_v2")
 				So(obj["attributes"], ShouldEqual, float64(2))
 			})
 		})
@@ -197,7 +197,7 @@ func TestHTTPQueryRoutes(t *testing.T) {
 				So(resp.Status, ShouldEqual, http.StatusOK)
 				items := resp.items(t)
 				So(len(items), ShouldEqual, 1)
-				So(items[0].(map[string]any)["entity_id"], ShouldEqual, "sku-1")
+				So(as[map[string]any](items[0])["entity_id"], ShouldEqual, "sku-1")
 			})
 		})
 
@@ -207,7 +207,7 @@ func TestHTTPQueryRoutes(t *testing.T) {
 			Convey("Then the numeric predicate is applied", func() {
 				items := resp.items(t)
 				So(len(items), ShouldEqual, 1)
-				So(items[0].(map[string]any)["entity_id"], ShouldEqual, "sku-2")
+				So(as[map[string]any](items[0])["entity_id"], ShouldEqual, "sku-2")
 			})
 		})
 
@@ -279,7 +279,7 @@ func TestHTTPQueryRoutes(t *testing.T) {
 
 			Convey("Then the engine answers 200 with a data payload", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
-				So(resp.object(t)["data"].(map[string]any)["__typename"], ShouldEqual, "Query")
+				So(as[map[string]any](resp.object(t)["data"])["__typename"], ShouldEqual, "Query")
 			})
 		})
 
@@ -288,7 +288,7 @@ func TestHTTPQueryRoutes(t *testing.T) {
 
 			Convey("Then the query parameter is honoured the same way", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
-				So(resp.object(t)["data"].(map[string]any)["__typename"], ShouldEqual, "Query")
+				So(as[map[string]any](resp.object(t)["data"])["__typename"], ShouldEqual, "Query")
 			})
 		})
 
@@ -370,7 +370,7 @@ func TestHTTPSavedViewRoutes(t *testing.T) {
 				So(obj["columns"], ShouldResemble, []any{"name", "price"})
 			})
 
-			Convey("And it can be read, updated and deleted", func() {
+			Convey("Then it can be read, updated and deleted", func() {
 				id := resp.str(t, "id")
 
 				got := a.get("/api/v1/saved-views/" + id)
@@ -387,7 +387,7 @@ func TestHTTPSavedViewRoutes(t *testing.T) {
 				So(a.get("/api/v1/saved-views/"+id).Status, ShouldEqual, http.StatusNotFound)
 			})
 
-			Convey("And a PATCH leaves the fields it omits alone", func() {
+			Convey("Then a PATCH leaves the fields it omits alone", func() {
 				// The handler used to decode into a value struct, so omitting
 				// sort wrote it back as "". Renaming a view through any client
 				// silently cleared the sort order set through another.
@@ -401,7 +401,7 @@ func TestHTTPSavedViewRoutes(t *testing.T) {
 				So(patched.object(t)["columns"], ShouldResemble, []any{"name", "price"})
 			})
 
-			Convey("And a PATCH can still clear a field explicitly", func() {
+			Convey("Then a PATCH can still clear a field explicitly", func() {
 				id := resp.str(t, "id")
 				patched := a.patch("/api/v1/saved-views/"+id, map[string]any{"sort": ""})
 
@@ -410,7 +410,7 @@ func TestHTTPSavedViewRoutes(t *testing.T) {
 				So(patched.str(t, "name"), ShouldEqual, "cheap")
 			})
 
-			Convey("And it appears in the list", func() {
+			Convey("Then it appears in the list", func() {
 				So(len(a.get("/api/v1/saved-views").items(t)), ShouldEqual, 1)
 			})
 		})
@@ -428,7 +428,8 @@ func TestHTTPSavedViewRoutes(t *testing.T) {
 			Convey("Then each is 404", func() {
 				So(a.get("/api/v1/saved-views/"+missingULID).Status, ShouldEqual, http.StatusNotFound)
 				So(a.patch("/api/v1/saved-views/"+missingULID, map[string]any{
-					"name": "x", "root_type": "product"}).Status, ShouldEqual, http.StatusNotFound)
+					"name": "x", "root_type": "product",
+				}).Status, ShouldEqual, http.StatusNotFound)
 				So(a.delete("/api/v1/saved-views/"+missingULID).Status, ShouldEqual, http.StatusNotFound)
 			})
 		})
@@ -550,12 +551,12 @@ func TestHTTPRelationshipRoutes(t *testing.T) {
 					So(obj["child_entity_id"], ShouldEqual, "sku-1")
 				})
 
-				Convey("And it shows up on the entity's relationship list", func() {
+				Convey("Then it shows up on the entity's relationship list", func() {
 					links := a.get("/api/v1/entities/" + productID + "/sku-1/relationships")
 					So(len(links.items(t)), ShouldEqual, 1)
 				})
 
-				Convey("And it can be read, filtered and unlinked", func() {
+				Convey("Then it can be read, filtered and unlinked", func() {
 					id := resp.str(t, "id")
 
 					got := a.get("/api/v1/relationships/" + id)
@@ -609,7 +610,8 @@ func TestHTTPRelationshipRoutes(t *testing.T) {
 			Convey("Then each is 404", func() {
 				So(a.get("/api/v1/relationship-definitions/"+missingULID).Status, ShouldEqual, http.StatusNotFound)
 				So(a.patch("/api/v1/relationship-definitions/"+missingULID, map[string]any{
-					"display_name": "x"}).Status, ShouldEqual, http.StatusNotFound)
+					"display_name": "x",
+				}).Status, ShouldEqual, http.StatusNotFound)
 				So(a.post("/api/v1/relationship-definitions/"+missingULID+"/archive", nil).Status, ShouldEqual, http.StatusNotFound)
 				So(a.post("/api/v1/relationship-definitions/"+missingULID+"/restore", nil).Status, ShouldEqual, http.StatusNotFound)
 				So(a.get("/api/v1/relationship-definitions/"+missingULID+"/attribute-sets").Status, ShouldEqual, http.StatusNotFound)
@@ -672,14 +674,14 @@ func TestHTTPDependencyRoutes(t *testing.T) {
 				So(obj["target_attribute_id"], ShouldEqual, skuID)
 			})
 
-			Convey("And it makes the target required once the condition holds", func() {
+			Convey("Then it makes the target required once the condition holds", func() {
 				a.mustSetValue(typeID, kindID, "sku-1", "physical")
 				schema := a.get("/api/v1/entities/" + typeID + "/sku-1/attributes/" + skuID + "/effective-schema")
 				So(schema.Status, ShouldEqual, http.StatusOK)
 				So(schema.object(t)["required"], ShouldBeTrue)
 			})
 
-			Convey("And it can be read, listed, updated and archived", func() {
+			Convey("Then it can be read, listed, updated and archived", func() {
 				id := resp.str(t, "id")
 
 				got := a.get("/api/v1/dependencies/" + id)
@@ -732,7 +734,8 @@ func TestHTTPDependencyRoutes(t *testing.T) {
 			Convey("Then each is 404", func() {
 				So(a.get("/api/v1/dependencies/"+missingULID).Status, ShouldEqual, http.StatusNotFound)
 				So(a.patch("/api/v1/dependencies/"+missingULID, map[string]any{
-					"conditions": condition}).Status, ShouldEqual, http.StatusNotFound)
+					"conditions": condition,
+				}).Status, ShouldEqual, http.StatusNotFound)
 				So(a.delete("/api/v1/dependencies/"+missingULID).Status, ShouldEqual, http.StatusNotFound)
 			})
 		})
@@ -763,10 +766,10 @@ func TestHTTPUnitFamilyRoutes(t *testing.T) {
 				obj := resp.object(t)
 				So(obj["name"], ShouldEqual, "mass")
 				So(obj["base_unit"], ShouldEqual, "g")
-				So(obj["units"].(map[string]any)["kg"], ShouldEqual, float64(1000))
+				So(as[map[string]any](obj["units"])["kg"], ShouldEqual, float64(1000))
 			})
 
-			Convey("And it can be read, listed and deleted", func() {
+			Convey("Then it can be read, listed and deleted", func() {
 				id := resp.str(t, "id")
 
 				got := a.get("/api/v1/unit-families/" + id)
@@ -867,19 +870,19 @@ func TestHTTPChangeSetRoutes(t *testing.T) {
 
 			Convey("Then the draft carries it", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
-				So(len(resp.object(t)["mutations"].([]any)), ShouldEqual, 1)
+				So(len(as[[]any](resp.object(t)["mutations"])), ShouldEqual, 1)
 			})
 
-			Convey("And the live value is untouched until publish", func() {
+			Convey("Then the live value is untouched until publish", func() {
 				live := a.get("/api/v1/entities/" + typeID + "/sku-1/values")
-				So(live.items(t)[0].(map[string]any)["value"], ShouldEqual, "Widget")
+				So(as[map[string]any](live.items(t)[0])["value"], ShouldEqual, "Widget")
 			})
 
-			Convey("And ?changeset= previews the draft over the live values", func() {
+			Convey("Then ?changeset= previews the draft over the live values", func() {
 				preview := a.get("/api/v1/entities/" + typeID + "/sku-1/values?changeset=" + csID)
 				So(preview.Status, ShouldEqual, http.StatusOK)
 				So(preview.str(t, "changeset"), ShouldEqual, csID)
-				So(preview.items(t)[0].(map[string]any)["value"], ShouldEqual, "Widget Mk2")
+				So(as[map[string]any](preview.items(t)[0])["value"], ShouldEqual, "Widget Mk2")
 			})
 		})
 
@@ -929,7 +932,7 @@ func TestHTTPChangeSetRoutes(t *testing.T) {
 				So(published.object(t)["state"], ShouldEqual, "published")
 
 				live := a.get("/api/v1/entities/" + typeID + "/sku-1/values")
-				So(live.items(t)[0].(map[string]any)["value"], ShouldEqual, "Widget Mk2")
+				So(as[map[string]any](live.items(t)[0])["value"], ShouldEqual, "Widget Mk2")
 			})
 		})
 
@@ -944,7 +947,7 @@ func TestHTTPChangeSetRoutes(t *testing.T) {
 				So(rejected.object(t)["state"], ShouldEqual, "rejected")
 
 				live := a.get("/api/v1/entities/" + typeID + "/sku-1/values")
-				So(live.items(t)[0].(map[string]any)["value"], ShouldEqual, "Widget")
+				So(as[map[string]any](live.items(t)[0])["value"], ShouldEqual, "Widget")
 			})
 		})
 
@@ -1011,13 +1014,13 @@ func TestHTTPDedupRoutes(t *testing.T) {
 				So(obj["strategy"], ShouldEqual, "exact")
 			})
 
-			Convey("And it appears in the type's rule list", func() {
+			Convey("Then it appears in the type's rule list", func() {
 				list := a.get("/api/v1/type-definitions/" + typeID + "/match-rules")
 				So(list.Status, ShouldEqual, http.StatusOK)
 				So(len(list.items(t)), ShouldEqual, 1)
 			})
 
-			Convey("And scanning it finds the duplicate pair", func() {
+			Convey("Then scanning it finds the duplicate pair", func() {
 				ruleID := resp.str(t, "id")
 				scan := a.get("/api/v1/match-rules/" + ruleID + "/scan")
 				So(scan.Status, ShouldEqual, http.StatusOK)
@@ -1025,7 +1028,7 @@ func TestHTTPDedupRoutes(t *testing.T) {
 				So(string(scan.Body), ShouldContainSubstring, "sku-2")
 			})
 
-			Convey("And a dismissed pair is suppressed from later scans", func() {
+			Convey("Then a dismissed pair is suppressed from later scans", func() {
 				ruleID := resp.str(t, "id")
 
 				dismissed := a.post("/api/v1/match-rules/"+ruleID+"/dismiss", map[string]any{
@@ -1038,7 +1041,7 @@ func TestHTTPDedupRoutes(t *testing.T) {
 				So(string(scan.Body), ShouldNotContainSubstring, `"entity_a":"sku-1"`)
 			})
 
-			Convey("And it can be deleted", func() {
+			Convey("Then it can be deleted", func() {
 				ruleID := resp.str(t, "id")
 				So(a.delete("/api/v1/match-rules/"+ruleID).Status, ShouldEqual, http.StatusNoContent)
 				So(len(a.get("/api/v1/type-definitions/"+typeID+"/match-rules").items(t)), ShouldEqual, 0)
@@ -1060,7 +1063,8 @@ func TestHTTPDedupRoutes(t *testing.T) {
 			Convey("Then both are 404", func() {
 				So(a.get("/api/v1/match-rules/"+missingULID+"/scan").Status, ShouldEqual, http.StatusNotFound)
 				So(a.post("/api/v1/match-rules/"+missingULID+"/dismiss", map[string]any{
-					"entity_a": "a", "entity_b": "b"}).Status, ShouldEqual, http.StatusNotFound)
+					"entity_a": "a", "entity_b": "b",
+				}).Status, ShouldEqual, http.StatusNotFound)
 			})
 		})
 
@@ -1115,7 +1119,7 @@ func TestHTTPActivityAndFeatureRoutes(t *testing.T) {
 					So(resp.Status, ShouldEqual, http.StatusOK)
 					items := resp.items(t)
 					So(len(items), ShouldBeGreaterThanOrEqualTo, 3)
-					first := items[0].(map[string]any)
+					first := as[map[string]any](items[0])
 					So(first["actor"], ShouldEqual, "system:dev")
 					So(first["action"], ShouldNotBeNil)
 				})
@@ -1127,7 +1131,7 @@ func TestHTTPActivityAndFeatureRoutes(t *testing.T) {
 				Convey("Then only that aggregate's entries come back", func() {
 					items := resp.items(t)
 					So(len(items), ShouldEqual, 1)
-					So(items[0].(map[string]any)["entity"], ShouldEqual, "type_definition")
+					So(as[map[string]any](items[0])["entity"], ShouldEqual, "type_definition")
 				})
 			})
 
@@ -1246,7 +1250,7 @@ func TestHTTPOperationalRoutes(t *testing.T) {
 				So(resp.Header.Get("X-Frame-Options"), ShouldEqual, "DENY")
 				So(resp.Header.Get("Referrer-Policy"), ShouldEqual, "no-referrer")
 				So(resp.Header.Get("Content-Security-Policy"), ShouldContainSubstring, "frame-ancestors 'none'")
-				So(resp.Header.Get("X-Request-Id"), ShouldNotBeEmpty)
+				So(resp.Header.Get("X-Request-ID"), ShouldNotBeEmpty)
 			})
 		})
 	})
@@ -1263,7 +1267,7 @@ func TestChangeSetLifecycleOverHTTP(t *testing.T) {
 		Convey("When a change-set is created, staged, approved and published", func() {
 			created := a.post("/api/v1/changesets", map[string]any{"name": "rename"})
 			So(created.Status, ShouldEqual, http.StatusCreated)
-			id := created.object(t)["id"].(string)
+			id := as[string](created.object(t)["id"])
 
 			staged := a.post("/api/v1/changesets/"+id+"/mutations", map[string]any{
 				"kind": "set", "attribute_definition_id": attrID,
@@ -1303,7 +1307,7 @@ func TestChangeSetLifecycleOverHTTP(t *testing.T) {
 
 		Convey("When a draft with no mutations is submitted", func() {
 			created := a.post("/api/v1/changesets", map[string]any{"name": "empty"})
-			id := created.object(t)["id"].(string)
+			id := as[string](created.object(t)["id"])
 			resp := a.post("/api/v1/changesets/"+id+"/submit", nil)
 
 			Convey("Then it is refused", func() {
@@ -1331,7 +1335,7 @@ func TestChangeSetLifecycleOverHTTP(t *testing.T) {
 
 		Convey("When a mutation body is malformed", func() {
 			created := a.post("/api/v1/changesets", map[string]any{"name": "bad"})
-			id := created.object(t)["id"].(string)
+			id := as[string](created.object(t)["id"])
 			resp := a.post("/api/v1/changesets/"+id+"/mutations", `{`)
 
 			Convey("Then it is 422", func() {

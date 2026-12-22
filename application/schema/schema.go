@@ -17,11 +17,18 @@ import (
 	apprelationship "github.com/zkrebbekx/flexitype/application/relationship"
 	apptypedef "github.com/zkrebbekx/flexitype/application/typedef"
 	appunit "github.com/zkrebbekx/flexitype/application/unit"
+	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
 	domaindependency "github.com/zkrebbekx/flexitype/domain/dependency"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
+	domainrelationship "github.com/zkrebbekx/flexitype/domain/relationship"
 	domaintypedef "github.com/zkrebbekx/flexitype/domain/typedef"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
+)
+
+// jsonNull is the JSON text of a null, which marks an absent document.
+const (
+	jsonNull = "null"
 )
 
 // BundleVersion is the current bundle schema version.
@@ -125,209 +132,130 @@ func NewInteractor(typeDefs *apptypedef.Interactor, attrs *appattribute.Interact
 	return &Interactor{typeDefs: typeDefs, attrs: attrs, rels: rels, deps: deps, units: units}
 }
 
-func limitPtr(n int) *int { return &n }
-
 // Export gathers the caller's tenant schema into a bundle.
 func (i *Interactor) Export(ctx context.Context) (*Bundle, error) {
 	bundle := &Bundle{Version: BundleVersion}
 
 	// Unit families first — quantity attributes reference them by name.
-	unitNameByID := map[string]string{}
-	if i.units != nil {
-		families, err := i.units.List(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, f := range families {
-			unitNameByID[f.ID.String()] = f.Name
-			bundle.UnitFamilies = append(bundle.UnitFamilies, UnitFamily{
-				Name: f.Name, BaseUnit: f.BaseUnit, Units: f.Units,
-			})
-		}
+	unitNameByID, err := i.exportUnits(ctx, bundle)
+	if err != nil {
+		return nil, err
 	}
 
 	// Types (entity kind only — relationship attribute-set companions are
 	// recreated implicitly when their relationship definition imports).
-	typeByID := map[string]string{} // type id -> internal name
-	var types []domaintypedef.Snapshot
-	cursor := (*string)(nil)
-	for {
-		out, err := i.typeDefs.List(ctx, apptypedef.ListInput{Page: db.PageArgs{Limit: limitPtr(200), Cursor: cursor}})
-		if err != nil {
-			return nil, err
-		}
-		types = append(types, out.Items...)
-		if !out.PageInfo.HasNextPage {
-			break
-		}
-		cursor = out.PageInfo.NextCursor
-	}
-	for _, t := range types {
-		typeByID[t.ID.String()] = t.InternalName
-	}
-	for _, t := range types {
-		if t.Kind != domaintypedef.KindEntity {
-			continue
-		}
-		bt := Type{InternalName: t.InternalName, DisplayName: t.DisplayName, Description: t.Description}
-		if t.ExtendsID != nil {
-			bt.Extends = typeByID[t.ExtendsID.String()]
-		}
-		bundle.Types = append(bundle.Types, bt)
-
-		// Attributes owned by this type.
-		attrCursor := (*string)(nil)
-		for {
-			ao, err := i.attrs.ListByTypeDefinition(ctx, t.ID.String(), db.PageArgs{Limit: limitPtr(200), Cursor: attrCursor})
-			if err != nil {
-				return nil, err
-			}
-			for _, a := range ao.Items {
-				ba := Attribute{
-					Type:         t.InternalName,
-					InternalName: a.InternalName,
-					DisplayName:  a.DisplayName,
-					Description:  a.Description,
-					DataType:     a.DataType.String(),
-					Required:     a.Required,
-					MultiValued:  a.MultiValued,
-					Unique:       a.Unique,
-					Localizable:  a.Localizable,
-					Scopable:     a.Scopable,
-					DisplayUnit:  a.DisplayUnit,
-					Group:        a.Group,
-					SortOrder:    a.SortOrder,
-					HelpText:     a.HelpText,
-				}
-				if a.UnitFamilyID != "" {
-					ba.UnitFamily = unitNameByID[a.UnitFamilyID]
-				}
-				if a.Computed != nil {
-					if raw, err := json.Marshal(a.Computed); err == nil {
-						ba.Computed = raw
-					}
-				}
-				if raw, err := json.Marshal(a.Constraints); err == nil && string(raw) != "null" {
-					ba.Constraints = raw
-				}
-				if a.DefaultValue != nil {
-					if raw, err := json.Marshal(a.DefaultValue); err == nil {
-						ba.DefaultValue = raw
-					}
-				}
-				bundle.Attributes = append(bundle.Attributes, ba)
-			}
-			if !ao.PageInfo.HasNextPage {
-				break
-			}
-			attrCursor = ao.PageInfo.NextCursor
-		}
-	}
-
-	// Relationship definitions.
-	relCursor := (*string)(nil)
-	for {
-		ro, err := i.rels.ListDefinitions(ctx, apprelationship.DefinitionListInput{Page: db.PageArgs{Limit: limitPtr(200), Cursor: relCursor}})
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range ro.Items {
-			bundle.RelationshipDefinitions = append(bundle.RelationshipDefinitions, RelationshipDefinition{
-				InternalName:        r.InternalName,
-				DisplayName:         r.DisplayName,
-				Description:         r.Description,
-				Kind:                string(r.Kind),
-				ParentType:          typeByID[r.ParentTypeID.String()],
-				ChildType:           typeByID[r.ChildTypeID.String()],
-				ParentLabel:         r.ParentLabel,
-				ChildLabel:          r.ChildLabel,
-				ParentVersionPolicy: string(r.ParentVersionPolicy),
-				ChildVersionPolicy:  string(r.ChildVersionPolicy),
-				MinChildren:         r.MinChildren,
-				MaxChildren:         r.MaxChildren,
-				MinParents:          r.MinParents,
-				MaxParents:          r.MaxParents,
-			})
-		}
-		if !ro.PageInfo.HasNextPage {
-			break
-		}
-		relCursor = ro.PageInfo.NextCursor
-	}
-
-	// Dependencies — resolve each attribute id to type.attr by name.
-	attrRef, err := i.attributeRefs(ctx)
+	types, err := i.allTypes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	depCursor := (*string)(nil)
-	for {
-		do, err := i.deps.List(ctx, appdependency.ListInput{Page: db.PageArgs{Limit: limitPtr(200), Cursor: depCursor}})
-		if err != nil {
+	typeByID := make(map[string]string, len(types)) // type id -> internal name
+	for k := range types {
+		typeByID[types[k].ID.String()] = types[k].InternalName
+	}
+	for k := range types {
+		t := &types[k]
+		if t.Kind != domaintypedef.KindEntity {
+			continue
+		}
+		bundle.Types = append(bundle.Types, bundleType(t, typeByID))
+		if err := i.exportAttributes(ctx, bundle, t, unitNameByID); err != nil {
 			return nil, err
 		}
-		for _, d := range do.Items {
-			src, srcOK := attrRef[d.SourceAttributeID.String()]
-			tgt, tgtOK := attrRef[d.TargetAttributeID.String()]
-			if !srcOK || !tgtOK {
-				continue // attribute archived or missing; skip dangling dep
-			}
-			bd := Dependency{
-				SourceType: src.typeName, SourceAttribute: src.attrName,
-				TargetType: tgt.typeName, TargetAttribute: tgt.attrName,
-				Description: d.Description,
-			}
-			if raw, err := json.Marshal(d.Conditions); err == nil {
-				bd.Conditions = raw
-			}
-			if raw, err := json.Marshal(d.Effect); err == nil {
-				bd.Effect = raw
-			}
-			bundle.Dependencies = append(bundle.Dependencies, bd)
-		}
-		if !do.PageInfo.HasNextPage {
-			break
-		}
-		depCursor = do.PageInfo.NextCursor
 	}
 
+	if err := i.exportRelationships(ctx, bundle, typeByID); err != nil {
+		return nil, err
+	}
+	if err := i.exportDependencies(ctx, bundle); err != nil {
+		return nil, err
+	}
 	return bundle, nil
 }
 
-type attrLoc struct{ typeName, attrName string }
-
-// attributeRefs maps every attribute id to its (type name, attribute name).
-func (i *Interactor) attributeRefs(ctx context.Context) (map[string]attrLoc, error) {
-	refs := map[string]attrLoc{}
-	typeCursor := (*string)(nil)
+// pageAll reads every page of a list, 200 items at a time.
+func pageAll[T any](fetch func(db.PageArgs) ([]T, db.PageInfo, error)) ([]T, error) {
+	var all []T
+	var cursor *string
 	for {
-		to, err := i.typeDefs.List(ctx, apptypedef.ListInput{Page: db.PageArgs{Limit: limitPtr(200), Cursor: typeCursor}})
+		items, info, err := fetch(db.PageArgs{Limit: new(200), Cursor: cursor})
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range to.Items {
-			attrCursor := (*string)(nil)
-			for {
-				ao, err := i.attrs.ListByTypeDefinition(ctx, t.ID.String(), db.PageArgs{Limit: limitPtr(200), Cursor: attrCursor})
-				if err != nil {
-					return nil, err
-				}
-				for _, a := range ao.Items {
-					refs[a.ID.String()] = attrLoc{typeName: t.InternalName, attrName: a.InternalName}
-				}
-				if !ao.PageInfo.HasNextPage {
-					break
-				}
-				attrCursor = ao.PageInfo.NextCursor
-			}
+		all = append(all, items...)
+		if !info.HasNextPage {
+			return all, nil
 		}
-		if !to.PageInfo.HasNextPage {
-			break
-		}
-		typeCursor = to.PageInfo.NextCursor
+		cursor = info.NextCursor
 	}
-	return refs, nil
 }
+
+// bundleType is the bundle entry of one entity type.
+func bundleType(t *domaintypedef.Snapshot, typeByID map[string]string) Type {
+	bt := Type{InternalName: t.InternalName, DisplayName: t.DisplayName, Description: t.Description}
+	if t.ExtendsID != nil {
+		bt.Extends = typeByID[t.ExtendsID.String()]
+	}
+	return bt
+}
+
+// bundleAttribute is the bundle entry of one attribute. A rule that does not
+// marshal is left out of the entry.
+func bundleAttribute(typeName string, a *domainattribute.Snapshot, unitNameByID map[string]string) Attribute {
+	ba := Attribute{
+		Type:         typeName,
+		InternalName: a.InternalName,
+		DisplayName:  a.DisplayName,
+		Description:  a.Description,
+		DataType:     a.DataType.String(),
+		Required:     a.Required,
+		MultiValued:  a.MultiValued,
+		Unique:       a.Unique,
+		Localizable:  a.Localizable,
+		Scopable:     a.Scopable,
+		DisplayUnit:  a.DisplayUnit,
+		Group:        a.Group,
+		SortOrder:    a.SortOrder,
+		HelpText:     a.HelpText,
+	}
+	if a.UnitFamilyID != "" {
+		ba.UnitFamily = unitNameByID[a.UnitFamilyID]
+	}
+	ba.Computed, ba.Constraints, ba.DefaultValue = attributeRules(a)
+	return ba
+}
+
+// attributeRules is an attribute's computed definition, constraints and
+// default as JSON. A rule that is absent, or that does not marshal, is nil.
+func attributeRules(a *domainattribute.Snapshot) (computed, constraints, defaultValue json.RawMessage) {
+	if a.Computed != nil {
+		if raw, err := json.Marshal(a.Computed); err == nil {
+			computed = raw
+		}
+	}
+	if raw, err := json.Marshal(a.Constraints); err == nil && string(raw) != jsonNull {
+		constraints = raw
+	}
+	if a.DefaultValue != nil {
+		if raw, err := json.Marshal(a.DefaultValue); err == nil {
+			defaultValue = raw
+		}
+	}
+	return computed, constraints, defaultValue
+}
+
+// dependencyRules is a dependency's conditions and effect as JSON. A part
+// that does not marshal is nil.
+func dependencyRules(d *domaindependency.Snapshot) (conditions, effect json.RawMessage) {
+	if raw, err := json.Marshal(d.Conditions); err == nil {
+		conditions = raw
+	}
+	if raw, err := json.Marshal(d.Effect); err == nil {
+		effect = raw
+	}
+	return conditions, effect
+}
+
+type attrLoc struct{ typeName, attrName string }
 
 // ImportResult reports what an import created versus skipped (already
 // present), per object kind.
@@ -355,68 +283,213 @@ func (i *Interactor) Import(ctx context.Context, bundle *Bundle) (*ImportResult,
 	if bundle.Version != BundleVersion {
 		return nil, domainerrors.NewValidation("unsupported bundle version", "version", bundle.Version, "supported", BundleVersion)
 	}
-	res := &ImportResult{}
+	im := &schemaImport{i: i, res: &ImportResult{}}
+	var err error
 
 	// 0. Unit families — quantity attributes resolve their family by name.
-	unitIDByName, err := i.importUnitFamilies(ctx, bundle.UnitFamilies)
+	im.unitIDByName, err = i.importUnitFamilies(ctx, bundle.UnitFamilies)
 	if err != nil {
 		return nil, err
 	}
-
 	// 1. Types, parents before children.
-	typeIDByName, err := i.currentTypeIDs(ctx)
+	if err := im.types(ctx, bundle.Types); err != nil {
+		return nil, err
+	}
+	// 2. Attributes.
+	if err := im.attributes(ctx, bundle.Attributes); err != nil {
+		return nil, err
+	}
+	// 3. Relationship definitions.
+	if err := im.relationships(ctx, bundle.RelationshipDefinitions); err != nil {
+		return nil, err
+	}
+	// 4. Dependencies.
+	if err := im.dependencies(ctx, bundle.Dependencies); err != nil {
+		return nil, err
+	}
+	return im.res, nil
+}
+
+// exportDependencies adds the dependencies to the bundle, each attribute id
+// resolved to type.attr by name. A dependency whose attribute is archived or
+// missing is left out.
+func (i *Interactor) exportDependencies(ctx context.Context, bundle *Bundle) error {
+	attrRef, err := i.attributeRefs(ctx)
+	if err != nil {
+		return err
+	}
+	deps, err := i.allDependencies(ctx)
+	if err != nil {
+		return err
+	}
+	for k := range deps {
+		d := &deps[k]
+		src, srcOK := attrRef[d.SourceAttributeID.String()]
+		tgt, tgtOK := attrRef[d.TargetAttributeID.String()]
+		if !srcOK || !tgtOK {
+			continue // attribute archived or missing; skip dangling dep
+		}
+		bd := Dependency{
+			SourceType: src.typeName, SourceAttribute: src.attrName,
+			TargetType: tgt.typeName, TargetAttribute: tgt.attrName,
+			Description: d.Description,
+		}
+		bd.Conditions, bd.Effect = dependencyRules(d)
+		bundle.Dependencies = append(bundle.Dependencies, bd)
+	}
+	return nil
+}
+
+// exportRelationships adds the relationship definitions to the bundle.
+func (i *Interactor) exportRelationships(ctx context.Context, bundle *Bundle, typeByID map[string]string) error {
+	rels, err := pageAll(func(p db.PageArgs) ([]domainrelationship.DefinitionSnapshot, db.PageInfo, error) {
+		out, err := i.rels.ListDefinitions(ctx, apprelationship.DefinitionListInput{Page: p})
+		if err != nil {
+			return nil, db.PageInfo{}, err
+		}
+		return out.Items, out.PageInfo, nil
+	})
+	if err != nil {
+		return err
+	}
+	for k := range rels {
+		r := &rels[k]
+		bundle.RelationshipDefinitions = append(bundle.RelationshipDefinitions, RelationshipDefinition{
+			InternalName:        r.InternalName,
+			DisplayName:         r.DisplayName,
+			Description:         r.Description,
+			Kind:                string(r.Kind),
+			ParentType:          typeByID[r.ParentTypeID.String()],
+			ChildType:           typeByID[r.ChildTypeID.String()],
+			ParentLabel:         r.ParentLabel,
+			ChildLabel:          r.ChildLabel,
+			ParentVersionPolicy: string(r.ParentVersionPolicy),
+			ChildVersionPolicy:  string(r.ChildVersionPolicy),
+			MinChildren:         r.MinChildren,
+			MaxChildren:         r.MaxChildren,
+			MinParents:          r.MinParents,
+			MaxParents:          r.MaxParents,
+		})
+	}
+	return nil
+}
+
+// allDependencies is every dependency of the tenant.
+func (i *Interactor) allDependencies(ctx context.Context) ([]domaindependency.Snapshot, error) {
+	return pageAll(func(p db.PageArgs) ([]domaindependency.Snapshot, db.PageInfo, error) {
+		out, err := i.deps.List(ctx, appdependency.ListInput{Page: p})
+		if err != nil {
+			return nil, db.PageInfo{}, err
+		}
+		return out.Items, out.PageInfo, nil
+	})
+}
+
+// exportAttributes adds the attributes a type owns to the bundle.
+func (i *Interactor) exportAttributes(ctx context.Context, bundle *Bundle, t *domaintypedef.Snapshot, unitNameByID map[string]string) error {
+	attrs, err := i.typeAttributes(ctx, t.ID.String())
+	if err != nil {
+		return err
+	}
+	for k := range attrs {
+		bundle.Attributes = append(bundle.Attributes, bundleAttribute(t.InternalName, &attrs[k], unitNameByID))
+	}
+	return nil
+}
+
+// exportUnits adds the unit families to the bundle and returns their names
+// by id.
+func (i *Interactor) exportUnits(ctx context.Context, bundle *Bundle) (map[string]string, error) {
+	unitNameByID := map[string]string{}
+	if i.units == nil {
+		return unitNameByID, nil
+	}
+	families, err := i.units.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ordered, err := topoSortTypes(bundle.Types)
+	for _, f := range families {
+		unitNameByID[f.ID.String()] = f.Name
+		bundle.UnitFamilies = append(bundle.UnitFamilies, UnitFamily{
+			Name: f.Name, BaseUnit: f.BaseUnit, Units: f.Units,
+		})
+	}
+	return unitNameByID, nil
+}
+
+// schemaImport is one bundle import in progress: the ids of what exists,
+// by name, and the tally of what it created and skipped.
+type schemaImport struct {
+	i             *Interactor
+	res           *ImportResult
+	unitIDByName  map[string]string
+	typeIDByName  map[string]string
+	attrIDs       map[string]string // "type.attr" -> attribute id
+	attrFamilyIDs map[string]string // attribute id -> unit family id
+}
+
+// types creates the bundle's types that are missing, parents before
+// children.
+func (im *schemaImport) types(ctx context.Context, types []Type) error {
+	var err error
+	im.typeIDByName, err = im.i.currentTypeIDs(ctx)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	ordered, err := topoSortTypes(types)
+	if err != nil {
+		return err
 	}
 	for _, t := range ordered {
-		if _, exists := typeIDByName[t.InternalName]; exists {
-			res.Types.Skipped++
+		if _, exists := im.typeIDByName[t.InternalName]; exists {
+			im.res.Types.Skipped++
 			continue
 		}
 		in := apptypedef.CreateInput{InternalName: t.InternalName, DisplayName: t.DisplayName, Description: t.Description}
 		if t.Extends != "" {
-			parentID, ok := typeIDByName[t.Extends]
+			parentID, ok := im.typeIDByName[t.Extends]
 			if !ok {
-				return nil, domainerrors.NewValidation("type extends an unknown type", "type", t.InternalName, "extends", t.Extends)
+				return domainerrors.NewValidation("type extends an unknown type", "type", t.InternalName, "extends", t.Extends)
 			}
 			in.ExtendsID = parentID
 		}
-		snap, err := i.typeDefs.Create(ctx, in)
-		if err != nil {
-			return nil, fmt.Errorf("import type %q: %w", t.InternalName, err)
+		snap, serr := im.i.typeDefs.Create(ctx, in)
+		if serr != nil {
+			return fmt.Errorf("import type %q: %w", t.InternalName, serr)
 		}
-		typeIDByName[t.InternalName] = snap.ID.String()
-		res.Types.Created++
+		im.typeIDByName[t.InternalName] = snap.ID.String()
+		im.res.Types.Created++
 	}
+	return nil
+}
 
-	// 2. Attributes.
-	attrIDs, attrFamilyIDs, err := i.currentAttributeIDs(ctx, typeIDByName)
+// attributes creates the bundle's attributes that are missing.
+func (im *schemaImport) attributes(ctx context.Context, attrs []Attribute) error {
+	var err error
+	im.attrIDs, im.attrFamilyIDs, err = im.i.currentAttributeIDs(ctx, im.typeIDByName)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for _, a := range bundle.Attributes {
-		typeID, ok := typeIDByName[a.Type]
+	for k := range attrs {
+		a := &attrs[k]
+		typeID, ok := im.typeIDByName[a.Type]
 		if !ok {
-			return nil, domainerrors.NewValidation("attribute references an unknown type", "attribute", a.InternalName, "type", a.Type)
+			return domainerrors.NewValidation("attribute references an unknown type", "attribute", a.InternalName, "type", a.Type)
 		}
-		if _, exists := attrIDs[a.Type+"."+a.InternalName]; exists {
-			res.Attributes.Skipped++
+		if _, exists := im.attrIDs[a.Type+"."+a.InternalName]; exists {
+			im.res.Attributes.Skipped++
 			continue
 		}
 		unitFamilyID := ""
 		if a.UnitFamily != "" {
-			id, ok := unitIDByName[a.UnitFamily]
+			id, ok := im.unitIDByName[a.UnitFamily]
 			if !ok {
-				return nil, domainerrors.NewValidation("attribute references an unknown unit family",
+				return domainerrors.NewValidation("attribute references an unknown unit family",
 					"attribute", a.InternalName, "unit_family", a.UnitFamily)
 			}
 			unitFamilyID = id
 		}
-		snap, err := i.attrs.Create(ctx, appattribute.CreateInput{
+		snap, snapErr := im.i.attrs.Create(ctx, appattribute.CreateInput{
 			TypeDefinitionID: typeID,
 			InternalName:     a.InternalName,
 			DisplayName:      a.DisplayName,
@@ -436,30 +509,35 @@ func (i *Interactor) Import(ctx context.Context, bundle *Bundle) (*ImportResult,
 			SortOrder:        a.SortOrder,
 			HelpText:         a.HelpText,
 		})
-		if err != nil {
-			return nil, fmt.Errorf("import attribute %q.%q: %w", a.Type, a.InternalName, err)
+		if snapErr != nil {
+			return fmt.Errorf("import attribute %q.%q: %w", a.Type, a.InternalName, snapErr)
 		}
-		attrIDs[a.Type+"."+a.InternalName] = snap.ID.String()
-		attrFamilyIDs[snap.ID.String()] = snap.UnitFamilyID
-		res.Attributes.Created++
+		im.attrIDs[a.Type+"."+a.InternalName] = snap.ID.String()
+		im.attrFamilyIDs[snap.ID.String()] = snap.UnitFamilyID
+		im.res.Attributes.Created++
 	}
+	return nil
+}
 
-	// 3. Relationship definitions.
-	relNames, err := i.currentRelationshipNames(ctx)
+// relationships creates the bundle's relationship definitions that are
+// missing.
+func (im *schemaImport) relationships(ctx context.Context, rels []RelationshipDefinition) error {
+	relNames, err := im.i.currentRelationshipNames(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for _, r := range bundle.RelationshipDefinitions {
+	for k := range rels {
+		r := &rels[k]
 		if relNames[r.InternalName] {
-			res.RelationshipDefinitions.Skipped++
+			im.res.RelationshipDefinitions.Skipped++
 			continue
 		}
-		parentID, pOK := typeIDByName[r.ParentType]
-		childID, cOK := typeIDByName[r.ChildType]
+		parentID, pOK := im.typeIDByName[r.ParentType]
+		childID, cOK := im.typeIDByName[r.ChildType]
 		if !pOK || !cOK {
-			return nil, domainerrors.NewValidation("relationship references an unknown type", "relationship", r.InternalName)
+			return domainerrors.NewValidation("relationship references an unknown type", "relationship", r.InternalName)
 		}
-		if _, err := i.rels.CreateDefinition(ctx, apprelationship.CreateDefinitionInput{
+		_, err := im.i.rels.CreateDefinition(ctx, apprelationship.CreateDefinitionInput{
 			InternalName:        r.InternalName,
 			DisplayName:         r.DisplayName,
 			Description:         r.Description,
@@ -474,35 +552,41 @@ func (i *Interactor) Import(ctx context.Context, bundle *Bundle) (*ImportResult,
 			MaxChildren:         r.MaxChildren,
 			MinParents:          r.MinParents,
 			MaxParents:          r.MaxParents,
-		}); err != nil {
-			return nil, fmt.Errorf("import relationship %q: %w", r.InternalName, err)
+		})
+		if err != nil {
+			return fmt.Errorf("import relationship %q: %w", r.InternalName, err)
 		}
 		relNames[r.InternalName] = true
-		res.RelationshipDefinitions.Created++
+		im.res.RelationshipDefinitions.Created++
 	}
+	return nil
+}
 
-	// 4. Dependencies — matched by the whole rule: source, target, canonical
-	// conditions and canonical effect. The endpoint pair alone is not a key.
-	// A cascading picklist is by construction several rules on one
-	// source→target pair, one per source value, and a pair key silently
-	// skipped every rule on the pair after the first.
-	existingDeps, err := i.currentDependencyKeys(ctx)
+// dependencies creates the bundle's dependencies that are missing. They are
+// matched by the whole rule: source, target, canonical conditions and
+// canonical effect. The endpoint pair alone is not a key. A cascading
+// picklist is by construction several rules on one source→target pair, one
+// per source value, and a pair key silently skipped every rule on the pair
+// after the first.
+func (im *schemaImport) dependencies(ctx context.Context, deps []Dependency) error {
+	existingDeps, err := im.i.currentDependencyKeys(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	familyByID, err := i.currentUnitFamilies(ctx)
+	familyByID, err := im.i.currentUnitFamilies(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for _, d := range bundle.Dependencies {
-		srcID, sOK := attrIDs[d.SourceType+"."+d.SourceAttribute]
-		tgtID, tOK := attrIDs[d.TargetType+"."+d.TargetAttribute]
+	for k := range deps {
+		d := &deps[k]
+		srcID, sOK := im.attrIDs[d.SourceType+"."+d.SourceAttribute]
+		tgtID, tOK := im.attrIDs[d.TargetType+"."+d.TargetAttribute]
 		if !sOK || !tOK {
-			return nil, domainerrors.NewValidation("dependency references an unknown attribute", "source", d.SourceType+"."+d.SourceAttribute, "target", d.TargetType+"."+d.TargetAttribute)
+			return domainerrors.NewValidation("dependency references an unknown attribute", "source", d.SourceType+"."+d.SourceAttribute, "target", d.TargetType+"."+d.TargetAttribute)
 		}
-		key, rule, err := bundleDependencyKeys(d, srcID, tgtID, attrFamilyIDs, familyByID)
+		key, rule, err := bundleDependencyKeys(*d, srcID, tgtID, im.attrFamilyIDs, familyByID)
 		if err != nil {
-			return nil, fmt.Errorf("import dependency %s->%s: %w", d.SourceType+"."+d.SourceAttribute, d.TargetType+"."+d.TargetAttribute, err)
+			return fmt.Errorf("import dependency %s->%s: %w", d.SourceType+"."+d.SourceAttribute, d.TargetType+"."+d.TargetAttribute, err)
 		}
 		// Identity is the RULE — source, target and conditions — not the rule
 		// plus its effect.
@@ -520,24 +604,66 @@ func (i *Interactor) Import(ctx context.Context, bundle *Bundle) (*ImportResult,
 		// unaffected: several rules on one pair differ in their CONDITIONS,
 		// which are part of the identity.
 		if existingDeps[key] || existingDeps[rule] {
-			res.Dependencies.Skipped++
+			im.res.Dependencies.Skipped++
 			continue
 		}
-		if _, err := i.deps.Create(ctx, appdependency.CreateInput{
+		_, err = im.i.deps.Create(ctx, appdependency.CreateInput{
 			SourceAttributeID: srcID,
 			TargetAttributeID: tgtID,
 			Conditions:        d.Conditions,
 			Effect:            d.Effect,
 			Description:       d.Description,
-		}); err != nil {
-			return nil, fmt.Errorf("import dependency %s->%s: %w", d.SourceType+"."+d.SourceAttribute, d.TargetType+"."+d.TargetAttribute, err)
+		})
+		if err != nil {
+			return fmt.Errorf("import dependency %s->%s: %w", d.SourceType+"."+d.SourceAttribute, d.TargetType+"."+d.TargetAttribute, err)
 		}
 		existingDeps[key] = true
 		existingDeps[rule] = true
-		res.Dependencies.Created++
+		im.res.Dependencies.Created++
 	}
+	return nil
+}
 
-	return res, nil
+// attributeRefs maps every attribute id to its (type name, attribute name).
+func (i *Interactor) attributeRefs(ctx context.Context) (map[string]attrLoc, error) {
+	types, err := i.allTypes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string]attrLoc{}
+	for k := range types {
+		t := &types[k]
+		attrs, err := i.typeAttributes(ctx, t.ID.String())
+		if err != nil {
+			return nil, err
+		}
+		for j := range attrs {
+			refs[attrs[j].ID.String()] = attrLoc{typeName: t.InternalName, attrName: attrs[j].InternalName}
+		}
+	}
+	return refs, nil
+}
+
+// allTypes is every type of the tenant, of every kind.
+func (i *Interactor) allTypes(ctx context.Context) ([]domaintypedef.Snapshot, error) {
+	return pageAll(func(p db.PageArgs) ([]domaintypedef.Snapshot, db.PageInfo, error) {
+		out, err := i.typeDefs.List(ctx, apptypedef.ListInput{Page: p})
+		if err != nil {
+			return nil, db.PageInfo{}, err
+		}
+		return out.Items, out.PageInfo, nil
+	})
+}
+
+// typeAttributes is every attribute a type declares itself.
+func (i *Interactor) typeAttributes(ctx context.Context, typeID string) ([]domainattribute.Snapshot, error) {
+	return pageAll(func(p db.PageArgs) ([]domainattribute.Snapshot, db.PageInfo, error) {
+		out, err := i.attrs.ListByTypeDefinition(ctx, typeID, p)
+		if err != nil {
+			return nil, db.PageInfo{}, err
+		}
+		return out.Items, out.PageInfo, nil
+	})
 }
 
 // importUnitFamilies creates each bundle unit family that is not already
@@ -578,11 +704,12 @@ func (i *Interactor) currentTypeIDs(ctx context.Context) (map[string]string, err
 	ids := map[string]string{}
 	cursor := (*string)(nil)
 	for {
-		out, err := i.typeDefs.List(ctx, apptypedef.ListInput{Page: db.PageArgs{Limit: limitPtr(200), Cursor: cursor}})
+		out, err := i.typeDefs.List(ctx, apptypedef.ListInput{Page: db.PageArgs{Limit: new(200), Cursor: cursor}})
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range out.Items {
+		for i := range out.Items {
+			t := &out.Items[i]
 			ids[t.InternalName] = t.ID.String()
 		}
 		if !out.PageInfo.HasNextPage {
@@ -598,17 +725,18 @@ func (i *Interactor) currentTypeIDs(ctx context.Context) (map[string]string, err
 // attribute ID (empty when the attribute has none). The family map lets the
 // dependency step rebase a bundle rule's quantity operands the way the
 // create path does.
-func (i *Interactor) currentAttributeIDs(ctx context.Context, typeIDByName map[string]string) (map[string]string, map[string]string, error) {
+func (i *Interactor) currentAttributeIDs(ctx context.Context, typeIDByName map[string]string) (attrIDByName, familyIDByAttr map[string]string, err error) {
 	ids := map[string]string{}
 	familyIDs := map[string]string{}
 	for name, typeID := range typeIDByName {
 		cursor := (*string)(nil)
 		for {
-			out, err := i.attrs.ListByTypeDefinition(ctx, typeID, db.PageArgs{Limit: limitPtr(200), Cursor: cursor})
+			out, err := i.attrs.ListByTypeDefinition(ctx, typeID, db.PageArgs{Limit: new(200), Cursor: cursor})
 			if err != nil {
 				return nil, nil, err
 			}
-			for _, a := range out.Items {
+			for i := range out.Items {
+				a := &out.Items[i]
 				ids[name+"."+a.InternalName] = a.ID.String()
 				familyIDs[a.ID.String()] = a.UnitFamilyID
 			}
@@ -625,11 +753,12 @@ func (i *Interactor) currentRelationshipNames(ctx context.Context) (map[string]b
 	names := map[string]bool{}
 	cursor := (*string)(nil)
 	for {
-		out, err := i.rels.ListDefinitions(ctx, apprelationship.DefinitionListInput{Page: db.PageArgs{Limit: limitPtr(200), Cursor: cursor}})
+		out, err := i.rels.ListDefinitions(ctx, apprelationship.DefinitionListInput{Page: db.PageArgs{Limit: new(200), Cursor: cursor}})
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range out.Items {
+		for i := range out.Items {
+			r := &out.Items[i]
 			names[r.InternalName] = true
 		}
 		if !out.PageInfo.HasNextPage {
@@ -647,11 +776,12 @@ func (i *Interactor) currentDependencyKeys(ctx context.Context) (map[string]bool
 	keys := map[string]bool{}
 	cursor := (*string)(nil)
 	for {
-		out, err := i.deps.List(ctx, appdependency.ListInput{Page: db.PageArgs{Limit: limitPtr(200), Cursor: cursor}})
+		out, err := i.deps.List(ctx, appdependency.ListInput{Page: db.PageArgs{Limit: new(200), Cursor: cursor}})
 		if err != nil {
 			return nil, err
 		}
-		for _, d := range out.Items {
+		for i := range out.Items {
+			d := &out.Items[i]
 			key, err := dependencyRuleKey(d.SourceAttributeID.String(), d.TargetAttributeID.String(), d.Conditions, d.Effect)
 			if err != nil {
 				return nil, err
@@ -693,22 +823,23 @@ func (i *Interactor) currentUnitFamilies(ctx context.Context) (map[string]appuni
 // does, and returns the rule's idempotency key. Without the rebase a
 // hand-authored quantity operand with an absent or wrong base never matches
 // the stored rule, and every re-import creates one more copy.
-func bundleDependencyKeys(d Dependency, srcID, tgtID string, attrFamilyIDs map[string]string, familyByID map[string]appunit.Family) (string, string, error) {
+func bundleDependencyKeys(d Dependency, srcID, tgtID string, attrFamilyIDs map[string]string, familyByID map[string]appunit.Family) (ruleKey, identityKey string, err error) {
 	var conditions []domaindependency.Condition
-	if len(d.Conditions) > 0 && string(d.Conditions) != "null" {
-		if err := json.Unmarshal(d.Conditions, &conditions); err != nil {
+	if len(d.Conditions) > 0 && string(d.Conditions) != jsonNull {
+		if err = json.Unmarshal(d.Conditions, &conditions); err != nil {
 			return "", "", domainerrors.NewValidation("invalid conditions", "error", err.Error())
 		}
 	}
 	var effect domaindependency.Effect
-	if len(d.Effect) > 0 && string(d.Effect) != "null" {
-		if err := json.Unmarshal(d.Effect, &effect); err != nil {
+	if len(d.Effect) > 0 && string(d.Effect) != jsonNull {
+		if err = json.Unmarshal(d.Effect, &effect); err != nil {
 			return "", "", domainerrors.NewValidation("invalid effect", "error", err.Error())
 		}
 	}
-	if err := appdependency.RebaseRuleOperands(conditions, &effect,
+	err = appdependency.RebaseRuleOperands(conditions, &effect,
 		rebaseFunc(attrFamilyIDs[srcID], familyByID),
-		rebaseFunc(attrFamilyIDs[tgtID], familyByID)); err != nil {
+		rebaseFunc(attrFamilyIDs[tgtID], familyByID))
+	if err != nil {
 		return "", "", err
 	}
 	key, err := dependencyRuleKey(srcID, tgtID, conditions, effect)

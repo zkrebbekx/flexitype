@@ -16,17 +16,15 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 )
 
-// runApplyDefaults is the regression for #492.
+// applyDefaultsScenario is the regression for #492.
 //
 // A declared default did nothing at all. Defaults were decoded, validated,
 // stored, cloned, exported and rendered in the console, and DefaultFor had no
 // caller outside its own tests: an attribute declared with `today` and
 // required never received a value, and completeness scored it absent forever
 // with nothing reporting the gap.
-func runApplyDefaults(t *testing.T, label string, setup func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given a type whose attributes declare static and dynamic defaults ("+label+")", t, func() {
+func applyDefaultsScenario(setup func() *flexitype.Service) func() {
+	return func() {
 		svc := setup()
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		ia := svc.Interactors(ctx)
@@ -58,7 +56,8 @@ func runApplyDefaults(t *testing.T, label string, setup func() *flexitype.Servic
 			vals, verr := svc.Interactors(ctx).Values().ListByEntity(ctx, typeID, entity)
 			So(verr, ShouldBeNil)
 			out := map[string]string{}
-			for _, v := range vals {
+			for i := range vals {
+				v := &vals[i]
 				out[v.AttributeDefinitionID.String()] = v.Value.String()
 			}
 			return out
@@ -134,7 +133,8 @@ func runApplyDefaults(t *testing.T, label string, setup func() *flexitype.Servic
 				vals, verr := svc.Interactors(ctx).Values().ListByEntity(ctx, typeID, "p4")
 				So(verr, ShouldBeNil)
 				var base, scoped string
-				for _, v := range vals {
+				for i := range vals {
+					v := &vals[i]
 					if v.AttributeDefinitionID.String() != localizable {
 						continue
 					}
@@ -167,14 +167,14 @@ func runApplyDefaults(t *testing.T, label string, setup func() *flexitype.Servic
 				}
 			})
 		})
-	})
+	}
 }
 
 // TestApplyDefaults runs the scenarios against the in-memory backend.
 func TestApplyDefaults(t *testing.T) {
-	runApplyDefaults(t, "memory", func() *flexitype.Service {
+	Convey("Given a type whose attributes declare static and dynamic defaults (memory)", t, applyDefaultsScenario(func() *flexitype.Service {
 		return flexitype.NewInMemory()
-	})
+	}))
 }
 
 // TestApplyDefaultsPostgres re-runs them against Postgres.
@@ -186,8 +186,8 @@ func TestApplyDefaultsPostgres(t *testing.T) {
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runApplyDefaults(t, "postgres", func() *flexitype.Service {
+	Convey("Given a type whose attributes declare static and dynamic defaults (postgres)", t, applyDefaultsScenario(func() *flexitype.Service {
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }

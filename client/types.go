@@ -569,7 +569,7 @@ type FeedEvent struct {
 	EntityID         string          `json:"entity_id,omitempty"`
 	Actor            string          `json:"actor,omitempty"`
 	OccurredAt       time.Time       `json:"occurred_at"`
-	RecordedAt       time.Time       `json:"recorded_at,omitempty"`
+	RecordedAt       time.Time       `json:"recorded_at"`
 	SchemaVersion    int             `json:"schema_version,omitempty"`
 	Payload          json.RawMessage `json:"payload,omitempty"`
 }
@@ -577,21 +577,8 @@ type FeedEvent struct {
 // UnmarshalJSON decodes the server's {"seq":…,"envelope":{…}} shape.
 func (e *FeedEvent) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Seq      int64 `json:"seq"`
-		Envelope struct {
-			ID               string          `json:"id"`
-			Type             string          `json:"type"`
-			AggregateType    string          `json:"aggregate_type"`
-			AggregateID      string          `json:"aggregate_id"`
-			TenantID         string          `json:"tenant_id"`
-			TypeDefinitionID string          `json:"type_definition_id"`
-			EntityID         string          `json:"entity_id"`
-			Actor            string          `json:"actor"`
-			OccurredAt       time.Time       `json:"occurred_at"`
-			RecordedAt       time.Time       `json:"recorded_at"`
-			SchemaVersion    int             `json:"schema_version"`
-			Payload          json.RawMessage `json:"payload"`
-		} `json:"envelope"`
+		Seq      int64        `json:"seq"`
+		Envelope feedEnvelope `json:"envelope"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -676,4 +663,20 @@ type ActivityEntry struct {
 	Before     json.RawMessage `json:"before,omitempty"`
 	After      json.RawMessage `json:"after,omitempty"`
 	OccurredAt time.Time       `json:"occurred_at"`
+}
+
+// feedEnvelope is the envelope of a feed event on the wire.
+type feedEnvelope struct {
+	ID               string          `json:"id"`
+	Type             string          `json:"type"`
+	AggregateType    string          `json:"aggregate_type"`
+	AggregateID      string          `json:"aggregate_id"`
+	TenantID         string          `json:"tenant_id"`
+	TypeDefinitionID string          `json:"type_definition_id"`
+	EntityID         string          `json:"entity_id"`
+	Actor            string          `json:"actor"`
+	OccurredAt       time.Time       `json:"occurred_at"`
+	RecordedAt       time.Time       `json:"recorded_at"`
+	SchemaVersion    int             `json:"schema_version"`
+	Payload          json.RawMessage `json:"payload"`
 }

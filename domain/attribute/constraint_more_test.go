@@ -212,7 +212,7 @@ func TestConstraintsJSON(t *testing.T) {
 			So(json.Unmarshal(encoded, &restored), ShouldBeNil)
 
 			Convey("Then it restores as unbounded", func() {
-				So(restored[0].(MediaConstraint).MaxSize, ShouldEqual, 0)
+				So(as[MediaConstraint](restored[0]).MaxSize, ShouldEqual, 0)
 			})
 		})
 
@@ -227,8 +227,8 @@ func TestConstraintsJSON(t *testing.T) {
 			So(json.Unmarshal(encoded, &restored), ShouldBeNil)
 
 			Convey("Then both restore with their operands intact", func() {
-				So(restored[0].(MinLength).N, ShouldEqual, 2)
-				So(restored[1].(MinValue).Min.Int(), ShouldEqual, 4)
+				So(as[MinLength](restored[0]).N, ShouldEqual, 2)
+				So(as[MinValue](restored[1]).Min.Int(), ShouldEqual, 4)
 			})
 		})
 

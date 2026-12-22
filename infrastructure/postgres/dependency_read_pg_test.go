@@ -13,10 +13,9 @@ import (
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // The dependency read paths are dataloader-backed: point lookups batch into
@@ -53,10 +52,6 @@ func seedAttributeDefinition(pool *sqlx.DB, tenant string, typeID ulid.ID, name 
 func seedDependency(pool *sqlx.DB, tenant string, source, target ulid.ID, description string, archived bool) ulid.ID {
 	id := ulid.New()
 	now := time.Now().UTC()
-	var archivedAt any
-	if archived {
-		archivedAt = now
-	}
 	pool.MustExec(
 		`INSERT INTO flexitype_attribute_value_dependency
 		   (id, tenant_id, source_attribute_id, target_attribute_id, conditions, effect,
@@ -64,8 +59,9 @@ func seedDependency(pool *sqlx.DB, tenant string, source, target ulid.ID, descri
 		 VALUES ($1, $2, $3, $4,
 		         '[{"kind":"pattern","pattern":"^A.*"}]'::jsonb,
 		         '{"required":true}'::jsonb,
-		         $5, 1, $6, $6, $7)`,
-		id.String(), tenant, source.String(), target.String(), description, now, archivedAt)
+		         $5, 1, $6, $6,
+		         CASE WHEN $7::boolean THEN $6::timestamptz END)`,
+		id.String(), tenant, source.String(), target.String(), description, now, archived)
 	return id
 }
 

@@ -6,10 +6,11 @@
 package revision
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/application/appctx"
@@ -170,7 +171,7 @@ func NewInteractor(
 // the entity's values with no type filter, so a capture after the anchor
 // narrows still records the full entity.
 func (i *Interactor) Create(ctx context.Context, rawTypeID, entityID, label string) (*Revision, error) {
-	_, tenant, err := i.resolveEntity(ctx, rawTypeID, entityID)
+	tenant, err := i.resolveEntity(ctx, rawTypeID, entityID)
 	if err != nil {
 		return nil, err
 	}
@@ -184,9 +185,10 @@ func (i *Interactor) Create(ctx context.Context, rawTypeID, entityID, label stri
 	// statement is its own transaction and the lock is released before the
 	// insert, which is no protection at all.
 	var rev Revision
-	err = i.unit.Execute(ctx, func(tx db.Transactor, _ *uow.Collector) error {
+	err = i.unit.Execute(ctx, func(tx db.Transactor, _ *uow.Collector) (err error) {
 		store := i.store.WithTx(tx)
-		if err := store.LockEntitySeq(ctx, tenant, entityID); err != nil {
+		err = store.LockEntitySeq(ctx, tenant, entityID)
+		if err != nil {
 			return err
 		}
 		last, err := store.LastSeq(ctx, tenant, entityID)
@@ -220,7 +222,7 @@ func (i *Interactor) Create(ctx context.Context, rawTypeID, entityID, label stri
 // history — while the read still returns everything that belongs to the
 // entity.
 func (i *Interactor) List(ctx context.Context, rawTypeID, entityID string) ([]Revision, error) {
-	_, tenant, err := i.resolveEntity(ctx, rawTypeID, entityID)
+	tenant, err := i.resolveEntity(ctx, rawTypeID, entityID)
 	if err != nil {
 		return nil, err
 	}
@@ -237,35 +239,18 @@ func (i *Interactor) List(ctx context.Context, rawTypeID, entityID string) ([]Re
 // Get returns one revision with its value snapshot, less the values of any
 // attribute the principal may not read.
 func (i *Interactor) Get(ctx context.Context, rawRevisionID string) (*Revision, error) {
-	rev, err := i.get(ctx, rawRevisionID)
+	rev, err := i.getUnredacted(ctx, rawRevisionID)
 	if err != nil {
 		return nil, err
 	}
 	return i.redact(ctx, rev)
 }
 
-// get loads one revision with its complete value snapshot, before the field
-// ACL is applied. Restore uses it: a restore replays every captured value
-// through the value write path, which enforces write permission per
-// attribute, so restoring from a redacted copy would silently archive the
-// values the principal cannot see.
-func (i *Interactor) get(ctx context.Context, rawRevisionID string) (*Revision, error) {
-	id, err := ulid.Parse(rawRevisionID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-	rev, err := i.store.Get(ctx, uow.TenantFromContext(ctx), id)
-	if err != nil {
-		return nil, err
-	}
-	return &rev, nil
-}
-
 // AsOf returns the entity's state at an instant: the latest revision at or
 // before the timestamp, with the field ACL applied.
 func (i *Interactor) AsOf(ctx context.Context, rawTypeID, entityID string, at time.Time) (*Revision, error) {
 	// As in List: the type is validated, the entity is the key.
-	_, tenant, err := i.resolveEntity(ctx, rawTypeID, entityID)
+	tenant, err := i.resolveEntity(ctx, rawTypeID, entityID)
 	if err != nil {
 		return nil, err
 	}
@@ -274,37 +259,6 @@ func (i *Interactor) AsOf(ctx context.Context, rawTypeID, entityID string, at ti
 		return nil, err
 	}
 	return i.redact(ctx, &rev)
-}
-
-// redact drops the values of attributes the principal may not read. A
-// revision is captured in full — it is the point-in-time recovery record —
-// so the filter is applied on the way out, once per read, rather than at
-// capture time where it would make the record depend on who took it.
-func (i *Interactor) redact(ctx context.Context, rev *Revision) (*Revision, error) {
-	if uow.AccessFromContext(ctx).Admin || len(rev.Values) == 0 {
-		return rev, nil
-	}
-	ids := make([]valueobjects.AttributeDefinitionID, 0, len(rev.Values))
-	for _, v := range rev.Values {
-		id, err := valueobjects.ParseAttributeDefinitionID(v.AttributeDefinitionID)
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
-		}
-		ids = append(ids, id)
-	}
-	readable, err := fieldacl.New(i.attrs).Readable(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Value, 0, len(rev.Values))
-	for _, v := range rev.Values {
-		if readable[v.AttributeDefinitionID] {
-			out = append(out, v)
-		}
-	}
-	clone := *rev
-	clone.Values = out
-	return &clone, nil
 }
 
 // Change is one attribute's difference between two revisions, at one scope.
@@ -348,46 +302,59 @@ func (i *Interactor) Diff(ctx context.Context, rawFrom, rawTo string) (*DiffOutp
 
 	out := &DiffOutput{FromSeq: from.Seq, ToSeq: to.Seq, Changes: []Change{}}
 	for k, tvs := range toByScope {
-		fvs := fromByScope[k]
-		for _, tv := range tvs {
-			if !containsValue(fvs, tv.Value) {
-				kind, before := "added", ""
-				// A single-valued attribute reads better as "changed": there
-				// is exactly one value on each side, so naming the one it
-				// replaced is the useful report.
-				if len(tvs) == 1 && len(fvs) == 1 {
-					kind, before = "changed", fvs[0].Value
-				}
-				out.Changes = append(out.Changes, change(tv, kind, before, tv.Value))
-			}
-		}
+		out.Changes = append(out.Changes, addedOrChanged(fromByScope[k], tvs)...)
 	}
 	for k, fvs := range fromByScope {
-		tvs := toByScope[k]
-		for _, fv := range fvs {
-			if containsValue(tvs, fv.Value) {
-				continue
-			}
-			// Already reported as the "changed" half above.
-			if len(tvs) == 1 && len(fvs) == 1 {
-				continue
-			}
-			out.Changes = append(out.Changes, change(fv, "removed", fv.Value, ""))
-		}
+		out.Changes = append(out.Changes, removed(fvs, toByScope[k])...)
 	}
-	sort.SliceStable(out.Changes, func(a, b int) bool {
-		if out.Changes[a].InternalName != out.Changes[b].InternalName {
-			return out.Changes[a].InternalName < out.Changes[b].InternalName
-		}
-		if out.Changes[a].Locale != out.Changes[b].Locale {
-			return out.Changes[a].Locale < out.Changes[b].Locale
-		}
-		if out.Changes[a].Channel != out.Changes[b].Channel {
-			return out.Changes[a].Channel < out.Changes[b].Channel
-		}
-		return out.Changes[a].AttributeDefinitionID < out.Changes[b].AttributeDefinitionID
+	slices.SortStableFunc(out.Changes, func(x, y Change) int {
+		return cmp.Or(
+			cmp.Compare(x.InternalName, y.InternalName),
+			cmp.Compare(x.Locale, y.Locale),
+			cmp.Compare(x.Channel, y.Channel),
+			cmp.Compare(x.AttributeDefinitionID, y.AttributeDefinitionID),
+		)
 	})
 	return out, nil
+}
+
+// addedOrChanged is the changes of one scope group for the values only the
+// newer revision holds.
+func addedOrChanged(fvs, tvs []Value) []Change {
+	var out []Change
+	for i := range tvs {
+		tv := &tvs[i]
+		if containsValue(fvs, tv.Value) {
+			continue
+		}
+		kind, before := "added", ""
+		// A single-valued attribute reads better as "changed": there is
+		// exactly one value on each side, so naming the one it replaced is
+		// the useful report.
+		if len(tvs) == 1 && len(fvs) == 1 {
+			kind, before = "changed", fvs[0].Value
+		}
+		out = append(out, change(*tv, kind, before, tv.Value))
+	}
+	return out
+}
+
+// removed is the changes of one scope group for the values only the older
+// revision holds.
+func removed(fvs, tvs []Value) []Change {
+	// A single value on each side was already reported as the "changed" half
+	// by addedOrChanged.
+	if len(tvs) == 1 && len(fvs) == 1 {
+		return nil
+	}
+	var out []Change
+	for i := range fvs {
+		fv := &fvs[i]
+		if !containsValue(tvs, fv.Value) {
+			out = append(out, change(*fv, "removed", fv.Value, ""))
+		}
+	}
+	return out
 }
 
 // scopeKey identifies a revision value by attribute and scope, so scoped
@@ -400,16 +367,18 @@ func scopeKey(v Value) string {
 // multi-valued attribute keeps every member instead of one arbitrary one.
 func groupByScope(vs []Value) map[string][]Value {
 	out := make(map[string][]Value, len(vs))
-	for _, v := range vs {
-		k := scopeKey(v)
-		out[k] = append(out[k], v)
+	for i := range vs {
+		v := &vs[i]
+		k := scopeKey(*v)
+		out[k] = append(out[k], *v)
 	}
 	return out
 }
 
 // containsValue reports whether a group already holds this display value.
 func containsValue(vs []Value, value string) bool {
-	for _, v := range vs {
+	for i := range vs {
+		v := &vs[i]
 		if v.Value == value {
 			return true
 		}
@@ -434,12 +403,13 @@ func change(v Value, kind, before, after string) Change {
 // snapshot through the normal value write path, then captures the result as
 // a new revision. History is never mutated.
 func (i *Interactor) Restore(ctx context.Context, rawRevisionID string) (*Revision, error) {
-	rev, err := i.get(ctx, rawRevisionID)
+	rev, err := i.getUnredacted(ctx, rawRevisionID)
 	if err != nil {
 		return nil, err
 	}
 	cells := make([]SnapshotCell, 0, len(rev.Values))
-	for _, v := range rev.Values {
+	for i := range rev.Values {
+		v := &rev.Values[i]
 		cells = append(cells, SnapshotCell{
 			AttributeDefinitionID: v.AttributeDefinitionID,
 			DataType:              v.DataType,
@@ -449,7 +419,8 @@ func (i *Interactor) Restore(ctx context.Context, rawRevisionID string) (*Revisi
 			Typed:                 v.Typed,
 		})
 	}
-	if err := i.applier.ApplySnapshot(ctx, rev.TypeDefinitionID, rev.EntityID, cells); err != nil {
+	err = i.applier.ApplySnapshot(ctx, rev.TypeDefinitionID, rev.EntityID, cells)
+	if err != nil {
 		return nil, err
 	}
 	// Record the follow-up revision under the entity's CURRENT anchor, not
@@ -461,6 +432,56 @@ func (i *Interactor) Restore(ctx context.Context, rawRevisionID string) (*Revisi
 		return nil, err
 	}
 	return i.Create(ctx, captureType, rev.EntityID, "restored from revision "+itoa(rev.Seq))
+}
+
+// getUnredacted loads one revision with its complete value snapshot, before the field
+// ACL is applied. Restore uses it: a restore replays every captured value
+// through the value write path, which enforces write permission per
+// attribute, so restoring from a redacted copy would silently archive the
+// values the principal cannot see.
+func (i *Interactor) getUnredacted(ctx context.Context, rawRevisionID string) (*Revision, error) {
+	id, err := ulid.Parse(rawRevisionID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	rev, err := i.store.Get(ctx, uow.TenantFromContext(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	return &rev, nil
+}
+
+// redact drops the values of attributes the principal may not read. A
+// revision is captured in full — it is the point-in-time recovery record —
+// so the filter is applied on the way out, once per read, rather than at
+// capture time where it would make the record depend on who took it.
+func (i *Interactor) redact(ctx context.Context, rev *Revision) (*Revision, error) {
+	if uow.AccessFromContext(ctx).Admin || len(rev.Values) == 0 {
+		return rev, nil
+	}
+	ids := make([]valueobjects.AttributeDefinitionID, 0, len(rev.Values))
+	for i := range rev.Values {
+		v := &rev.Values[i]
+		id, err := valueobjects.ParseAttributeDefinitionID(v.AttributeDefinitionID)
+		if err != nil {
+			return nil, domainerrors.NewValidation(err.Error())
+		}
+		ids = append(ids, id)
+	}
+	readable, err := fieldacl.New(i.attrs).Readable(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Value, 0, len(rev.Values))
+	for i := range rev.Values {
+		v := &rev.Values[i]
+		if readable[v.AttributeDefinitionID] {
+			out = append(out, *v)
+		}
+	}
+	clone := *rev
+	clone.Values = out
+	return &clone, nil
 }
 
 // currentAnchor returns the type the entity's live rows are anchored to now.
@@ -483,22 +504,23 @@ func (i *Interactor) currentAnchor(ctx context.Context, rev *Revision) (string, 
 }
 
 // resolveEntity parses the type id, loads the type and enforces the tenant.
-func (i *Interactor) resolveEntity(ctx context.Context, rawTypeID, entityID string) (valueobjects.TypeDefinitionID, valueobjects.TenantID, error) {
+func (i *Interactor) resolveEntity(ctx context.Context, rawTypeID, entityID string) (valueobjects.TenantID, error) {
 	typeID, err := valueobjects.ParseTypeDefinitionID(rawTypeID)
 	if err != nil {
-		return valueobjects.TypeDefinitionID{}, "", domainerrors.NewValidation(err.Error())
+		return "", domainerrors.NewValidation(err.Error())
 	}
-	if _, err := valueobjects.ParseEntityID(entityID); err != nil {
-		return valueobjects.TypeDefinitionID{}, "", domainerrors.NewValidation(err.Error())
+	_, err = valueobjects.ParseEntityID(entityID)
+	if err != nil {
+		return "", domainerrors.NewValidation(err.Error())
 	}
 	t, err := i.typeDefs.Get(ctx, typeID)
 	if err != nil {
-		return valueobjects.TypeDefinitionID{}, "", err
+		return "", err
 	}
 	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID); err != nil {
-		return valueobjects.TypeDefinitionID{}, "", err
+		return "", err
 	}
-	return typeID, t.TenantID(), nil
+	return t.TenantID(), nil
 }
 
 // snapshotValues captures an entity's live values with their attribute names
@@ -543,14 +565,12 @@ func (i *Interactor) snapshotValues(ctx context.Context, tenant valueobjects.Ten
 			Typed:                 typed,
 		})
 	}
-	sort.SliceStable(out, func(a, b int) bool {
-		if out[a].InternalName != out[b].InternalName {
-			return out[a].InternalName < out[b].InternalName
-		}
-		if out[a].Locale != out[b].Locale {
-			return out[a].Locale < out[b].Locale
-		}
-		return out[a].Channel < out[b].Channel
+	slices.SortStableFunc(out, func(x, y Value) int {
+		return cmp.Or(
+			cmp.Compare(x.InternalName, y.InternalName),
+			cmp.Compare(x.Locale, y.Locale),
+			cmp.Compare(x.Channel, y.Channel),
+		)
 	})
 	return out, nil
 }

@@ -28,7 +28,7 @@ type Set struct {
 	TypeDefinitionID      valueobjects.TypeDefinitionID      `json:"type_definition_id"`
 	AttributeDefinitionID valueobjects.AttributeDefinitionID `json:"attribute_definition_id"`
 	EntityID              valueobjects.EntityID              `json:"entity_id"`
-	Scope                 valueobjects.Scope                 `json:"scope,omitempty"`
+	Scope                 valueobjects.Scope                 `json:"scope"`
 	Value                 valueobjects.Value                 `json:"value"`
 	DefinitionVersion     int                                `json:"definition_version"`
 	OccurredAt            time.Time                          `json:"occurred_at"`
@@ -39,7 +39,7 @@ func (e Set) EventType() events.Type { return EventSet }
 
 // EntityCoordinates addresses the entity this event concerns, so a router
 // does not have to decode the payload to learn which entity changed.
-func (e Set) EntityCoordinates() (string, string) {
+func (e Set) EntityCoordinates() (typeDefinitionID, entityID string) {
 	return e.TypeDefinitionID.String(), e.EntityID.String()
 }
 
@@ -71,7 +71,7 @@ func (e Updated) EventType() events.Type { return EventUpdated }
 
 // EntityCoordinates addresses the entity this event concerns, so a router
 // does not have to decode the payload to learn which entity changed.
-func (e Updated) EntityCoordinates() (string, string) {
+func (e Updated) EntityCoordinates() (typeDefinitionID, entityID string) {
 	return e.TypeDefinitionID.String(), e.EntityID.String()
 }
 
@@ -100,7 +100,7 @@ func (e Removed) EventType() events.Type { return EventRemoved }
 
 // EntityCoordinates addresses the entity this event concerns, so a router
 // does not have to decode the payload to learn which entity changed.
-func (e Removed) EntityCoordinates() (string, string) {
+func (e Removed) EntityCoordinates() (typeDefinitionID, entityID string) {
 	return e.TypeDefinitionID.String(), e.EntityID.String()
 }
 

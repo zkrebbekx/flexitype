@@ -2,6 +2,8 @@
 // map Code onto their transport (HTTP status, gRPC code); usecases and
 // domain code create errors through the constructors so every failure
 // carries a stable machine-readable code.
+//
+//nolint:revive // package-naming: a released import path; callers import it as domainerrors.
 package errors
 
 import (
@@ -33,10 +35,6 @@ type Error struct {
 	Code    Code
 	Message string
 	Details map[string]any
-}
-
-func (e *Error) Error() string {
-	return e.Message
 }
 
 // NewValidation builds a CodeValidation error. Details are optional
@@ -78,6 +76,10 @@ func NewDependencyViolation(message string, kv ...any) *Error {
 	return &Error{Code: CodeDependency, Message: message, Details: details(kv)}
 }
 
+func (e *Error) Error() string {
+	return e.Message
+}
+
 func details(kv []any) map[string]any {
 	if len(kv) == 0 {
 		return nil
@@ -96,8 +98,7 @@ func details(kv []any) map[string]any {
 // CodeOf extracts the domain code from err, or "" when err is not a domain
 // error.
 func CodeOf(err error) Code {
-	var e *Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*Error](err); ok {
 		return e.Code
 	}
 	return ""
@@ -105,8 +106,7 @@ func CodeOf(err error) Code {
 
 // DetailsOf returns the structured details of a domain error, or nil.
 func DetailsOf(err error) map[string]any {
-	var e *Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*Error](err); ok {
 		return e.Details
 	}
 	return nil

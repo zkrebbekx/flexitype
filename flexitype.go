@@ -17,6 +17,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"github.com/zkrebbekx/flexitype/application"
+	"github.com/zkrebbekx/flexitype/application/activity"
 	"github.com/zkrebbekx/flexitype/application/admin"
 	"github.com/zkrebbekx/flexitype/application/changeset"
 	"github.com/zkrebbekx/flexitype/application/computed"
@@ -31,7 +32,7 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/memory"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
-	httpapi "github.com/zkrebbekx/flexitype/internal/interfaces/http"
+	"github.com/zkrebbekx/flexitype/internal/interfaces/httpapi"
 	"github.com/zkrebbekx/flexitype/internal/safedial"
 	"github.com/zkrebbekx/flexitype/pkg/blob"
 	"github.com/zkrebbekx/flexitype/pkg/db"
@@ -42,6 +43,14 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/metrics"
 	"github.com/zkrebbekx/flexitype/pkg/ratelimit"
 	"github.com/zkrebbekx/flexitype/pkg/serviceaccount"
+)
+
+// errAnonymousAPI refuses an API config that would serve every route,
+// purge included, without authentication.
+var (
+	errAnonymousAPI = errors.New("flexitype: APIConfig.Accounts is nil, which serves the whole API — including the " +
+		"irreversible POST /admin/purge — to unauthenticated callers. Set Accounts, or set " +
+		"AllowAnonymous to opt in explicitly")
 )
 
 // Service is an embedded flexitype instance.
@@ -91,11 +100,282 @@ func (b *background) start(fn func()) {
 	if b.closed.Load() {
 		return
 	}
-	b.wg.Add(1)
-	go func() {
-		defer b.wg.Done()
+	b.wg.Go(func() {
 		fn()
-	}()
+	})
+}
+
+// New wires an embedded flexitype over your connection pool. The pool is
+// shared, never owned: closing it remains your call.
+func New(pool *sqlx.DB, opts ...Option) *Service {
+	o := &options{dispatcher: events.NewDispatcher()}
+	for _, opt := range opts {
+		opt(o)
+	}
+	if o.failClosedACL {
+		uow.RequireAccessPolicy()
+	}
+
+	transactor := db.NewTransactor(pool)
+	newRepos := func() application.Repositories { return postgres.NewRepositories(pool) }
+
+	// Internal projections ride their OWN dispatcher, maintained synchronously in
+	// the originating unit of work (see application/uow) in BOTH delivery modes —
+	// never the external o.dispatcher the relay drains. This keeps computed-
+	// attribute, search-index and GraphQL-cache consistency (and read-your-writes)
+	// identical whether or not WithOutbox is enabled (issue #211); o.dispatcher is
+	// reserved for external consumer hooks (webhooks, pub/sub, funcs).
+	projections := events.NewDispatcher()
+
+	indexer, searchStore := wireSearch(pool, newRepos, projections, o.searchIndex)
+
+	var relay *outbox.Relay
+	var worker *webhook.Worker
+	var pruner *feed.Pruner
+	cfg := application.FactoryConfig{
+		Transactor:      transactor,
+		NewRepositories: newRepos,
+		Dispatcher:      o.dispatcher,
+		Projections:     projections,
+		ActivityLog:     postgres.NewActivityLog(pool),
+		OnRollback:      o.onRollback,
+		OnDispatchError: o.onDispatch,
+		OnCleanupError:  o.onCleanup,
+		// Erasure has to reach the records that copied the values it deletes:
+		// the event log (which the feed serves until retention prunes it, and
+		// forever for rows never expanded) and the activity log (kept on
+		// purpose, so the erasure stays provable).
+		ErasureResiduals: []erasure.ResidualEraser{
+			postgres.NewChangeSetEraser(),
+			postgres.NewOutboxEraser(),
+			postgres.NewActivityEraser(),
+		},
+		Features:     o.features,
+		SavedViews:   postgres.NewSavedViewStore(pool),
+		MatchRules:   postgres.NewMatchStore(pool),
+		Revisions:    postgres.NewRevisionStore(pool),
+		ChangeSets:   postgres.NewChangeSetStore(pool),
+		UnitFamilies: postgres.NewUnitFamilyStore(pool),
+		SearchStore:  searchStore, // may be nil; enables entity-data erasure of the projection
+	}
+	if o.outbox {
+		relay, worker, pruner = wireOutbox(pool, transactor, o, &cfg)
+	}
+
+	cfg.BlobStore = o.blobs
+
+	factory := application.NewFactory(cfg)
+	// Computed attributes materialize via an internal-projection subscriber, so
+	// their derived values are ordinary (FQL-queryable) values — maintained in
+	// the writing request regardless of the outbox.
+	materializer := computed.NewMaterializer(factory)
+	bg := &background{}
+	materializer.OnSchemaChange(schemaChangeRecomputer(bg, materializer, o.onBgError))
+	materializer.OnFormulaError(o.onBgError)
+	projections.Register(materializer, events.WithEventTypes(computed.EventTypes()...))
+
+	// The GraphQL schema mirrors the live type definitions; an internal-projection
+	// subscriber invalidates a tenant's cached schema when its definitions change.
+	// This is a fast-path hint only: correctness is backed by the persisted
+	// schema_version (issue #192), so routing it off the external dispatcher keeps
+	// cross-replica invalidation intact.
+	graphqlEngine := gql.NewEngine(gqlOptions(o)...)
+	projections.Register(graphqlEngine, events.WithEventTypes(graphqlEngine.EventTypes()...))
+
+	adminUnit := newAdminUnit(transactor, cfg.ActivityLog, o)
+
+	return &Service{
+		background:   bg,
+		pool:         pool,
+		transactor:   transactor,
+		dispatcher:   o.dispatcher,
+		adminUnit:    adminUnit,
+		factory:      factory,
+		relay:        relay,
+		indexer:      indexer,
+		materializer: materializer,
+		timeZone:     o.timeZone,
+		clock:        o.clock,
+		worker:       worker,
+		pruner:       pruner,
+		blobs:        o.blobs,
+		graphql:      graphqlEngine,
+		onBgError:    o.onBgError,
+	}
+}
+
+// wireSearch builds the search indexer and its store and registers the
+// indexer as a projection. Both are nil when the search index is off.
+//
+//nolint:revive // flag-parameter: enabled is the deployment's feature switch, passed as data.
+func wireSearch(pool *sqlx.DB, newRepos func() application.Repositories, projections *events.Dispatcher, enabled bool) (*search.Indexer, search.DocumentStore) {
+	if !enabled {
+		return nil, nil
+	}
+	store := postgres.NewSearchStore(pool)
+	indexer := search.NewIndexer(newRepos, store)
+	projections.Register(indexer, events.WithEventTypes(search.EventTypes()...))
+	return indexer, store
+}
+
+// wireOutbox builds the outbox store, the relay, the webhook worker and the
+// feed pruner, and adds the event-delivery stores to cfg.
+func wireOutbox(pool *sqlx.DB, transactor db.Transactor, o *options, cfg *application.FactoryConfig) (*outbox.Relay, *webhook.Worker, *feed.Pruner) {
+	var storeOpts []postgres.OutboxStoreOption
+	if o.outboxMaxAttempts > 0 {
+		storeOpts = append(storeOpts, postgres.WithOutboxMaxAttempts(o.outboxMaxAttempts))
+	}
+	if o.outboxRetryCeiling > 0 {
+		storeOpts = append(storeOpts, postgres.WithOutboxRetryCeiling(o.outboxRetryCeiling))
+	}
+	store := postgres.NewOutboxStore(transactor, storeOpts...)
+	policy := webhook.URLPolicy{AllowPrivate: o.webhookAllowPrivate}
+	// The delivery client is built here, not supplied, because it is the
+	// SSRF guard: safedial refuses private and link-local destinations
+	// unless the deployment opted in by name. A caller-supplied
+	// http.Client would replace that guard silently, so the tunable is
+	// the TIMEOUT rather than the client.
+	timeout := o.webhookTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	workerOpts := append([]webhook.WorkerOption{
+		webhook.WithHTTPClient(safedial.NewClient(safedial.Options{
+			AllowPrivate: o.webhookAllowPrivate, Timeout: timeout,
+		})),
+	}, o.workerOpts...)
+	worker := webhook.NewWorker(postgres.NewDeliveryStore(pool), workerOpts...)
+	relay := outbox.NewRelay(store, o.dispatcher,
+		append([]outbox.RelayOption{outbox.WithAfterExpand(worker.Nudge)}, o.relayOpts...)...)
+
+	retention := o.retention
+	if retention <= 0 {
+		retention = 7 * 24 * time.Hour
+	}
+	feedStore := postgres.NewFeedStore(pool)
+	pruner := feed.NewPruner(feedStore, retention, o.onBgError).
+		WithDeadLetterRetention(o.deadLetterRetention).
+		WithParkedRetention(o.parkedRetention)
+
+	cfg.Outbox = store
+	cfg.OutboxNudge = relay.Nudge
+	// The postgres outbox adapter also implements the recovery surface.
+	cfg.OutboxOps = store
+	cfg.Subscriptions = postgres.NewSubscriptionStore(pool)
+	cfg.WebhookURLPolicy = policy
+	cfg.Deliveries = postgres.NewDeliveryStore(pool)
+	cfg.FeedStore = feedStore
+	cfg.CursorStore = postgres.NewCursorStore(pool)
+	cfg.Features.EventDelivery = true
+	return relay, worker, pruner
+}
+
+// newAdminUnit builds the unit of work of the provisioning usecases.
+//
+// The provisioning usecases get their own unit of work. It shares the
+// pool transactor and the activity log with the request factory, but it
+// carries an EMPTY dispatcher and no projections: an admin operation
+// emits no domain event, so there is nothing for a subscriber or a
+// projection to see, and an admin operation must not be able to fan work
+// out to consumer hooks. WithoutActivityLog nils the log here exactly as
+// it does for the factory, so the deployment-wide switch keeps one
+// meaning.
+func newAdminUnit(transactor db.Transactor, activityLog activity.Log, o *options) uow.UnitOfWork {
+	adminActivity := activityLog
+	if o.features.DisableActivity {
+		adminActivity = nil
+	}
+	var adminUnitOpts []uow.Option
+	if o.onRollback != nil {
+		adminUnitOpts = append(adminUnitOpts, uow.WithRollbackObserver(o.onRollback))
+	}
+	return uow.New(transactor, events.NewDispatcher(), adminActivity, adminUnitOpts...)
+}
+
+// NewInMemory wires flexitype over the in-memory store: no database, no
+// migrations. Same usecases, same API, same hooks — it powers the browser
+// playground and makes a zero-dependency test double for embedding
+// consumers. Data lives for the process only; WithOutbox is ignored
+// (direct dispatch is already synchronous and in-process).
+func NewInMemory(opts ...Option) *Service {
+	o := &options{dispatcher: events.NewDispatcher()}
+	for _, opt := range opts {
+		opt(o)
+	}
+	if o.failClosedACL {
+		uow.RequireAccessPolicy()
+	}
+
+	store := memory.NewStore()
+	newRepos := func() application.Repositories { return store.Repositories() }
+	savedViews := memory.NewSavedViewStore()
+	matchRules := memory.NewMatchStore()
+	revisions := memory.NewRevisionStore()
+	changesets := memory.NewChangeSetStore()
+	unitFamilies := memory.NewUnitFamilyStore()
+	// The playground gets a working, process-local media store by default.
+	if o.blobs == nil {
+		o.blobs = blob.NewMemoryStore()
+	}
+
+	// Internal projections ride their own dispatcher (see New), maintained
+	// synchronously in the originating unit of work. The in-memory service is
+	// always direct-dispatch (WithOutbox is ignored), but keeping the split
+	// matches the database path and reserves o.dispatcher for external hooks.
+	projections := events.NewDispatcher()
+
+	var indexer *search.Indexer
+	var searchStore search.DocumentStore
+	if o.searchIndex {
+		searchStore = store.SearchStore()
+		indexer = search.NewIndexer(newRepos, searchStore)
+		projections.Register(indexer, events.WithEventTypes(search.EventTypes()...))
+	}
+
+	transactor := store.Transactor()
+	factory := application.NewFactory(application.FactoryConfig{
+		Transactor:      transactor,
+		NewRepositories: newRepos,
+		Dispatcher:      o.dispatcher,
+		Projections:     projections,
+		ActivityLog:     store.ActivityLog(),
+		OnRollback:      o.onRollback,
+		OnDispatchError: o.onDispatch,
+		OnCleanupError:  o.onCleanup,
+		// The activity log copies the values an erasure deletes, and it
+		// survives the erasure on purpose so the erasure stays provable, so
+		// its entries are redacted. There is no in-memory event log to
+		// redact: this backend direct-dispatches and keeps no outbox.
+		ErasureResiduals: residualErasersInMemory(store, changesets),
+		Features:         o.features,
+		SavedViews:       savedViews,
+		MatchRules:       matchRules,
+		Revisions:        revisions,
+		ChangeSets:       changesets,
+		UnitFamilies:     unitFamilies,
+		BlobStore:        o.blobs,
+		SearchStore:      searchStore, // may be nil; enables entity-data erasure of the projection
+	})
+	materializer := computed.NewMaterializer(factory)
+	bg := &background{}
+	materializer.OnSchemaChange(schemaChangeRecomputer(bg, materializer, o.onBgError))
+	materializer.OnFormulaError(o.onBgError)
+	projections.Register(materializer, events.WithEventTypes(computed.EventTypes()...))
+	graphqlEngine := gql.NewEngine(gqlOptions(o)...)
+	projections.Register(graphqlEngine, events.WithEventTypes(graphqlEngine.EventTypes()...))
+	return &Service{
+		background:   bg,
+		transactor:   transactor,
+		dispatcher:   o.dispatcher,
+		factory:      factory,
+		indexer:      indexer,
+		materializer: materializer,
+		timeZone:     o.timeZone,
+		clock:        o.clock,
+		blobs:        o.blobs,
+		graphql:      graphqlEngine,
+		onBgError:    o.onBgError,
+	}
 }
 
 // Drain waits for the background work this service started, and refuses to
@@ -391,261 +671,6 @@ func WithSearchIndex() Option {
 	}
 }
 
-// New wires an embedded flexitype over your connection pool. The pool is
-// shared, never owned: closing it remains your call.
-func New(pool *sqlx.DB, opts ...Option) *Service {
-	o := &options{dispatcher: events.NewDispatcher()}
-	for _, opt := range opts {
-		opt(o)
-	}
-	if o.failClosedACL {
-		uow.RequireAccessPolicy()
-	}
-
-	transactor := db.NewTransactor(pool)
-	newRepos := func() application.Repositories { return postgres.NewRepositories(pool) }
-
-	// Internal projections ride their OWN dispatcher, maintained synchronously in
-	// the originating unit of work (see application/uow) in BOTH delivery modes —
-	// never the external o.dispatcher the relay drains. This keeps computed-
-	// attribute, search-index and GraphQL-cache consistency (and read-your-writes)
-	// identical whether or not WithOutbox is enabled (issue #211); o.dispatcher is
-	// reserved for external consumer hooks (webhooks, pub/sub, funcs).
-	projections := events.NewDispatcher()
-
-	var indexer *search.Indexer
-	var searchStore search.DocumentStore
-	if o.searchIndex {
-		searchStore = postgres.NewSearchStore(pool)
-		indexer = search.NewIndexer(newRepos, searchStore)
-		projections.Register(indexer, events.WithEventTypes(search.EventTypes()...))
-	}
-
-	var relay *outbox.Relay
-	var worker *webhook.Worker
-	var pruner *feed.Pruner
-	residualErasers := []erasure.ResidualEraser{
-		postgres.NewChangeSetEraser(),
-		postgres.NewOutboxEraser(),
-		postgres.NewActivityEraser(),
-	}
-	cfg := application.FactoryConfig{
-		Transactor:      transactor,
-		NewRepositories: newRepos,
-		Dispatcher:      o.dispatcher,
-		Projections:     projections,
-		ActivityLog:     postgres.NewActivityLog(pool),
-		OnRollback:      o.onRollback,
-		OnDispatchError: o.onDispatch,
-		OnCleanupError:  o.onCleanup,
-		// Erasure has to reach the records that copied the values it deletes:
-		// the event log (which the feed serves until retention prunes it, and
-		// forever for rows never expanded) and the activity log (kept on
-		// purpose, so the erasure stays provable).
-		ErasureResiduals: residualErasers,
-		Features:         o.features,
-		SavedViews:       postgres.NewSavedViewStore(pool),
-		MatchRules:       postgres.NewMatchStore(pool),
-		Revisions:        postgres.NewRevisionStore(pool),
-		ChangeSets:       postgres.NewChangeSetStore(pool),
-		UnitFamilies:     postgres.NewUnitFamilyStore(pool),
-		SearchStore:      searchStore, // may be nil; enables entity-data erasure of the projection
-	}
-	if o.outbox {
-		var storeOpts []postgres.OutboxStoreOption
-		if o.outboxMaxAttempts > 0 {
-			storeOpts = append(storeOpts, postgres.WithOutboxMaxAttempts(o.outboxMaxAttempts))
-		}
-		if o.outboxRetryCeiling > 0 {
-			storeOpts = append(storeOpts, postgres.WithOutboxRetryCeiling(o.outboxRetryCeiling))
-		}
-		store := postgres.NewOutboxStore(transactor, storeOpts...)
-		policy := webhook.URLPolicy{AllowPrivate: o.webhookAllowPrivate}
-		// The delivery client is built here, not supplied, because it is the
-		// SSRF guard: safedial refuses private and link-local destinations
-		// unless the deployment opted in by name. A caller-supplied
-		// http.Client would replace that guard silently, so the tunable is
-		// the TIMEOUT rather than the client.
-		timeout := o.webhookTimeout
-		if timeout <= 0 {
-			timeout = 10 * time.Second
-		}
-		workerOpts := append([]webhook.WorkerOption{
-			webhook.WithHTTPClient(safedial.NewClient(safedial.Options{
-				AllowPrivate: o.webhookAllowPrivate, Timeout: timeout,
-			})),
-		}, o.workerOpts...)
-		worker = webhook.NewWorker(postgres.NewDeliveryStore(pool), workerOpts...)
-		relay = outbox.NewRelay(store, o.dispatcher,
-			append([]outbox.RelayOption{outbox.WithAfterExpand(worker.Nudge)}, o.relayOpts...)...)
-
-		retention := o.retention
-		if retention <= 0 {
-			retention = 7 * 24 * time.Hour
-		}
-		feedStore := postgres.NewFeedStore(pool)
-		pruner = feed.NewPruner(feedStore, retention, o.onBgError).
-			WithDeadLetterRetention(o.deadLetterRetention).
-			WithParkedRetention(o.parkedRetention)
-
-		cfg.Outbox = store
-		cfg.OutboxNudge = relay.Nudge
-		// The postgres outbox adapter always implements the recovery
-		// surface; the assertion is backed by a compile-time check in the
-		// adapter, so it cannot fail at runtime.
-		cfg.OutboxOps = store.(outbox.OpsStore)
-		cfg.Subscriptions = postgres.NewSubscriptionStore(pool)
-		cfg.WebhookURLPolicy = policy
-		cfg.Deliveries = postgres.NewDeliveryStore(pool)
-		cfg.FeedStore = feedStore
-		cfg.CursorStore = postgres.NewCursorStore(pool)
-		cfg.Features.EventDelivery = true
-	}
-
-	cfg.BlobStore = o.blobs
-
-	factory := application.NewFactory(cfg)
-	// Computed attributes materialize via an internal-projection subscriber, so
-	// their derived values are ordinary (FQL-queryable) values — maintained in
-	// the writing request regardless of the outbox.
-	materializer := computed.NewMaterializer(factory)
-	bg := &background{}
-	materializer.OnSchemaChange(schemaChangeRecomputer(bg, materializer, o.onBgError))
-	materializer.OnFormulaError(o.onBgError)
-	projections.Register(materializer, events.WithEventTypes(computed.EventTypes()...))
-
-	// The GraphQL schema mirrors the live type definitions; an internal-projection
-	// subscriber invalidates a tenant's cached schema when its definitions change.
-	// This is a fast-path hint only: correctness is backed by the persisted
-	// schema_version (issue #192), so routing it off the external dispatcher keeps
-	// cross-replica invalidation intact.
-	graphqlEngine := gql.NewEngine(gqlOptions(o)...)
-	projections.Register(graphqlEngine, events.WithEventTypes(graphqlEngine.EventTypes()...))
-
-	// The provisioning usecases get their own unit of work. It shares the
-	// pool transactor and the activity log with the request factory, but it
-	// carries an EMPTY dispatcher and no projections: an admin operation
-	// emits no domain event, so there is nothing for a subscriber or a
-	// projection to see, and an admin operation must not be able to fan work
-	// out to consumer hooks. WithoutActivityLog nils the log here exactly as
-	// it does for the factory, so the deployment-wide switch keeps one
-	// meaning.
-	adminActivity := cfg.ActivityLog
-	if o.features.DisableActivity {
-		adminActivity = nil
-	}
-	var adminUnitOpts []uow.Option
-	if o.onRollback != nil {
-		adminUnitOpts = append(adminUnitOpts, uow.WithRollbackObserver(o.onRollback))
-	}
-	adminUnit := uow.New(transactor, events.NewDispatcher(), adminActivity, adminUnitOpts...)
-
-	return &Service{
-		background:   bg,
-		pool:         pool,
-		transactor:   transactor,
-		dispatcher:   o.dispatcher,
-		adminUnit:    adminUnit,
-		factory:      factory,
-		relay:        relay,
-		indexer:      indexer,
-		materializer: materializer,
-		timeZone:     o.timeZone,
-		clock:        o.clock,
-		worker:       worker,
-		pruner:       pruner,
-		blobs:        o.blobs,
-		graphql:      graphqlEngine,
-		onBgError:    o.onBgError,
-	}
-}
-
-// NewInMemory wires flexitype over the in-memory store: no database, no
-// migrations. Same usecases, same API, same hooks — it powers the browser
-// playground and makes a zero-dependency test double for embedding
-// consumers. Data lives for the process only; WithOutbox is ignored
-// (direct dispatch is already synchronous and in-process).
-func NewInMemory(opts ...Option) *Service {
-	o := &options{dispatcher: events.NewDispatcher()}
-	for _, opt := range opts {
-		opt(o)
-	}
-	if o.failClosedACL {
-		uow.RequireAccessPolicy()
-	}
-
-	store := memory.NewStore()
-	newRepos := func() application.Repositories { return store.Repositories() }
-	savedViews := memory.NewSavedViewStore()
-	matchRules := memory.NewMatchStore()
-	revisions := memory.NewRevisionStore()
-	changesets := memory.NewChangeSetStore()
-	unitFamilies := memory.NewUnitFamilyStore()
-	// The playground gets a working, process-local media store by default.
-	if o.blobs == nil {
-		o.blobs = blob.NewMemoryStore()
-	}
-
-	// Internal projections ride their own dispatcher (see New), maintained
-	// synchronously in the originating unit of work. The in-memory service is
-	// always direct-dispatch (WithOutbox is ignored), but keeping the split
-	// matches the database path and reserves o.dispatcher for external hooks.
-	projections := events.NewDispatcher()
-
-	var indexer *search.Indexer
-	var searchStore search.DocumentStore
-	if o.searchIndex {
-		searchStore = store.SearchStore()
-		indexer = search.NewIndexer(newRepos, searchStore)
-		projections.Register(indexer, events.WithEventTypes(search.EventTypes()...))
-	}
-
-	transactor := store.Transactor()
-	factory := application.NewFactory(application.FactoryConfig{
-		Transactor:      transactor,
-		NewRepositories: newRepos,
-		Dispatcher:      o.dispatcher,
-		Projections:     projections,
-		ActivityLog:     store.ActivityLog(),
-		OnRollback:      o.onRollback,
-		OnDispatchError: o.onDispatch,
-		OnCleanupError:  o.onCleanup,
-		// The activity log copies the values an erasure deletes, and it
-		// survives the erasure on purpose so the erasure stays provable, so
-		// its entries are redacted. There is no in-memory event log to
-		// redact: this backend direct-dispatches and keeps no outbox.
-		ErasureResiduals: residualErasersInMemory(store, changesets),
-		Features:         o.features,
-		SavedViews:       savedViews,
-		MatchRules:       matchRules,
-		Revisions:        revisions,
-		ChangeSets:       changesets,
-		UnitFamilies:     unitFamilies,
-		BlobStore:        o.blobs,
-		SearchStore:      searchStore, // may be nil; enables entity-data erasure of the projection
-	})
-	materializer := computed.NewMaterializer(factory)
-	bg := &background{}
-	materializer.OnSchemaChange(schemaChangeRecomputer(bg, materializer, o.onBgError))
-	materializer.OnFormulaError(o.onBgError)
-	projections.Register(materializer, events.WithEventTypes(computed.EventTypes()...))
-	graphqlEngine := gql.NewEngine(gqlOptions(o)...)
-	projections.Register(graphqlEngine, events.WithEventTypes(graphqlEngine.EventTypes()...))
-	return &Service{
-		background:   bg,
-		transactor:   transactor,
-		dispatcher:   o.dispatcher,
-		factory:      factory,
-		indexer:      indexer,
-		materializer: materializer,
-		timeZone:     o.timeZone,
-		clock:        o.clock,
-		blobs:        o.blobs,
-		graphql:      graphqlEngine,
-		onBgError:    o.onBgError,
-	}
-}
-
 // RunOutboxRelay runs the event-delivery machinery until ctx ends: the
 // outbox relay (expansion + in-process dispatch), the webhook delivery
 // worker and the retention pruner. No-op without WithOutbox. Run it as a
@@ -668,12 +693,10 @@ func (s *Service) RunOutboxRelay(ctx context.Context, loops ...DeliveryLoops) {
 	// broker clients they depend on are closed.
 	var wg sync.WaitGroup
 	if run.Worker {
-		wg.Add(1)
-		go func() { defer wg.Done(); s.worker.Run(ctx) }()
+		wg.Go(func() { ; s.worker.Run(ctx) })
 	}
 	if run.Pruner {
-		wg.Add(1)
-		go func() { defer wg.Done(); s.pruner.Run(ctx) }()
+		wg.Go(func() { ; s.pruner.Run(ctx) })
 	}
 	if run.Relay {
 		s.relay.Run(ctx)
@@ -979,8 +1002,8 @@ func (s *Service) BootstrapAdmin(ctx context.Context, tenantName, accountName st
 	if len(existing) > 0 {
 		return "", nil // already bootstrapped
 	}
-	if _, err := a.CreateTenant(ctx, tenantName); err != nil && !domainerrors.IsConflict(err) {
-		return "", err
+	if _, verr := a.CreateTenant(ctx, tenantName); verr != nil && !domainerrors.IsConflict(verr) {
+		return "", verr
 	}
 	out, err := a.CreateAccount(ctx, admin.CreateAccountInput{
 		TenantName: tenantName,
@@ -1030,16 +1053,18 @@ func (s *Service) BootstrapAdminWithToken(ctx context.Context, tenantName, accou
 	if len(existing) > 0 {
 		return false, nil
 	}
-	if _, err := a.CreateTenant(ctx, tenantName); err != nil && !domainerrors.IsConflict(err) {
+	_, err = a.CreateTenant(ctx, tenantName)
+	if err != nil && !domainerrors.IsConflict(err) {
 		return false, err
 	}
-	if _, err := a.CreateAccount(ctx, admin.CreateAccountInput{
+	_, err = a.CreateAccount(ctx, admin.CreateAccountInput{
 		TenantName: tenantName,
 		Name:       accountName,
 		Scopes:     []string{"admin"},
 		ID:         id,
 		Secret:     secret,
-	}); err != nil {
+	})
+	if err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1055,6 +1080,9 @@ func (s *Service) BootstrapAdminWithToken(ctx context.Context, tenantName, accou
 func (s *Service) APIHandler(cfg APIConfig) http.Handler {
 	h, err := s.NewAPIHandler(cfg)
 	if err != nil {
+		// APIHandler panics by contract, like regexp.MustCompile; NewAPIHandler
+		// returns the error instead.
+		// ast-grep-ignore: no-panic-in-library
 		panic(err)
 	}
 	return h
@@ -1064,10 +1092,7 @@ func (s *Service) APIHandler(cfg APIConfig) http.Handler {
 // error rather than a panic.
 func (s *Service) NewAPIHandler(cfg APIConfig) (http.Handler, error) {
 	if cfg.Accounts == nil && !cfg.AllowAnonymous {
-		return nil, errors.New(
-			"flexitype: APIConfig.Accounts is nil, which serves the whole API — including the " +
-				"irreversible POST /admin/purge — to unauthenticated callers. Set Accounts, or set " +
-				"AllowAnonymous to opt in explicitly")
+		return nil, errAnonymousAPI
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = logger.New(logger.Config{})
@@ -1147,14 +1172,18 @@ func schemaChangeRecomputer(bg *background, m *computed.Materializer, onErr func
 			// followed immediately by writes — an import, a seeding script,
 			// the console applying a template — and a rebuild that overlaps
 			// them recomputes entities whose inputs are still arriving. It
-			// cannot corrupt them (a rebuild never clears), but it is wasted
-			// work racing the write path that is already recomputing each
-			// entity correctly.
+			// cannot corrupt them (a rebuild that reads half-written inputs
+			// sees them change and recomputes; see recomputeConverging), but
+			// it is wasted work racing the write path that is already
+			// recomputing each entity correctly.
 			time.Sleep(schemaRecomputeSettle)
 
 			// Detached from the request: the rebuild outlives the response,
 			// and a cancelled request must not abandon it half-done.
 			ctx, cancel := context.WithTimeout(
+				// The rebuild outlives the request that scheduled it, so it has no request
+				// context. Drain waits for it on shutdown.
+				// ast-grep-ignore: no-context-background-in-library
 				uow.WithSystemAccess(context.WithoutCancel(context.Background())),
 				schemaRecomputeTimeout)
 			defer cancel()

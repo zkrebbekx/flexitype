@@ -7,7 +7,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -138,7 +138,7 @@ func scanAggFuncs(t *testing.T, path string) (required map[string]bool, valueToN
 // funcs the binder would emit. It mirrors binder.bind's dispatch exactly:
 // type-scoped Compare/In bind to BoundType, everything else to its namesake,
 // and traversals recurse into their inner expression.
-func walkFQL(n fql.Node, boundTypes map[string]bool, funcs map[string]bool, valueToName map[string]string) {
+func walkFQL(n fql.Node, boundTypes, funcs map[string]bool, valueToName map[string]string) {
 	recordFunc := func(fn fql.AggFunc) {
 		if fn == fql.FuncNone {
 			return
@@ -190,7 +190,7 @@ func sortedKeys(m map[string]bool) []string {
 	for k := range m {
 		out = append(out, k)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -202,7 +202,7 @@ func missingFrom(want, have map[string]bool) []string {
 			out = append(out, k)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -217,7 +217,7 @@ func TestFQLCorpusCompleteness(t *testing.T) {
 
 		observedBound := map[string]bool{}
 		observedFuncs := map[string]bool{}
-		for _, pq := range parityCorpus {
+		for _, pq := range parityCorpus() {
 			node, err := fql.Parse(pq.q)
 			So(err, ShouldBeNil)
 			walkFQL(node, observedBound, observedFuncs, valueToName)
@@ -229,7 +229,7 @@ func TestFQLCorpusCompleteness(t *testing.T) {
 			So(missingFrom(requiredBound, observedBound), ShouldBeEmpty)
 		})
 
-		Convey("And the corpus references no Bound* type that no longer exists in source", func() {
+		Convey("Then the corpus references no Bound* type that no longer exists in source", func() {
 			So(missingFrom(observedBound, requiredBound), ShouldBeEmpty)
 		})
 
@@ -237,7 +237,7 @@ func TestFQLCorpusCompleteness(t *testing.T) {
 			So(missingFrom(requiredFuncs, observedFuncs), ShouldBeEmpty)
 		})
 
-		Convey("And the corpus references no aggregate func that no longer exists in source", func() {
+		Convey("Then the corpus references no aggregate func that no longer exists in source", func() {
 			So(missingFrom(observedFuncs, requiredFuncs), ShouldBeEmpty)
 		})
 
@@ -263,7 +263,7 @@ func TestFQLCorpusCompleteness(t *testing.T) {
 			// Proves the corpus is not merely parseable but actually bindable
 			// against a real schema — a query that referenced a missing
 			// attribute or relationship would fail here.
-			for _, pq := range parityCorpus {
+			for _, pq := range parityCorpus() {
 				typ := pq.typ
 				if typ == "" {
 					typ = "product"

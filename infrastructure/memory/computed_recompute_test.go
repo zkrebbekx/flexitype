@@ -47,7 +47,7 @@ func TestRecomputeComputedRecovery(t *testing.T) {
 		priceID, costID := mk("price"), mk("cost")
 
 		set := func(attrID string, v float64) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: "p1", TypeDefinitionID: typeID, Value: raw,
 			})
@@ -77,7 +77,7 @@ func TestRecomputeComputedRecovery(t *testing.T) {
 			return 0, false
 		}
 
-		Convey("RecomputeComputed rebuilds it for the tenant", func() {
+		Convey("Then RecomputeComputed rebuilds it for the tenant", func() {
 			n, err := svc.RecomputeComputed(ctx, valueobjects.DefaultTenant)
 			So(err, ShouldBeNil)
 			So(n, ShouldBeGreaterThanOrEqualTo, 1)

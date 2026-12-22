@@ -34,7 +34,7 @@ func TestProxyDoesNotBypassTheGuard(t *testing.T) {
 
 		Convey("When the guarded client is pointed at the metadata service", func() {
 			client := safedial.NewClient(safedial.Options{})
-			resp, err := client.Get("http://169.254.169.254/latest/meta-data/")
+			resp, err := httpGet(client, "http://169.254.169.254/latest/meta-data/")
 			if err == nil {
 				defer func() { _ = resp.Body.Close() }()
 			}
@@ -49,7 +49,7 @@ func TestProxyDoesNotBypassTheGuard(t *testing.T) {
 
 		Convey("When a caller opts in to the environment proxy", func() {
 			client := safedial.NewClient(safedial.Options{UseEnvironmentProxy: true})
-			resp, err := client.Get("http://169.254.169.254/latest/meta-data/")
+			resp, err := httpGet(client, "http://169.254.169.254/latest/meta-data/")
 			if err == nil {
 				defer func() { _ = resp.Body.Close() }()
 			}
@@ -75,7 +75,10 @@ func TestProxyDoesNotBypassTheGuard(t *testing.T) {
 
 		Convey("When a private address is requested directly", func() {
 			client := safedial.NewClient(safedial.Options{})
-			_, err := client.Get("http://127.0.0.1:9/")
+			resp, err := httpGet(client, "http://127.0.0.1:9/")
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
 
 			Convey("Then it is still blocked", func() {
 				So(err, ShouldNotBeNil)

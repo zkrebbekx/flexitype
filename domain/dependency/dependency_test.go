@@ -239,7 +239,7 @@ func TestDependencyAggregate(t *testing.T) {
 				Source:     category,
 				Target:     category,
 				Conditions: []Condition{{Kind: CondEquals, Value: &bike}},
-				Effect:     Effect{Required: boolPtr(true)},
+				Effect:     Effect{Required: new(true)},
 			}, now)
 
 			Convey("Then creation is rejected", func() {
@@ -252,7 +252,7 @@ func TestDependencyAggregate(t *testing.T) {
 				Source:     category,
 				Target:     subcategory,
 				Conditions: []Condition{{Kind: CondEquals, Value: &bike}},
-				Effect:     Effect{Required: boolPtr(true)},
+				Effect:     Effect{Required: new(true)},
 			}, now)
 			So(err, ShouldBeNil)
 
@@ -269,5 +269,3 @@ func TestDependencyAggregate(t *testing.T) {
 		})
 	})
 }
-
-func boolPtr(b bool) *bool { return &b }

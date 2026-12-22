@@ -18,6 +18,7 @@ import (
 // (nil) and never invoked.
 type fakeLinkAttrs struct {
 	domainattribute.Repository
+
 	defs []*domainattribute.Definition
 }
 
@@ -50,7 +51,7 @@ func TestLinkAttrsForAppliesFieldACL(t *testing.T) {
 			_, ok := out["title"]
 			So(ok, ShouldBeTrue)
 		})
-		Convey("And the restricted link attribute is invisible — nothing to filter on, so no binary-search oracle", func() {
+		Convey("Then the restricted link attribute is invisible — nothing to filter on, so no binary-search oracle", func() {
 			_, ok := out["salary"]
 			So(ok, ShouldBeFalse)
 		})

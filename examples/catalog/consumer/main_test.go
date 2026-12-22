@@ -24,16 +24,14 @@ func TestSeenSetConcurrent(t *testing.T) {
 			var wg sync.WaitGroup
 			var mu sync.Mutex
 			newCount := 0
-			for i := 0; i < 64; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+			for range 64 {
+				wg.Go(func() {
 					if s.markNew("01JEVENT") {
 						mu.Lock()
 						newCount++
 						mu.Unlock()
 					}
-				}()
+				})
 			}
 			wg.Wait()
 
@@ -46,11 +44,9 @@ func TestSeenSetConcurrent(t *testing.T) {
 			var wg sync.WaitGroup
 			ids := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
 			for _, id := range ids {
-				wg.Add(1)
-				go func(id string) {
-					defer wg.Done()
+				wg.Go(func() {
 					s.markNew(id)
-				}(id)
+				})
 			}
 			wg.Wait()
 

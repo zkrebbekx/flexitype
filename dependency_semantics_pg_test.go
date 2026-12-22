@@ -51,7 +51,7 @@ func TestDependencySemanticsPostgres(t *testing.T) {
 			return a.ID.String()
 		}
 		set := func(attrID, entity string, v any) error {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: entity,
 				TypeDefinitionID: typeID, Value: raw,
@@ -59,7 +59,7 @@ func TestDependencySemanticsPostgres(t *testing.T) {
 			return err
 		}
 
-		Convey("A pattern constraint matches the whole value, not a substring", func() {
+		Convey("When a pattern constraint matches the whole value, not a substring", func() {
 			code := attr("code", "string", false, "")
 			_, err := svc.Interactors(ctx).Attributes().Update(ctx, appattribute.UpdateInput{
 				ID:          code,
@@ -89,7 +89,7 @@ func TestDependencySemanticsPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("A quantity operand in a rule is rebased against the unit family", func() {
+		Convey("When a quantity operand in a rule is rebased against the unit family", func() {
 			mass, err := ia.Units().Create(ctx, appunit.CreateInput{
 				Name: "mass", BaseUnit: "g", Units: map[string]float64{"g": 1, "kg": 1000},
 			})
@@ -125,7 +125,7 @@ func TestDependencySemanticsPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("An effect's quantity operands are rebased against the TARGET's family", func() {
+		Convey("When an effect's quantity operands are rebased against the TARGET's family", func() {
 			mass, err := ia.Units().Create(ctx, appunit.CreateInput{
 				Name: "mass2", BaseUnit: "g", Units: map[string]float64{"g": 1, "kg": 1000},
 			})
@@ -156,7 +156,7 @@ func TestDependencySemanticsPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("A quantity attribute with no unit family is refused in a rule", func() {
+		Convey("When a quantity attribute with no unit family is refused in a rule", func() {
 			bare := attr("bare_weight", "string", false, "")
 			target := attr("note", "string", false, "")
 
@@ -171,7 +171,7 @@ func TestDependencySemanticsPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("A multi-valued source matches when ANY member matches", func() {
+		Convey("When a multi-valued source matches when ANY member matches", func() {
 			certs := attr("certifications", "string", true, "")
 			plan := attr("disposal_plan", "string", false, "")
 
@@ -201,7 +201,7 @@ func TestDependencySemanticsPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("Conflicting Required overrides resolve to required", func() {
+		Convey("When conflicting Required overrides resolve to required", func() {
 			hazardous := attr("hazardous", "bool", false, "")
 			indoor := attr("indoor", "bool", false, "")
 			permit := attr("permit", "string", false, "")

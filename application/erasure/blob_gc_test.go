@@ -13,11 +13,17 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
+// Errors that this file's tests inject.
+var (
+	errConnectionReset = errors.New("connection reset")
+)
+
 // countingValues answers the reference count, or fails. It records the batch
 // queries and the per-key locks it saw, so a test can assert the GC takes ONE
 // batched count per chunk and holds the per-key lock around a delete.
 type countingValues struct {
 	domainvalue.Repository
+
 	refs       int
 	err        error
 	batchCalls [][]string
@@ -71,6 +77,7 @@ func (b *recordingBlobs) Delete(_ context.Context, key string) error {
 // hookTx captures the post-commit hook so a test can run it directly.
 type hookTx struct {
 	db.Transactor
+
 	hooks []db.Hook
 }
 
@@ -157,7 +164,7 @@ func TestBlobGCCountsReferences(t *testing.T) {
 		})
 
 		Convey("When the reference count cannot be taken", func() {
-			boom := errors.New("connection reset")
+			boom := errConnectionReset
 			var seen []error
 			i := &Interactor{
 				blobs: blobs, transactor: immediateTransactor{}, values: &countingValues{err: boom},
@@ -218,6 +225,7 @@ func TestBlobGCCountsReferences(t *testing.T) {
 // the two.
 type raceValues struct {
 	countingValues
+
 	lockedRefs int
 }
 

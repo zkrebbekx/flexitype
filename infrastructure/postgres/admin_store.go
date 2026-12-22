@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -13,6 +14,12 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/serviceaccount"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errServiceAccountIsRevoked = errors.New("service account is revoked")
+	errTenantIsDeactivated     = errors.New("tenant is deactivated")
 )
 
 // adminStore persists tenants and service accounts for the provisioning
@@ -63,8 +70,9 @@ func (s *adminStore) CreateTenant(ctx context.Context, t admin.Tenant) error {
 
 func (s *adminStore) ListTenants(ctx context.Context) ([]admin.Tenant, error) {
 	var rows []tenantRow
-	if err := s.q.SelectContext(ctx, &rows,
-		`SELECT id, name, active, created_at, updated_at FROM flexitype_tenant ORDER BY name`); err != nil {
+	err := s.q.SelectContext(ctx, &rows,
+		`SELECT id, name, active, created_at, updated_at FROM flexitype_tenant ORDER BY name`)
+	if err != nil {
 		return nil, fmt.Errorf("list tenants: %w", err)
 	}
 	out := make([]admin.Tenant, 0, len(rows))
@@ -232,9 +240,10 @@ func (s *adminStore) UpsertRole(ctx context.Context, r admin.Role) (admin.Role, 
 // role, so a delete that would strand them can be refused.
 func (s *adminStore) CountAccountsWithRole(ctx context.Context, tenant, name string) (int, error) {
 	var n int
-	if err := s.q.GetContext(ctx, &n, bind(
+	err := s.q.GetContext(ctx, &n, bind(
 		`SELECT COUNT(*) FROM flexitype_service_account
-		  WHERE tenant_id = ? AND ? = ANY(roles)`), tenant, name); err != nil {
+		  WHERE tenant_id = ? AND ? = ANY(roles)`), tenant, name)
+	if err != nil {
 		return 0, fmt.Errorf("count accounts with role: %w", err)
 	}
 	return n, nil
@@ -271,13 +280,15 @@ func (r roleRow) toRole() (admin.Role, error) {
 // ListRoles returns a tenant's roles, by name.
 func (s *adminStore) ListRoles(ctx context.Context, tenant string) ([]admin.Role, error) {
 	var rows []roleRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT `+roleColumns+`
-		   FROM flexitype_role WHERE tenant_id = ? ORDER BY name`), tenant); err != nil {
+		   FROM flexitype_role WHERE tenant_id = ? ORDER BY name`), tenant)
+	if err != nil {
 		return nil, fmt.Errorf("list roles: %w", err)
 	}
 	out := make([]admin.Role, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		role, err := r.toRole()
 		if err != nil {
 			return nil, err
@@ -329,10 +340,11 @@ func (s *adminStore) LockRolesShared(ctx context.Context, tenant string, names [
 		return nil, nil
 	}
 	var out []string
-	if err := s.q.SelectContext(ctx, &out, bind(
+	err := s.q.SelectContext(ctx, &out, bind(
 		`SELECT name FROM flexitype_role
 		  WHERE tenant_id = ? AND name = ANY(?) ORDER BY name FOR SHARE`),
-		tenant, pq.Array(names)); err != nil {
+		tenant, pq.Array(names))
+	if err != nil {
 		return nil, fmt.Errorf("lock roles: %w", err)
 	}
 	return out, nil
@@ -371,14 +383,16 @@ func nonNilRoles(r []string) []string {
 
 func (s *adminStore) ListAccounts(ctx context.Context, tenant string) ([]admin.ServiceAccount, error) {
 	var rows []accountRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT id, tenant_id, name, scopes, roles, field_permissions,
 		        active, created_at, updated_at
-		 FROM flexitype_service_account WHERE tenant_id = ? ORDER BY name`), tenant); err != nil {
+		 FROM flexitype_service_account WHERE tenant_id = ? ORDER BY name`), tenant)
+	if err != nil {
 		return nil, fmt.Errorf("list service accounts: %w", err)
 	}
 	out := make([]admin.ServiceAccount, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		acct, err := r.toAccount()
 		if err != nil {
 			return nil, err
@@ -440,6 +454,9 @@ func NewAccountLookup(q db.QueryExecer) *AccountLookup {
 // prefers AuthenticateCtx (via the AuthenticatorCtx assertion) so the request
 // context — cancellation, deadline, trace — reaches this per-request query.
 func (l *AccountLookup) Authenticate(token string) (serviceaccount.Account, error) {
+	// serviceaccount.Authenticator has no context in v1; the middleware calls
+	// AuthenticateCtx. Removing this method is a breaking change.
+	// ast-grep-ignore: no-context-background-in-library
 	return l.AuthenticateCtx(context.Background(), token)
 }
 
@@ -514,10 +531,10 @@ func (l *AccountLookup) AuthenticateCtx(ctx context.Context, token string) (serv
 		}
 	}
 	if !row.Active {
-		return serviceaccount.Account{}, fmt.Errorf("service account is revoked")
+		return serviceaccount.Account{}, errServiceAccountIsRevoked
 	}
 	if !row.TenantActive {
-		return serviceaccount.Account{}, fmt.Errorf("tenant is deactivated")
+		return serviceaccount.Account{}, errTenantIsDeactivated
 	}
 	return acct, nil
 }
@@ -541,11 +558,12 @@ func (l *AccountLookup) applyRoles(ctx context.Context, acct *serviceaccount.Acc
 		Scopes     pq.StringArray `db:"scopes"`
 		FieldPerms []byte         `db:"field_permissions"`
 	}
-	if err := l.q.SelectContext(ctx, &rows, bind(
+	err := l.q.SelectContext(ctx, &rows, bind(
 		`SELECT name, scopes, field_permissions
 		   FROM flexitype_role
 		  WHERE tenant_id = ? AND name = ANY(?)`),
-		acct.TenantID, pq.Array(roles)); err != nil {
+		acct.TenantID, pq.Array(roles))
+	if err != nil {
 		return fmt.Errorf("resolve roles: %w", err)
 	}
 

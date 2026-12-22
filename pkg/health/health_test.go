@@ -3,14 +3,21 @@ package health
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
+)
+
+// Errors that this file's tests inject.
+var (
+	errConnectionRefused = errors.New("connection refused")
+	errBucketUnreachable = errors.New("bucket unreachable")
+	errStaleCheck        = errors.New("stale check")
 )
 
 // decode reads the handler's JSON body back into the wire shape the probes
@@ -27,7 +34,7 @@ func decode(t *testing.T, w *httptest.ResponseRecorder) response {
 
 func serve(h http.HandlerFunc) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	h(w, httptest.NewRequest(http.MethodGet, "/probe", nil))
+	h(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/probe", http.NoBody))
 	return w
 }
 
@@ -35,7 +42,7 @@ func TestLiveHandler(t *testing.T) {
 	Convey("Given a health service with a failing dependency check", t, func() {
 		svc := NewService("flexitype", "1.0.0")
 		svc.RegisterCheckFunc("database", func(context.Context) error {
-			return fmt.Errorf("connection refused")
+			return errConnectionRefused
 		})
 
 		Convey("When liveness is probed", func() {
@@ -94,7 +101,7 @@ func TestReadyHandler(t *testing.T) {
 					So(c.Error, ShouldEqual, "")
 					So(c.LastChecked.IsZero(), ShouldBeFalse)
 				}
-				sort.Strings(names)
+				slices.Sort(names)
 				So(names, ShouldResemble, []string{"blobstore", "database"})
 			})
 		})
@@ -102,7 +109,7 @@ func TestReadyHandler(t *testing.T) {
 		Convey("When one of several checks fails", func() {
 			svc.RegisterCheckFunc("database", func(context.Context) error { return nil })
 			svc.RegisterCheckFunc("blobstore", func(context.Context) error {
-				return fmt.Errorf("bucket unreachable")
+				return errBucketUnreachable
 			})
 
 			w := serve(svc.ReadyHandler())
@@ -127,7 +134,7 @@ func TestReadyHandler(t *testing.T) {
 
 		Convey("When a check is re-registered under the same name", func() {
 			svc.RegisterCheckFunc("database", func(context.Context) error {
-				return fmt.Errorf("stale check")
+				return errStaleCheck
 			})
 			svc.RegisterCheckFunc("database", func(context.Context) error { return nil })
 
@@ -161,6 +168,8 @@ func TestReadyHandler(t *testing.T) {
 
 		Convey("When a check takes measurable time", func() {
 			svc.RegisterCheckFunc("slow", func(context.Context) error {
+				// The sleep is the check's workload, which the test times.
+				// ast-grep-ignore: no-sleep-in-tests
 				time.Sleep(2 * time.Millisecond)
 				return nil
 			})

@@ -184,7 +184,7 @@ func TestConstraints(t *testing.T) {
 				So(restored, ShouldHaveLength, 4)
 				So(restored[0].Kind(), ShouldEqual, KindMinLength)
 				So(restored[1].Kind(), ShouldEqual, KindMaxValue)
-				maxValue := restored[1].(MaxValue)
+				maxValue := as[MaxValue](restored[1])
 				So(maxValue.Max.DataType(), ShouldEqual, valueobjects.DataTypeInteger)
 				So(maxValue.Max.Int(), ShouldEqual, 10)
 			})

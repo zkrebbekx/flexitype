@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -47,7 +46,7 @@ func TestDuplicateDetectionParityPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		setName := func(entity, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: name.ID.String(), EntityID: entity, TypeDefinitionID: typeID, Value: raw,
 			})

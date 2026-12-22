@@ -19,7 +19,7 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
-// runStableSweepParity is the regression for #499.
+// stableSweepParityScenario is the regression for #499.
 //
 // The FQL query paged newest-first on last_updated_at, unconditionally, and
 // had no way to ask for anything else. A trigger rewrites that column on
@@ -31,10 +31,8 @@ import (
 // ?query=-filtered CSV export. Neither could set stable ordering, so the
 // counts disagreed with the grid and the export lost rows — silently, since
 // an export asks for no total.
-func runStableSweepParity(t *testing.T, label string, setup func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given entities matching a query, paged two at a time ("+label+")", t, func() {
+func stableSweepParityScenario(setup func() *flexitype.Service) func() {
+	return func() {
 		svc := setup()
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		ia := svc.Interactors(ctx)
@@ -58,6 +56,9 @@ func runStableSweepParity(t *testing.T, label string, setup func() *flexitype.Se
 				TypeDefinitionID: product.ID.String(), Value: json.RawMessage(`"live"`),
 			})
 			So(serr, ShouldBeNil)
+			// Each write needs its own last_updated_at instant, and the database
+			// clock stamps it, so the test lets that clock move.
+			// ast-grep-ignore: no-sleep-in-tests
 			time.Sleep(2 * time.Millisecond)
 		}
 		note, err := svc.Interactors(ctx).Attributes().Create(ctx, appattribute.CreateInput{
@@ -78,6 +79,9 @@ func runStableSweepParity(t *testing.T, label string, setup func() *flexitype.Se
 				TypeDefinitionID: product.ID.String(), Value: raw,
 			})
 			So(serr, ShouldBeNil)
+			// Each write needs its own last_updated_at instant, and the database
+			// clock stamps it, so the test lets that clock move.
+			// ast-grep-ignore: no-sleep-in-tests
 			time.Sleep(2 * time.Millisecond)
 		}
 		for _, e := range []string{"e1", "e2", "e3", "e4"} {
@@ -147,14 +151,14 @@ func runStableSweepParity(t *testing.T, label string, setup func() *flexitype.Se
 				So(ids, ShouldResemble, []string{"e1", "e2"})
 			})
 		})
-	})
+	}
 }
 
 // TestFQLStableSweep runs the scenarios against the in-memory backend.
 func TestFQLStableSweep(t *testing.T) {
-	runStableSweepParity(t, "memory", func() *flexitype.Service {
+	Convey("Given entities matching a query, paged two at a time (memory)", t, stableSweepParityScenario(func() *flexitype.Service {
 		return flexitype.NewInMemory()
-	})
+	}))
 }
 
 // TestFQLStableSweepPostgres re-runs them against Postgres, where the
@@ -167,8 +171,8 @@ func TestFQLStableSweepPostgres(t *testing.T) {
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runStableSweepParity(t, "postgres", func() *flexitype.Service {
+	Convey("Given entities matching a query, paged two at a time (postgres)", t, stableSweepParityScenario(func() *flexitype.Service {
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }

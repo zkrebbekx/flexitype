@@ -34,17 +34,19 @@ var EventEnvelopeSchema []byte
 //go:embed schemas/payloads.schema.json
 var EventPayloadSchemas []byte
 
+// The cache belongs to the package-level SpecJSON, which converts the
+// embedded YAML once instead of on every request.
 var (
-	jsonOnce sync.Once
-	jsonSpec []byte
-	jsonErr  error
+	jsonOnce    sync.Once //nolint:gochecknoglobals // Cache of a deterministic conversion.
+	jsonSpec    []byte    //nolint:gochecknoglobals // Cache of a deterministic conversion.
+	errSpecJSON error     //nolint:gochecknoglobals // Cache of a deterministic conversion.
 )
 
 // SpecJSON returns the OpenAPI document as JSON (converted once from the
 // embedded YAML). The conversion is deterministic, so it is cached.
 func SpecJSON() ([]byte, error) {
 	jsonOnce.Do(func() {
-		jsonSpec, jsonErr = yaml.YAMLToJSON(SpecYAML)
+		jsonSpec, errSpecJSON = yaml.YAMLToJSON(SpecYAML)
 	})
-	return jsonSpec, jsonErr
+	return jsonSpec, errSpecJSON
 }

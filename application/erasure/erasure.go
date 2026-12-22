@@ -101,16 +101,6 @@ func NewInteractor(cfg Config) *Interactor {
 	}
 }
 
-// observeCleanup reports a swallowed cleanup failure to the configured
-// observer. Nil-safe: without an observer the failure is still reflected in the
-// PurgeReport (MediaBlobsFailed / UnpurgedBlobKeys), so an erasure never
-// reports a false success.
-func (i *Interactor) observeCleanup(err error) {
-	if i.onCleanupError != nil {
-		i.onCleanupError(err)
-	}
-}
-
 // PurgeReport counts what an erasure permanently removed. It is the audited
 // receipt of a hard delete, so it reports only CONFIRMED deletions: a media
 // blob is counted in MediaBlobsPurged only once storage acknowledges its
@@ -170,7 +160,7 @@ func (i *Interactor) PurgeEntity(ctx context.Context, rawTypeDefID, rawEntityID 
 	tenant := uow.TenantFromContext(ctx)
 
 	report := &PurgeReport{EntityID: rawEntityID}
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		*report = PurgeReport{EntityID: rawEntityID}
 		values := i.values.WithTx(tx)
 		links := i.links.WithTx(tx)
@@ -236,35 +226,6 @@ func (i *Interactor) PurgeEntity(ctx context.Context, rawTypeDefID, rawEntityID 
 		return nil, err
 	}
 	return report, nil
-}
-
-// redactEntityResiduals redacts the erased entity's values wherever they were
-// copied. It runs INSIDE the erasure transaction: a rollback must not leave
-// the values deleted in one place and readable in another, and a redaction
-// failure must fail the erasure rather than be reported as success.
-func (i *Interactor) redactEntityResiduals(ctx context.Context, tx db.Transactor, tenant valueobjects.TenantID, entityID string) (int, error) {
-	total := 0
-	for _, r := range i.residuals {
-		n, err := r.RedactEntity(ctx, tx, tenant, entityID)
-		if err != nil {
-			return 0, fmt.Errorf("redact erased values in %s: %w", r.Name(), err)
-		}
-		total += n
-	}
-	return total, nil
-}
-
-// redactTenantResiduals is the tenant-wide counterpart.
-func (i *Interactor) redactTenantResiduals(ctx context.Context, tx db.Transactor, tenant valueobjects.TenantID) (int, error) {
-	total := 0
-	for _, r := range i.residuals {
-		n, err := r.RedactTenant(ctx, tx, tenant)
-		if err != nil {
-			return 0, fmt.Errorf("redact erased values in %s: %w", r.Name(), err)
-		}
-		total += n
-	}
-	return total, nil
 }
 
 // PurgeTenant permanently ERASES a tenant's entity DATA: it hard-deletes every
@@ -341,6 +302,45 @@ func (i *Interactor) PurgeTenant(ctx context.Context) (*PurgeReport, error) {
 		return nil, err
 	}
 	return report, nil
+}
+
+// observeCleanup reports a swallowed cleanup failure to the configured
+// observer. Nil-safe: without an observer the failure is still reflected in the
+// PurgeReport (MediaBlobsFailed / UnpurgedBlobKeys), so an erasure never
+// reports a false success.
+func (i *Interactor) observeCleanup(err error) {
+	if i.onCleanupError != nil {
+		i.onCleanupError(err)
+	}
+}
+
+// redactEntityResiduals redacts the erased entity's values wherever they were
+// copied. It runs INSIDE the erasure transaction: a rollback must not leave
+// the values deleted in one place and readable in another, and a redaction
+// failure must fail the erasure rather than be reported as success.
+func (i *Interactor) redactEntityResiduals(ctx context.Context, tx db.Transactor, tenant valueobjects.TenantID, entityID string) (int, error) {
+	total := 0
+	for _, r := range i.residuals {
+		n, err := r.RedactEntity(ctx, tx, tenant, entityID)
+		if err != nil {
+			return 0, fmt.Errorf("redact erased values in %s: %w", r.Name(), err)
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// redactTenantResiduals is the tenant-wide counterpart.
+func (i *Interactor) redactTenantResiduals(ctx context.Context, tx db.Transactor, tenant valueobjects.TenantID) (int, error) {
+	total := 0
+	for _, r := range i.residuals {
+		n, err := r.RedactTenant(ctx, tx, tenant)
+		if err != nil {
+			return 0, fmt.Errorf("redact erased values in %s: %w", r.Name(), err)
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // gcErasedBlobs deletes the backing blobs of purged media values once the
@@ -451,9 +451,10 @@ func (i *Interactor) gcBlobChunk(parent context.Context, chunk []string, report 
 // and retains the blob) or deletes first (and the adoption's probe then sees
 // the bytes gone and rejects). It reports whether the blob was retained.
 func (i *Interactor) gcBlobKey(ctx context.Context, key string) (retained bool, err error) {
-	err = i.transactor.InTransaction(ctx, func(gcTx db.Transactor) error {
+	err = i.transactor.InTransaction(ctx, func(gcTx db.Transactor) (err error) {
 		values := i.values.WithTx(gcTx)
-		if err := values.LockMediaKey(ctx, key); err != nil {
+		err = values.LockMediaKey(ctx, key)
+		if err != nil {
 			return fmt.Errorf("lock media key: %w", err)
 		}
 		refs, err := values.MediaKeyRefCount(ctx, key, valueobjects.AttributeValueID{})

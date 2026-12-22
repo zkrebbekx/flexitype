@@ -144,12 +144,10 @@ func TestPublishClaimsBeforeApplying(t *testing.T) {
 			// is written exactly once and the record matches it.
 			var wg sync.WaitGroup
 			errs := make([]error, 2)
-			wg.Add(2)
-			for i := 0; i < 2; i++ {
-				go func(i int) {
-					defer wg.Done()
+			for i := range 2 {
+				wg.Go(func() {
 					_, errs[i] = svc.Interactors(ctx).ChangeSets().Publish(ctx, cs.ID.String())
-				}(i)
+				})
 			}
 			wg.Wait()
 

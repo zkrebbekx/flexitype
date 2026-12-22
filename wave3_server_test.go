@@ -36,7 +36,7 @@ func TestRecomputeWithoutSearchIndex(t *testing.T) {
 		Convey("When an admin posts to the recompute endpoint", func() {
 			// A nil authenticator runs as the system actor with admin scope,
 			// so this reaches the handler body rather than stopping at auth.
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/computed/recompute", nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/computed/recompute", http.NoBody)
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 
@@ -93,7 +93,7 @@ func TestInheritedRequirednessAgrees(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		Convey("When an entity anchored to Book is set active", func() {
-			raw, _ := json.Marshal("active")
+			raw := mustJSON("active")
 			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: status.ID.String(), EntityID: "b1",
 				TypeDefinitionID: book.ID.String(), Value: raw,

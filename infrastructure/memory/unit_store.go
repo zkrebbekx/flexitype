@@ -1,8 +1,9 @@
 package memory
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/zkrebbekx/flexitype/application/unit"
@@ -48,7 +49,9 @@ func (s *unitStore) List(_ context.Context, tenant valueobjects.TenantID) ([]uni
 			out = append(out, f)
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	slices.SortFunc(out, func(x, y unit.Family) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
 	return out, nil
 }
 

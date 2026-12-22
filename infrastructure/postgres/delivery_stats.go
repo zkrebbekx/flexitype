@@ -29,24 +29,27 @@ func (s *deliveryStats) Snapshot(ctx context.Context) (deliverystats.Depth, erro
 	// here pinned both gauges for the parked row's whole lifetime — burying
 	// the live backlog signal exactly when an incident made it matter. The
 	// parked set gets its own gauge below so parking stays alarmable.
-	if err := s.q.GetContext(ctx, &depth.OutboxPending,
+	err := s.q.GetContext(ctx, &depth.OutboxPending,
 		`SELECT count(*) FROM flexitype_event_outbox
-		  WHERE dispatched_at IS NULL AND parked_at IS NULL`); err != nil {
+		  WHERE dispatched_at IS NULL AND parked_at IS NULL`)
+	if err != nil {
 		return depth, fmt.Errorf("count pending outbox: %w", err)
 	}
 
-	if err := s.q.GetContext(ctx, &depth.OutboxParked,
-		`SELECT count(*) FROM flexitype_event_outbox WHERE parked_at IS NOT NULL`); err != nil {
+	err = s.q.GetContext(ctx, &depth.OutboxParked,
+		`SELECT count(*) FROM flexitype_event_outbox WHERE parked_at IS NOT NULL`)
+	if err != nil {
 		return depth, fmt.Errorf("count parked outbox: %w", err)
 	}
 
 	// The age of the oldest undispatched envelope — the expansion lag the
 	// design document promised and no metric reported.
 	var oldestSeconds sql.NullFloat64
-	if err := s.q.GetContext(ctx, &oldestSeconds,
+	err = s.q.GetContext(ctx, &oldestSeconds,
 		`SELECT EXTRACT(EPOCH FROM (now() - min(recorded_at)))
 		   FROM flexitype_event_outbox
-		  WHERE dispatched_at IS NULL AND parked_at IS NULL`); err != nil {
+		  WHERE dispatched_at IS NULL AND parked_at IS NULL`)
+	if err != nil {
 		return depth, fmt.Errorf("oldest pending envelope: %w", err)
 	}
 	if oldestSeconds.Valid && oldestSeconds.Float64 > 0 {
@@ -57,8 +60,9 @@ func (s *deliveryStats) Snapshot(ctx context.Context) (deliverystats.Depth, erro
 		Status string `db:"status"`
 		N      int64  `db:"n"`
 	}
-	if err := s.q.SelectContext(ctx, &rows,
-		`SELECT status, count(*) AS n FROM flexitype_webhook_delivery GROUP BY status`); err != nil {
+	err = s.q.SelectContext(ctx, &rows,
+		`SELECT status, count(*) AS n FROM flexitype_webhook_delivery GROUP BY status`)
+	if err != nil {
 		return depth, fmt.Errorf("count deliveries: %w", err)
 	}
 	for _, r := range rows {

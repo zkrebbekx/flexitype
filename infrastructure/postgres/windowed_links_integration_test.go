@@ -18,9 +18,8 @@ import (
 	domainrelationship "github.com/zkrebbekx/flexitype/domain/relationship"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
-	"github.com/zkrebbekx/flexitype/pkg/db"
-
 	"github.com/zkrebbekx/flexitype/internal/testdb"
+	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
 // countingQuerier wraps a pool and records every SelectContext query so a test
@@ -29,6 +28,7 @@ import (
 // are promoted from the embedded pool unchanged.
 type countingQuerier struct {
 	*sqlx.DB
+
 	mu      sync.Mutex
 	selects []string
 }

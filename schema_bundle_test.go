@@ -369,7 +369,7 @@ func TestSchemaBundleDependencyRuleIdempotency(t *testing.T) {
 				So(deps.Items, ShouldHaveLength, 2)
 			})
 
-			Convey("And when the same bundle is imported again", func() {
+			Convey("When the same bundle is imported again", func() {
 				again, err := sch.Import(ctx, bundle)
 
 				Convey("Then both rules are skipped and none is created", func() {
@@ -383,7 +383,7 @@ func TestSchemaBundleDependencyRuleIdempotency(t *testing.T) {
 				})
 			})
 
-			Convey("And when one rule re-imports with re-ordered JSON object keys", func() {
+			Convey("When one rule re-imports with re-ordered JSON object keys", func() {
 				reordered := *bundle
 				reordered.Dependencies = []appschema.Dependency{{
 					SourceType: "address", SourceAttribute: "country",

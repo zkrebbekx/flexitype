@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +43,7 @@ func mediaGCSetup(ctx context.Context, svc *flexitype.Service) (typeID, attrID s
 // adoptMediaKey writes a media value by object key, the way an API client
 // adopts an already-uploaded file.
 func adoptMediaKey(ctx context.Context, svc *flexitype.Service, typeID, attrID, entity, key string) error {
-	raw, _ := json.Marshal(map[string]any{
+	raw := mustJSON(map[string]any{
 		"object_key": key, "mime": "text/plain", "size": 1,
 	})
 	_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
@@ -150,7 +149,7 @@ func TestMediaAdoptionGCRacePostgres(t *testing.T) {
 		defer func() { _ = adoptTx.Rollback(ctx) }()
 		exec, ok := adoptTx.(db.QueryExecer)
 		So(ok, ShouldBeTrue)
-		meta, _ := json.Marshal(map[string]any{"object_key": key, "mime": "text/plain", "size": 5})
+		meta := mustJSON(map[string]any{"object_key": key, "mime": "text/plain", "size": 5})
 		// string, not []byte: with binary_parameters=yes (the pooled CI job)
 		// lib/pq sends a []byte as a binary bytea, and Postgres then reads
 		// its first byte as the jsonb version — "unsupported jsonb version

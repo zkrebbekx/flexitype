@@ -3,7 +3,7 @@ package flexitype_test
 import (
 	"context"
 	"encoding/json"
-	"sort"
+	"slices"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -44,11 +44,11 @@ func seedProductCatalog(ctx context.Context, t *testing.T, svc *flexitype.Servic
 		t.Fatalf("create type: %v", err)
 	}
 	mkAttr := func(typeID, name, dt string) string {
-		a, err := it.Attributes().Create(ctx, appattribute.CreateInput{
+		a, aerr := it.Attributes().Create(ctx, appattribute.CreateInput{
 			TypeDefinitionID: typeID, InternalName: name, DisplayName: name, DataType: dt,
 		})
-		if err != nil {
-			t.Fatalf("create attr %s: %v", name, err)
+		if aerr != nil {
+			t.Fatalf("create attr %s: %v", name, aerr)
 		}
 		return a.ID.String()
 	}
@@ -85,27 +85,30 @@ func seedProductCatalog(ctx context.Context, t *testing.T, svc *flexitype.Servic
 	weightID := weightA.ID.String()
 
 	set := func(attrID, entity string, v any) {
-		raw, _ := json.Marshal(v)
-		if _, err := it.Values().Set(ctx, appvalue.SetInput{
+		raw := mustJSON(v)
+		_, err = it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: attrID, EntityID: entity, Value: json.RawMessage(raw),
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("set value: %v", err)
 		}
 	}
 	setScoped := func(attrID, entity, locale, channel string, v any) {
-		raw, _ := json.Marshal(v)
-		if _, err := it.Values().Set(ctx, appvalue.SetInput{
+		raw := mustJSON(v)
+		_, err = it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: attrID, EntityID: entity, Locale: locale, Channel: channel,
 			Value: json.RawMessage(raw),
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("set scoped value: %v", err)
 		}
 	}
 	setQty := func(attrID, entity, magnitude, unit string) {
 		raw := json.RawMessage(`{"magnitude":"` + magnitude + `","unit":"` + unit + `"}`)
-		if _, err := it.Values().Set(ctx, appvalue.SetInput{
+		_, err = it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: attrID, EntityID: entity, Value: raw,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("set quantity value: %v", err)
 		}
 	}
@@ -200,11 +203,11 @@ func seedProductCatalog(ctx context.Context, t *testing.T, svc *flexitype.Servic
 	set(codeID, "c2", "JP")
 
 	link := func(defID, parent, child string) string {
-		l, err := it.Relationships().Link(ctx, apprelationship.LinkInput{
+		l, lerr := it.Relationships().Link(ctx, apprelationship.LinkInput{
 			DefinitionID: defID, ParentEntity: parent, ChildEntity: child,
 		})
-		if err != nil {
-			t.Fatalf("link %s->%s: %v", parent, child, err)
+		if lerr != nil {
+			t.Fatalf("link %s->%s: %v", parent, child, lerr)
 		}
 		return l.ID.String()
 	}
@@ -217,9 +220,10 @@ func seedProductCatalog(ctx context.Context, t *testing.T, svc *flexitype.Servic
 	link(compatibleWith.ID.String(), "e1", "e2")
 
 	// Link attribute value on e1->s1's link only: since = 2020.
-	if _, err := it.Values().Set(ctx, appvalue.SetInput{
+	_, err = it.Values().Set(ctx, appvalue.SetInput{
 		AttributeDefinitionID: sinceID, EntityID: l1, Value: json.RawMessage(`2020`),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("set link attr: %v", err)
 	}
 }
@@ -240,114 +244,116 @@ type parityQuery struct {
 // (fql_corpus_completeness_test.go) reflects over this same slice to prove
 // every FQL construct is represented, so a new construct cannot silently skip
 // parity.
-var parityCorpus = []parityQuery{
-	// comparisons + boolean logic + NULL / three-valued cases
-	{q: `price = 10`},
-	{q: `price > 10`},
-	{q: `price >= 10 and in_stock = true`},
-	{q: `price = 10 or price = 100`},
-	{q: `not (in_stock = true)`},
-	{q: `in_stock = true`},
-	{q: `name = "Alpha"`},
-	{q: `name != "Alpha"`},
-	{q: `price < 50 and not (name = "Gamma")`},
-	{q: `price > 5 and price < 200`},
-	// set membership + range
-	{q: `price in (10, 100)`},
-	{q: `name in ("Alpha", "Delta")`},
-	{q: `range(price, 5, 50)`},
-	// presence (has) over NULL
-	{q: `has(in_stock)`},
-	{q: `not has(in_stock)`},
-	{q: `has(rating)`},
-	// string matching (case-sensitive and insensitive)
-	{q: `contains(name, "lph")`},
-	{q: `icontains(name, "ET")`},
-	// LIKE metacharacters are literal in a contains() needle on both backends.
-	{q: `contains(name, "%")`}, // only e5, not every entity
-	{q: `contains(name, "100% pure")`},
-	{q: `contains(name, "e_g")`}, // only e5's literal underscore
-	{q: `contains(name, "a_c")`}, // matches nothing: _ is not a wildcard
-	{q: `icontains(name, "PURE_GRADE")`},
-	{q: `contains(name, "\\")`}, // a literal backslash
-	{q: `iequals(name, "alpha")`},
-	// scalar length()
-	{q: `length(name) = 5`},
-	{q: `length(name) < 5`},
-	// type scope
-	{q: `type = "product"`},
-	{q: `type isa "product"`},
-	// decimals (numeric comparison, not string)
-	{q: `rating > 4.5`},
-	{q: `rating >= 4.2 and rating <= 4.5`},
-	{q: `rating = 4.5`},
-	// dates
-	{q: `released > "2024-01-01"`},
-	{q: `released <= "2024-03-10"`},
+func parityCorpus() []parityQuery {
+	return []parityQuery{
+		// comparisons + boolean logic + NULL / three-valued cases
+		{q: `price = 10`},
+		{q: `price > 10`},
+		{q: `price >= 10 and in_stock = true`},
+		{q: `price = 10 or price = 100`},
+		{q: `not (in_stock = true)`},
+		{q: `in_stock = true`},
+		{q: `name = "Alpha"`},
+		{q: `name != "Alpha"`},
+		{q: `price < 50 and not (name = "Gamma")`},
+		{q: `price > 5 and price < 200`},
+		// set membership + range
+		{q: `price in (10, 100)`},
+		{q: `name in ("Alpha", "Delta")`},
+		{q: `range(price, 5, 50)`},
+		// presence (has) over NULL
+		{q: `has(in_stock)`},
+		{q: `not has(in_stock)`},
+		{q: `has(rating)`},
+		// string matching (case-sensitive and insensitive)
+		{q: `contains(name, "lph")`},
+		{q: `icontains(name, "ET")`},
+		// LIKE metacharacters are literal in a contains() needle on both backends.
+		{q: `contains(name, "%")`}, // only e5, not every entity
+		{q: `contains(name, "100% pure")`},
+		{q: `contains(name, "e_g")`}, // only e5's literal underscore
+		{q: `contains(name, "a_c")`}, // matches nothing: _ is not a wildcard
+		{q: `icontains(name, "PURE_GRADE")`},
+		{q: `contains(name, "\\")`}, // a literal backslash
+		{q: `iequals(name, "alpha")`},
+		// scalar length()
+		{q: `length(name) = 5`},
+		{q: `length(name) < 5`},
+		// type scope
+		{q: `type = "product"`},
+		{q: `type isa "product"`},
+		// decimals (numeric comparison, not string)
+		{q: `rating > 4.5`},
+		{q: `rating >= 4.2 and rating <= 4.5`},
+		{q: `rating = 4.5`},
+		// dates
+		{q: `released > "2024-01-01"`},
+		{q: `released <= "2024-03-10"`},
 
-	// --- aggregate min/max/count: populated AND empty/NULL sets -------------
-	// min/max over no rows compile to a scalar subquery returning SQL NULL,
-	// so the comparison is UNKNOWN (not FALSE) and e4 stays excluded even
-	// under NOT — the exact three-valued divergence the memory twin mirrors.
-	{q: `min(price) > 50`},
-	{q: `not (min(price) > 50)`}, // e4 (NULL) must NOT flip in under NOT
-	{q: `max(price) < 50`},
-	{q: `max(rating) >= 4.5`},
-	// count() over no rows is 0 (a definite value, not NULL): e4 matches = 0.
-	{q: `count(price) = 0`},
-	{q: `count(price) >= 1`},
+		// --- aggregate min/max/count: populated AND empty/NULL sets -------------
+		// min/max over no rows compile to a scalar subquery returning SQL NULL,
+		// so the comparison is UNKNOWN (not FALSE) and e4 stays excluded even
+		// under NOT — the exact three-valued divergence the memory twin mirrors.
+		{q: `min(price) > 50`},
+		{q: `not (min(price) > 50)`}, // e4 (NULL) must NOT flip in under NOT
+		{q: `max(price) < 50`},
+		{q: `max(rating) >= 4.5`},
+		// count() over no rows is 0 (a definite value, not NULL): e4 matches = 0.
+		{q: `count(price) = 0`},
+		{q: `count(price) >= 1`},
 
-	// --- quantity comparisons across units ---------------------------------
-	// The binder folds every unit-suffixed literal to the family base (g), so
-	// these compare against 1000/2000/500 g regardless of the literal's unit.
-	{q: `weight > 1 kg`},
-	{q: `weight >= 1 kg`},
-	{q: `weight < 2.2 lb`}, // 997.9024 g boundary: only e3 (500 g)
-	{q: `weight > 900 g`},  // e1 (1000) and e2 (2000)
-	{q: `has(weight)`},     // e4 has no weight (quantity NULL)
-	{q: `not has(weight)`},
+		// --- quantity comparisons across units ---------------------------------
+		// The binder folds every unit-suffixed literal to the family base (g), so
+		// these compare against 1000/2000/500 g regardless of the literal's unit.
+		{q: `weight > 1 kg`},
+		{q: `weight >= 1 kg`},
+		{q: `weight < 2.2 lb`}, // 997.9024 g boundary: only e3 (500 g)
+		{q: `weight > 900 g`},  // e1 (1000) and e2 (2000)
+		{q: `has(weight)`},     // e4 has no weight (quantity NULL)
+		{q: `not has(weight)`},
 
-	// --- scoped (locale/channel) conditions --------------------------------
-	// A scoped predicate matches only within the query's locale/channel;
-	// base (zero) scope must see NONE of the localized blurbs.
-	{q: `blurb = "hello"`, scope: valueobjects.Scope{Locale: "en", Channel: "web"}},
-	{q: `blurb = "hallo"`, scope: valueobjects.Scope{Locale: "de", Channel: "web"}},
-	{q: `blurb = "hello"`, scope: valueobjects.Scope{Locale: "de", Channel: "web"}}, // wrong scope: empty
-	{q: `blurb = "world"`, scope: valueobjects.Scope{Locale: "en", Channel: "web"}},
-	{q: `blurb = "printworld"`, scope: valueobjects.Scope{Locale: "en", Channel: "print"}},
-	{q: `has(blurb)`, scope: valueobjects.Scope{Locale: "en", Channel: "web"}},
-	{q: `has(blurb)`}, // base scope: no unscoped blurb exists anywhere
+		// --- scoped (locale/channel) conditions --------------------------------
+		// A scoped predicate matches only within the query's locale/channel;
+		// base (zero) scope must see NONE of the localized blurbs.
+		{q: `blurb = "hello"`, scope: valueobjects.Scope{Locale: "en", Channel: "web"}},
+		{q: `blurb = "hallo"`, scope: valueobjects.Scope{Locale: "de", Channel: "web"}},
+		{q: `blurb = "hello"`, scope: valueobjects.Scope{Locale: "de", Channel: "web"}}, // wrong scope: empty
+		{q: `blurb = "world"`, scope: valueobjects.Scope{Locale: "en", Channel: "web"}},
+		{q: `blurb = "printworld"`, scope: valueobjects.Scope{Locale: "en", Channel: "print"}},
+		{q: `has(blurb)`, scope: valueobjects.Scope{Locale: "en", Channel: "web"}},
+		{q: `has(blurb)`}, // base scope: no unscoped blurb exists anywhere
 
-	// --- relationship traversals (child / linked / nested / parent) --------
-	// compileTraversal (SQL) vs evalTraversal (memory): an EXISTS over live
-	// counterparts. Direction and link-attribute correlation are the most
-	// divergent surface, so they get the widest coverage.
-	{q: `child(supplied_by) { region = "EU" }`},
-	{q: `child(supplied_by) { region = "APAC" }`},
-	{q: `child(supplied_by) { region = "US" }`}, // no such supplier: empty
-	{q: `child(supplied_by) { link.since >= 2020 }`},
-	{q: `child(supplied_by) { link.since > 3000 }`}, // link attr present but too small
-	// nested: product -> supplier -> country
-	{q: `child(supplied_by) { child(based_in) { code = "US" } }`},
-	{q: `child(supplied_by) { child(based_in) { code = "JP" } }`},
-	{q: `child(supplied_by) { child(based_in) { code = "XX" } }`}, // empty
-	// symmetric linked(): matches from either endpoint.
-	{q: `linked(compatible_with) { name = "Beta" }`},  // -> e1
-	{q: `linked(compatible_with) { name = "Alpha" }`}, // -> e2
-	// parent(): from the supplier side back up to the product.
-	{q: `parent(supplied_by) { name = "Alpha" }`, typ: "supplier"},
-	{q: `parent(supplied_by) { name = "Zeta" }`, typ: "supplier"}, // empty
+		// --- relationship traversals (child / linked / nested / parent) --------
+		// compileTraversal (SQL) vs evalTraversal (memory): an EXISTS over live
+		// counterparts. Direction and link-attribute correlation are the most
+		// divergent surface, so they get the widest coverage.
+		{q: `child(supplied_by) { region = "EU" }`},
+		{q: `child(supplied_by) { region = "APAC" }`},
+		{q: `child(supplied_by) { region = "US" }`}, // no such supplier: empty
+		{q: `child(supplied_by) { link.since >= 2020 }`},
+		{q: `child(supplied_by) { link.since > 3000 }`}, // link attr present but too small
+		// nested: product -> supplier -> country
+		{q: `child(supplied_by) { child(based_in) { code = "US" } }`},
+		{q: `child(supplied_by) { child(based_in) { code = "JP" } }`},
+		{q: `child(supplied_by) { child(based_in) { code = "XX" } }`}, // empty
+		// symmetric linked(): matches from either endpoint.
+		{q: `linked(compatible_with) { name = "Beta" }`},  // -> e1
+		{q: `linked(compatible_with) { name = "Alpha" }`}, // -> e2
+		// parent(): from the supplier side back up to the product.
+		{q: `parent(supplied_by) { name = "Alpha" }`, typ: "supplier"},
+		{q: `parent(supplied_by) { name = "Zeta" }`, typ: "supplier"}, // empty
 
-	// --- matches(): full-text search over the entity search document -------
-	// matches() is an admitted approximation: memory requires every query
-	// word to appear as a whole word; Postgres runs to_tsvector('simple')
-	// @@ plainto_tsquery('simple'). For plain, single alphabetic words with
-	// no punctuation the two agree exactly, so the corpus stays on that safe
-	// intersection rather than probing stemming/stopword edges.
-	{q: `matches("Alpha")`},
-	{q: `matches("alpha")`}, // case-insensitive
-	{q: `matches("Delta")`},
-	{q: `matches("Nonexistentword")`}, // empty in both
+		// --- matches(): full-text search over the entity search document -------
+		// matches() is an admitted approximation: memory requires every query
+		// word to appear as a whole word; Postgres runs to_tsvector('simple')
+		// @@ plainto_tsquery('simple'). For plain, single alphabetic words with
+		// no punctuation the two agree exactly, so the corpus stays on that safe
+		// intersection rather than probing stemming/stopword edges.
+		{q: `matches("Alpha")`},
+		{q: `matches("alpha")`}, // case-insensitive
+		{q: `matches("Delta")`},
+		{q: `matches("Nonexistentword")`}, // empty in both
+	}
 }
 
 func runParityQuery(ctx context.Context, t *testing.T, svc *flexitype.Service, pq parityQuery) []string {
@@ -366,7 +372,7 @@ func runParityQuery(ctx context.Context, t *testing.T, svc *flexitype.Service, p
 	for _, r := range out.Items {
 		ids = append(ids, r.EntityID)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
 }
 
@@ -395,7 +401,7 @@ func TestFQLMemoryPostgresParity(t *testing.T) {
 
 		Convey("When each query in the corpus runs against both", func() {
 			Convey("Then the two backends return identical entity sets", func() {
-				for _, pq := range parityCorpus {
+				for _, pq := range parityCorpus() {
 					memIDs := runParityQuery(ctx, t, mem, pq)
 					pgIDs := runParityQuery(ctx, t, pg, pq)
 					// Per-query context in the failure so a divergence names

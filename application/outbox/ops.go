@@ -124,7 +124,7 @@ func (o *Ops) Redrive(ctx context.Context, in RedriveInput) (int, error) {
 		return 0, err
 	}
 	moved := 0
-	err = o.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = o.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		n, err := o.store.Redrive(ctx, tx, filter)
 		if err != nil {
 			return err

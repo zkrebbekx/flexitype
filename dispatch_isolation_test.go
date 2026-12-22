@@ -17,13 +17,18 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/events"
 )
 
+// Errors that this file's tests inject.
+var (
+	errSubscriberExploded = errors.New("subscriber exploded")
+)
+
 func TestDispatchIsolation(t *testing.T) {
 	Convey("Given a post-commit subscriber that always fails", t, func() {
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		var observed error
 		svc := flexitype.NewInMemory(
 			flexitype.WithHandlerFunc("boom", func(context.Context, events.Envelope) error {
-				return errors.New("subscriber exploded")
+				return errSubscriberExploded
 			}),
 			flexitype.WithDispatchObserver(func(_ context.Context, err error) {
 				observed = err

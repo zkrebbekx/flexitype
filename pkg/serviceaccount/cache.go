@@ -57,6 +57,9 @@ func NewCachingAuthenticator(auth Authenticator, ttl time.Duration) Authenticato
 // The middleware calls AuthenticateCtx instead so the request context flows to
 // the backing store.
 func (c *cachingAuthenticator) Authenticate(token string) (Account, error) {
+	// Authenticator has no context in v1; the middleware calls AuthenticateCtx.
+	// Removing this method is a breaking change.
+	// ast-grep-ignore: no-context-background-in-library
 	return c.AuthenticateCtx(context.Background(), token)
 }
 
@@ -87,8 +90,8 @@ func (c *cachingAuthenticator) AuthenticateCtx(ctx context.Context, token string
 	// Opportunistically drop expired entries so the map can't grow
 	// unbounded from rotated tokens.
 	if len(c.cache) > 1024 {
-		for k, e := range c.cache {
-			if !now.Before(e.expires) {
+		for k := range c.cache {
+			if !now.Before(c.cache[k].expires) {
 				c.forget(k)
 			}
 		}

@@ -45,7 +45,7 @@ func leaveInvalidIndex(t *testing.T, pool *sqlx.DB, table, index string) {
 	if err != nil {
 		t.Fatalf("begin blocker: %v", err)
 	}
-	if _, err := blocker.Exec(`INSERT INTO ` + table + ` (a) VALUES (99)`); err != nil {
+	if _, err := blocker.ExecContext(context.Background(), `INSERT INTO `+table+` (a) VALUES (99)`); err != nil {
 		t.Fatalf("blocker insert: %v", err)
 	}
 

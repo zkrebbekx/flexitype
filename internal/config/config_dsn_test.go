@@ -92,8 +92,10 @@ func TestSSLGuardParsesLibpqQuoting(t *testing.T) {
 		}{
 			{"quoted sslmode", "host=db.internal sslmode='disable'", "disable", "db.internal"},
 			{"quoted host", "host='evil.example.com' sslmode=require", "require", "evil.example.com"},
-			{"quoted hostaddr wins", "host=db.internal hostaddr='203.0.113.9' sslmode=require",
-				"require", "203.0.113.9"},
+			{
+				"quoted hostaddr wins", "host=db.internal hostaddr='203.0.113.9' sslmode=require",
+				"require", "203.0.113.9",
+			},
 			{"spaces around =", "host = db.internal sslmode = disable", "disable", "db.internal"},
 			{"quoted value with a space", "host='db one' sslmode=require", "require", "db one"},
 			{"escaped quote inside a value", `host='db\'one' sslmode=require`, "require", "db'one"},

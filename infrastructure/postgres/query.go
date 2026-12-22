@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,9 +13,17 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/attribute"
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/fql"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errUnknownStringMatch   = errors.New("unknown string match")
+	errUnsupportedBoundNode = errors.New("unsupported bound node")
+	errUnsupportedOperator  = errors.New("unsupported operator")
 )
 
 // queryRepository compiles bound FQL trees into one SQL statement: each
@@ -118,10 +127,10 @@ func (r *queryRepository) Search(ctx context.Context, tenant valueobjects.Tenant
 	// no total to reveal it. entity_id never changes, and it is the trailing
 	// column of the summary's primary key, so this ordering is an index scan
 	// too.
-	keysetCols := entitySummaryKeyset
+	keysetCols := entitySummaryKeyset()
 	orderBy := "e.last_updated_at DESC, e.entity_id"
 	if page.Stable {
-		keysetCols = []db.KeysetColumn{{Expr: "entity_id"}}
+		keysetCols = []db.KeysetColumn{{Expr: colEntityID}}
 		orderBy = "e.entity_id"
 	}
 	keyset := ""
@@ -131,7 +140,7 @@ func (r *queryRepository) Search(ctx context.Context, tenant valueobjects.Tenant
 			return nil, 0, verr
 		}
 		if page.Stable {
-			keyset = fmt.Sprintf(` AND e.entity_id > %s`, c.arg(vals[0]))
+			keyset = " AND e.entity_id > " + c.arg(vals[0])
 		} else {
 			keyset = fmt.Sprintf(` AND ((e.last_updated_at < %s::timestamptz) OR (e.last_updated_at = %s::timestamptz AND e.entity_id > %s))`,
 				c.arg(vals[0]), c.arg(vals[0]), c.arg(vals[1]))
@@ -176,19 +185,7 @@ func (r *queryRepository) Search(ctx context.Context, tenant valueobjects.Tenant
 func (r *queryRepository) compile(c *compiler, node query.BoundNode, e entityRef) (string, error) {
 	switch n := node.(type) {
 	case *query.BoundLogical:
-		parts := make([]string, 0, len(n.Exprs))
-		for _, expr := range n.Exprs {
-			part, err := r.compile(c, expr, e)
-			if err != nil {
-				return "", err
-			}
-			parts = append(parts, part)
-		}
-		joiner := " AND "
-		if n.Op == fql.OpOr {
-			joiner = " OR "
-		}
-		return "(" + strings.Join(parts, joiner) + ")", nil
+		return r.compileLogical(c, n, e)
 
 	case *query.BoundNot:
 		inner, err := r.compile(c, n.Expr, e)
@@ -198,15 +195,7 @@ func (r *queryRepository) compile(c *compiler, node query.BoundNode, e entityRef
 		return "NOT " + inner, nil
 
 	case *query.BoundType:
-		ids := make([]string, 0, len(n.TypeIDs))
-		for _, id := range n.TypeIDs {
-			ids = append(ids, id.String())
-		}
-		expr := fmt.Sprintf("%s = ANY(%s)", e.typeID, c.arg(pq.Array(ids)))
-		if n.Negate {
-			expr = "NOT " + expr
-		}
-		return expr, nil
+		return compileType(c, n, e), nil
 
 	case *query.BoundCompare:
 		return r.compileCompare(c, n, e)
@@ -217,106 +206,161 @@ func (r *queryRepository) compile(c *compiler, node query.BoundNode, e entityRef
 		for _, val := range n.Values {
 			args = append(args, valueArg(val))
 		}
-		scope := r.valueScope(c, v, n.Attr, n.Link, e)
+		scope := r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e)
 		return fmt.Sprintf("EXISTS (%s AND %s = %s)",
 			scope, columnExpr(v, n.Attr.DataType), arrayExpr(c.arg(pq.Array(args)), n.Attr.DataType)), nil
 
 	case *query.BoundRange:
 		v := c.alias("v")
-		scope := r.valueScope(c, v, n.Attr, n.Link, e)
+		scope := r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e)
 		return fmt.Sprintf("EXISTS (%s AND %s BETWEEN %s AND %s)",
 			scope, columnExpr(v, n.Attr.DataType), c.arg(valueArg(n.Lo)), c.arg(valueArg(n.Hi))), nil
 
 	case *query.BoundHas:
 		v := c.alias("v")
-		return fmt.Sprintf("EXISTS (%s)", r.valueScope(c, v, n.Attr, n.Link, e)), nil
+		return fmt.Sprintf("EXISTS (%s)", r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e)), nil
 
 	case *query.BoundStringMatch:
-		v := c.alias("v")
-		scope := r.valueScope(c, v, n.Attr, n.Link, e)
-		var pred string
-		switch n.Kind {
-		// LIKE/ILIKE rather than strpos: strpos is opaque to the planner, so a
-		// substring match could only ever be a filter applied per candidate row,
-		// and no index could serve it. The pattern operators can be served by a
-		// pg_trgm GIN index, which migration 000021 restores. The needle is
-		// escaped so a value containing % or _ matches literally.
-		case fql.MatchContains:
-			pred = fmt.Sprintf("%s.value_text LIKE %s ESCAPE '\\'", v, c.arg(containsPattern(n.Value)))
-		case fql.MatchIContains:
-			pred = fmt.Sprintf("%s.value_text ILIKE %s ESCAPE '\\'", v, c.arg(containsPattern(n.Value)))
-		case fql.MatchIEquals:
-			pred = fmt.Sprintf("lower(%s.value_text) = lower(%s)", v, c.arg(n.Value))
-		default:
-			return "", fmt.Errorf("unknown string match %q", n.Kind)
-		}
-		return fmt.Sprintf("EXISTS (%s AND %s)", scope, pred), nil
+		return r.compileStringMatch(c, n, e)
 
 	case *query.BoundMatches:
-		s := c.alias("s")
-		// A principal that reads everything searches the entity-level
-		// vector: one row, one GIN probe. A RESTRICTED one searches the
-		// per-attribute vectors, limited to the names it may read — the
-		// entity-level vector is a flattening with no attribute identity, so
-		// searching it would recover restricted content word by word.
-		//
-		// The empty attribute name holds the entity id, which no policy
-		// hides, so finding an entity by id keeps working for everyone.
-		if n.Attrs != nil {
-			names := append([]string{""}, n.Attrs...)
-			// EVERY term must appear in SOME readable attribute — not all of
-			// them in ONE.
-			//
-			// Each per-attribute vector holds one attribute's lexemes, and
-			// plainto_tsquery ANDs the words, so probing the vectors
-			// individually asked for every word in a single attribute:
-			// matches("alice smith") returned nothing when first_name held
-			// "alice" and last_name held "smith". The in-memory twin joins the
-			// readable values into one document and matched it, so the two
-			// backends answered differently and only Postgres was wrong.
-			//
-			// Written as "no term is missing" so the inner probe stays a
-			// single-lexeme @@ and can still use the GIN index, which
-			// aggregating the vectors first would have given up.
-			//
-			// The query is tokenised by Postgres with the same configuration
-			// the vectors were built with, rather than split in Go, so the two
-			// cannot drift apart.
-			// Each c.arg emits its own placeholder, so the query text is
-			// bound twice rather than reusing one.
-			guard := c.arg(n.Query)
-			terms := c.arg(n.Query)
-			nameArg := c.arg(pq.Array(names))
-			return fmt.Sprintf(`(to_tsvector('simple', %s) != ''::tsvector AND NOT EXISTS (
-		 SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', %s))) AS term
-		  WHERE NOT EXISTS (
-		    SELECT 1 FROM flexitype_entity_search_attr %s
-		     WHERE %s.tenant_id = %s AND %s.entity_id = %s
-		       AND %s.attribute_name = ANY(%s)
-		       AND %s.text_vector @@ plainto_tsquery('simple', term))))`,
-				guard, terms, s, s, e.tenant, s, e.entity, s, nameArg, s), nil
-		}
-		return fmt.Sprintf(`EXISTS (SELECT 1 FROM flexitype_entity_search %s
-		 WHERE %s.tenant_id = %s AND %s.entity_id = %s
-		   AND %s.text_vector @@ plainto_tsquery('simple', %s))`,
-			s, s, e.tenant, s, e.entity, s, c.arg(n.Query)), nil
+		return compileMatches(c, n, e), nil
 
 	case *query.BoundTraversal:
 		return r.compileTraversal(c, n, e)
 
 	default:
-		return "", fmt.Errorf("unsupported bound node %T", node)
+		return "", xerr.New(errUnsupportedBoundNode, "unsupported bound node %T", node)
 	}
 }
 
-// likeEscaper escapes the three characters LIKE treats specially, so a needle
-// containing them matches literally. The backslash must be replaced first, or
-// the escapes introduced for % and _ would themselves be escaped.
-var likeEscaper = strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
+// compileLogical compiles an AND or OR of its operands.
+func (r *queryRepository) compileLogical(c *compiler, n *query.BoundLogical, e entityRef) (string, error) {
+	parts := make([]string, 0, len(n.Exprs))
+	for _, expr := range n.Exprs {
+		part, err := r.compile(c, expr, e)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, part)
+	}
+	joiner := " AND "
+	if n.Op == fql.OpOr {
+		joiner = " OR "
+	}
+	return "(" + strings.Join(parts, joiner) + ")", nil
+}
 
-// containsPattern wraps an escaped needle in wildcards for a substring match.
+// compileType compiles a type-membership test.
+func compileType(c *compiler, n *query.BoundType, e entityRef) string {
+	ids := make([]string, 0, len(n.TypeIDs))
+	for _, id := range n.TypeIDs {
+		ids = append(ids, id.String())
+	}
+	expr := fmt.Sprintf("%s = ANY(%s)", e.typeID, c.arg(pq.Array(ids)))
+	if n.Negate {
+		expr = "NOT " + expr
+	}
+	return expr
+}
+
+// compileStringMatch compiles a substring or case-insensitive match.
+func (r *queryRepository) compileStringMatch(c *compiler, n *query.BoundStringMatch, e entityRef) (string, error) {
+	v := c.alias("v")
+	scope := r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e)
+	var pred string
+	switch n.Kind {
+	// LIKE/ILIKE rather than strpos: strpos is opaque to the planner, so a
+	// substring match could only ever be a filter applied per candidate row,
+	// and no index could serve it. The pattern operators can be served by a
+	// pg_trgm GIN index, which migration 000021 restores. The needle is
+	// escaped so a value containing % or _ matches literally.
+	case fql.MatchContains:
+		pred = fmt.Sprintf("%s.value_text LIKE %s ESCAPE '\\'", v, c.arg(containsPattern(n.Value)))
+	case fql.MatchIContains:
+		pred = fmt.Sprintf("%s.value_text ILIKE %s ESCAPE '\\'", v, c.arg(containsPattern(n.Value)))
+	case fql.MatchIEquals:
+		pred = fmt.Sprintf("lower(%s.value_text) = lower(%s)", v, c.arg(n.Value))
+	default:
+		return "", xerr.New(errUnknownStringMatch, "unknown string match %q", n.Kind)
+	}
+	return fmt.Sprintf("EXISTS (%s AND %s)", scope, pred), nil
+}
+
+// compileMatches compiles a full-text search.
+func compileMatches(c *compiler, n *query.BoundMatches, e entityRef) string {
+	s := c.alias("s")
+	// A principal that reads everything searches the entity-level
+	// vector: one row, one GIN probe. A RESTRICTED one searches the
+	// per-attribute vectors, limited to the names it may read — the
+	// entity-level vector is a flattening with no attribute identity, so
+	// searching it would recover restricted content word by word.
+	//
+	// The empty attribute name holds the entity id, which no policy
+	// hides, so finding an entity by id keeps working for everyone.
+	if n.Attrs != nil {
+		names := append([]string{""}, n.Attrs...)
+		// EVERY term must appear in SOME readable attribute — not all of
+		// them in ONE.
+		//
+		// Each per-attribute vector holds one attribute's lexemes, and
+		// plainto_tsquery ANDs the words, so probing the vectors
+		// individually asked for every word in a single attribute:
+		// matches("alice smith") returned nothing when first_name held
+		// "alice" and last_name held "smith". The in-memory twin joins the
+		// readable values into one document and matched it, so the two
+		// backends answered differently and only Postgres was wrong.
+		//
+		// Written as "no term is missing" so the inner probe stays a
+		// single-lexeme @@ and can still use the GIN index, which
+		// aggregating the vectors first would have given up.
+		//
+		// The query is tokenised by Postgres with the same configuration
+		// the vectors were built with, rather than split in Go, so the two
+		// cannot drift apart.
+		// Each c.arg emits its own placeholder, so the query text is
+		// bound twice rather than reusing one.
+		guard := c.arg(n.Query)
+		terms := c.arg(n.Query)
+		nameArg := c.arg(pq.Array(names))
+		return fmt.Sprintf(`(to_tsvector('simple', %s) != ''::tsvector AND NOT EXISTS (
+	 SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', %s))) AS term
+	  WHERE NOT EXISTS (
+	    SELECT 1 FROM flexitype_entity_search_attr %s
+	     WHERE %s.tenant_id = %s AND %s.entity_id = %s
+	       AND %s.attribute_name = ANY(%s)
+	       AND %s.text_vector @@ plainto_tsquery('simple', term))))`,
+			guard, terms, s, s, e.tenant, s, e.entity, s, nameArg, s)
+	}
+	return fmt.Sprintf(`EXISTS (SELECT 1 FROM flexitype_entity_search %s
+	 WHERE %s.tenant_id = %s AND %s.entity_id = %s
+	   AND %s.text_vector @@ plainto_tsquery('simple', %s))`,
+		s, s, e.tenant, s, e.entity, s, c.arg(n.Query))
+}
+
+// containsPattern wraps a needle in wildcards for a substring match. It
+// escapes the three characters LIKE treats specially (\, % and _), so a
+// needle containing them matches literally. Each input byte is escaped once,
+// so an escape that it adds is never escaped again.
 func containsPattern(needle string) string {
-	return "%" + likeEscaper.Replace(needle) + "%"
+	var b strings.Builder
+	b.Grow(len(needle) + 2)
+	b.WriteByte('%')
+	for i := range len(needle) {
+		if c := needle[i]; c == '\\' || c == '%' || c == '_' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(needle[i])
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
+// valueTarget is the attribute that a query node reads, and whether the node
+// reads it on the linked entity instead of the current one.
+type valueTarget struct {
+	attr attribute.Snapshot
+	link bool
 }
 
 // valueScope renders the correlated FROM/WHERE prefix selecting the
@@ -331,16 +375,17 @@ func containsPattern(needle string) string {
 // unscoped value.
 // Link attributes ignore scope entirely — that keeps the pre-existing
 // behavior, stated here as a deliberate choice.
-func (r *queryRepository) valueScope(c *compiler, alias string, attr attribute.Snapshot, link bool, e entityRef) string {
+func (r *queryRepository) valueScope(c *compiler, alias string, t valueTarget, e entityRef) string {
+	attr := t.attr
 	entity := e.entity
-	if link {
+	if t.link {
 		entity = e.link
 	}
 	base := fmt.Sprintf(`SELECT 1 FROM flexitype_attribute_value %s
 	 WHERE %s.tenant_id = %s AND %s.entity_id = %s
 	   AND %s.attribute_definition_id = %s AND %s.archived_at IS NULL`,
 		alias, alias, e.tenant, alias, entity, alias, c.arg(attr.ID.String()), alias)
-	if !link {
+	if !t.link {
 		if attr.Localizable {
 			base += fmt.Sprintf(" AND %s.locale = %s", alias, c.arg(c.scope.Locale))
 		}
@@ -373,16 +418,30 @@ func arrayExpr(placeholder string, dt valueobjects.DataType) string {
 	return "ANY(" + placeholder + ")"
 }
 
-var sqlOps = map[fql.CompareOp]string{
-	fql.CmpEq: "=", fql.CmpNeq: "<>",
-	fql.CmpGt: ">", fql.CmpGte: ">=",
-	fql.CmpLt: "<", fql.CmpLte: "<=",
+// sqlOp returns the SQL operator for an ordering or equality comparison.
+func sqlOp(op fql.CompareOp) (string, bool) {
+	switch op {
+	case fql.CmpEq:
+		return "=", true
+	case fql.CmpNeq:
+		return "<>", true
+	case fql.CmpGt:
+		return ">", true
+	case fql.CmpGte:
+		return ">=", true
+	case fql.CmpLt:
+		return "<", true
+	case fql.CmpLte:
+		return "<=", true
+	case fql.CmpIsa:
+	}
+	return "", false
 }
 
 func (r *queryRepository) compileCompare(c *compiler, n *query.BoundCompare, e entityRef) (string, error) {
-	op, ok := sqlOps[n.Op]
+	op, ok := sqlOp(n.Op)
 	if !ok {
-		return "", fmt.Errorf("unsupported operator %q", n.Op)
+		return "", xerr.New(errUnsupportedOperator, "unsupported operator %q", n.Op)
 	}
 	v := c.alias("v")
 	col := columnExpr(v, n.Attr.DataType)
@@ -392,23 +451,23 @@ func (r *queryRepository) compileCompare(c *compiler, n *query.BoundCompare, e e
 		// NULL (no values) never satisfies the comparison — absent
 		// attributes don't match, mirroring the EXISTS semantics.
 		return fmt.Sprintf("(%s) %s %s",
-			strings.Replace(r.valueScope(c, v, n.Attr, n.Link, e),
+			strings.Replace(r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e),
 				"SELECT 1", fmt.Sprintf("SELECT %s(%s)", n.Func, col), 1),
 			op, c.arg(valueArg(n.Value))), nil
 
 	case fql.FuncCount:
 		return fmt.Sprintf("(%s) %s %s",
-			strings.Replace(r.valueScope(c, v, n.Attr, n.Link, e),
+			strings.Replace(r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e),
 				"SELECT 1", "SELECT count(*)", 1),
 			op, c.arg(n.Value.Int())), nil
 
 	case fql.FuncLength:
 		return fmt.Sprintf("EXISTS (%s AND char_length(%s.value_text) %s %s)",
-			r.valueScope(c, v, n.Attr, n.Link, e), v, op, c.arg(n.Value.Int())), nil
+			r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e), v, op, c.arg(n.Value.Int())), nil
 
 	default:
 		return fmt.Sprintf("EXISTS (%s AND %s %s %s)",
-			r.valueScope(c, v, n.Attr, n.Link, e), col, op, c.arg(valueArg(n.Value))), nil
+			r.valueScope(c, v, valueTarget{n.Attr, n.Link}, e), col, op, c.arg(valueArg(n.Value))), nil
 	}
 }
 

@@ -10,7 +10,9 @@
 package memory
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +84,47 @@ func NewStore() *Store {
 	}
 }
 
+// schemaVersionReader serves the persisted per-tenant schema version so the
+// GraphQL engine's cross-replica cache check works identically over the memory
+// backend (issue #192).
+type schemaVersionReader struct{ s *Store }
+
+func (r *schemaVersionReader) SchemaVersion(ctx context.Context) (uint64, error) {
+	tenant := uow.TenantFromContext(ctx)
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	return r.s.schemaVersions[tenant.String()], nil
+}
+
+// Repositories returns the full repository set over this store, including
+// the in-process FQL executor.
+func (s *Store) Repositories() application.Repositories {
+	// One value repository serves both the aggregate write port (Values) and
+	// the read-model port (ValueReader): the same struct implements both.
+	values := &valueRepo{s: s}
+	return application.Repositories{
+		TypeDefinitions:         &typeDefRepo{s: s},
+		Attributes:              &attrRepo{s: s},
+		Values:                  values,
+		ValueReader:             values,
+		Dependencies:            &depRepo{s: s},
+		RelationshipDefinitions: &relDefRepo{s: s},
+		Relationships:           &relRepo{s: s},
+		Query:                   &queryRepo{s},
+		SchemaVersions:          &schemaVersionReader{s},
+	}
+}
+
+// ActivityLog returns the in-memory audit log.
+func (s *Store) ActivityLog() activity.Log { return &activityLog{s} }
+
+// Transactor returns a transactor honouring the pre/post/rollback hook
+// contract. On rollback it replays the transaction's undo journal — restoring
+// exactly the keys that transaction wrote — so a unit of work that writes then
+// fails leaves no partial data (matching PostgreSQL's atomicity) WITHOUT
+// disturbing the writes any other in-flight transaction has committed.
+func (s *Store) Transactor() db.Transactor { return &transactor{store: s} }
+
 // tryLockMediaKey claims one media-key lock when it is free.
 func (s *Store) tryLockMediaKey(key string) bool {
 	s.mediaKeyMu.Lock()
@@ -130,47 +173,6 @@ func (s *Store) bumpSchemaVersion(tenant string) {
 	s.schemaVersions[tenant]++
 }
 
-// schemaVersionReader serves the persisted per-tenant schema version so the
-// GraphQL engine's cross-replica cache check works identically over the memory
-// backend (issue #192).
-type schemaVersionReader struct{ s *Store }
-
-func (r *schemaVersionReader) SchemaVersion(ctx context.Context) (uint64, error) {
-	tenant := uow.TenantFromContext(ctx)
-	r.s.mu.RLock()
-	defer r.s.mu.RUnlock()
-	return r.s.schemaVersions[tenant.String()], nil
-}
-
-// Repositories returns the full repository set over this store, including
-// the in-process FQL executor.
-func (s *Store) Repositories() application.Repositories {
-	// One value repository serves both the aggregate write port (Values) and
-	// the read-model port (ValueReader): the same struct implements both.
-	values := &valueRepo{s: s}
-	return application.Repositories{
-		TypeDefinitions:         &typeDefRepo{s: s},
-		Attributes:              &attrRepo{s: s},
-		Values:                  values,
-		ValueReader:             values,
-		Dependencies:            &depRepo{s: s},
-		RelationshipDefinitions: &relDefRepo{s: s},
-		Relationships:           &relRepo{s: s},
-		Query:                   &queryRepo{s},
-		SchemaVersions:          &schemaVersionReader{s},
-	}
-}
-
-// ActivityLog returns the in-memory audit log.
-func (s *Store) ActivityLog() activity.Log { return &activityLog{s} }
-
-// Transactor returns a transactor honouring the pre/post/rollback hook
-// contract. On rollback it replays the transaction's undo journal — restoring
-// exactly the keys that transaction wrote — so a unit of work that writes then
-// fails leaves no partial data (matching PostgreSQL's atomicity) WITHOUT
-// disturbing the writes any other in-flight transaction has committed.
-func (s *Store) Transactor() db.Transactor { return &transactor{store: s} }
-
 // The collection tags below name the map a journalled key belongs to, so the
 // same id in two different collections gets two independent undo entries.
 const (
@@ -213,12 +215,7 @@ type undoJournal struct {
 // holdsMediaKey reports whether this transaction already locked key, making
 // LockMediaKey re-entrant inside one transaction (as pg_advisory_xact_lock is).
 func (j *undoJournal) holdsMediaKey(key string) bool {
-	for _, held := range j.heldMediaKeys {
-		if held == key {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(j.heldMediaKeys, key)
 }
 
 func newUndoJournal() *undoJournal {
@@ -271,8 +268,8 @@ func captureActivities(j *undoJournal, s *Store) {
 func (s *Store) rollback(j *undoJournal) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := len(j.undos) - 1; i >= 0; i-- {
-		j.undos[i]()
+	for _, v := range slices.Backward(j.undos) {
+		v()
 	}
 }
 
@@ -290,8 +287,8 @@ func (s *Store) rollback(j *undoJournal) {
 // page from the top when the cursor decoded to the wrong number of values,
 // while PostgreSQL failed on the cast, so the parity suites saw two different
 // answers for one bad cursor.
-func paginate[T any](items []T, page db.Page, cols []db.KeysetColumn, keyOf func(T) []string) ([]T, int, error) {
-	total := len(items)
+func paginate[T any](items []T, page db.Page, cols []db.KeysetColumn, keyOf func(T) []string) (pageItems []T, total int, err error) {
+	total = len(items)
 	start := 0
 	if page.Cursor != "" {
 		cur, err := db.ValidateKeyset(cols, page.Cursor)
@@ -340,24 +337,30 @@ func keyAfter(a, b []string, desc []bool) bool {
 // value types. The Expr names are documentation only — this backend compares
 // the decoded values in Go — but the Cast fields drive db.ValidateKeyset and
 // must stay equal to the SQL casts.
-var (
-	// idKeyset is the single-column ascending keyset of every id-ordered list.
-	idKeyset = []db.KeysetColumn{{Expr: "id"}}
-	// entityKeyset orders entity lists newest-first, with the entity id as the
-	// ascending tiebreaker.
-	entityKeyset = []db.KeysetColumn{
+
+// idKeyset is the single-column ascending keyset of every id-ordered list.
+func idKeyset() []db.KeysetColumn { return []db.KeysetColumn{{Expr: "id"}} }
+
+// entityKeyset orders entity lists newest-first, with the entity id as the
+// ascending tiebreaker.
+func entityKeyset() []db.KeysetColumn {
+	return []db.KeysetColumn{
 		{Expr: "last_updated_at", Desc: true, Cast: "::timestamptz"},
 		{Expr: "entity_id"},
 	}
-	// entityIDKeyset orders a stable full sweep on the immutable entity id.
-	entityIDKeyset = []db.KeysetColumn{{Expr: "entity_id"}}
-	// activityKeyset orders the activity log newest-first, with the id as the
-	// descending tiebreaker.
-	activityKeyset = []db.KeysetColumn{
+}
+
+// entityIDKeyset orders a stable full sweep on the immutable entity id.
+func entityIDKeyset() []db.KeysetColumn { return []db.KeysetColumn{{Expr: "entity_id"}} }
+
+// activityKeyset orders the activity log newest-first, with the id as the
+// descending tiebreaker.
+func activityKeyset() []db.KeysetColumn {
+	return []db.KeysetColumn{
 		{Expr: "occurred_at", Desc: true, Cast: "::timestamptz"},
 		{Expr: "id", Desc: true},
 	}
-)
+}
 
 // idKey is the keyset key for an id-ordered (ascending) list.
 func idKey(id string) []string { return []string{id} }
@@ -376,7 +379,9 @@ func entryKey(e activity.Entry) []string {
 
 // sortByID orders snapshots by an id-extracting function for stable pages.
 func sortByID[T any](items []T, id func(T) string) {
-	sort.Slice(items, func(i, j int) bool { return id(items[i]) < id(items[j]) })
+	slices.SortFunc(items, func(a, b T) int {
+		return cmp.Compare(id(a), id(b))
+	})
 }
 
 // matchNames reports whether name is in the filter list (empty = all).
@@ -384,12 +389,7 @@ func matchNames(names []string, name string) bool {
 	if len(names) == 0 {
 		return true
 	}
-	for _, n := range names {
-		if n == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(names, name)
 }
 
 // containsFold is a case-insensitive substring test.

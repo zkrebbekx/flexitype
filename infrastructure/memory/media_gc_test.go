@@ -2,7 +2,6 @@ package memory_test
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -56,7 +55,7 @@ func TestMediaArchivedKeyAdoption(t *testing.T) {
 		So(openErr, ShouldNotBeNil)
 
 		Convey("When another entity adopts the archived-only key", func() {
-			raw, _ := json.Marshal(map[string]any{
+			raw := mustJSON(map[string]any{
 				"object_key": key, "mime": "text/plain", "size": 1,
 			})
 			_, adoptErr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{

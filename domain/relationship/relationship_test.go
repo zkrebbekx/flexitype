@@ -250,7 +250,7 @@ func TestSymmetricRelationships(t *testing.T) {
 				So(def.ParentVersionPolicy(), ShouldEqual, PolicyLatest)
 			})
 
-			Convey("And links canonicalize the unordered pair", func() {
+			Convey("Then links canonicalize the unordered pair", func() {
 				rel, _, err := Link(LinkInput{Definition: def, ParentEntity: "zz-9", ChildEntity: "aa-1"}, now)
 				So(err, ShouldBeNil)
 				So(rel.ParentEntityID().String(), ShouldEqual, "aa-1")

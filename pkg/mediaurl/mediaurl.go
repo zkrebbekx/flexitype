@@ -35,9 +35,20 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errFlexitype = errors.New("flexitype")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errFlexitypeMediaTokenNeedsTenant = errors.New("flexitype: a media token needs a tenant and an object key")
 )
 
 // TokenVersion prefixes every token, so the format can change without a
@@ -79,7 +90,7 @@ type Signer struct {
 // webhook signing key: a leak of one would otherwise forge the other.
 func NewSigner(secret string) (*Signer, error) {
 	if len(secret) < MinSecretLength {
-		return nil, fmt.Errorf(
+		return nil, xerr.New(errFlexitype,
 			"flexitype: the media URL signing key must be at least %d characters", MinSecretLength)
 	}
 	return &Signer{secret: []byte(secret)}, nil
@@ -103,7 +114,7 @@ type Claims struct {
 // it has no way to act on.
 func (s *Signer) Sign(tenant, objectKey string, ttl time.Duration, now time.Time) (string, time.Time, error) {
 	if tenant == "" || objectKey == "" {
-		return "", time.Time{}, fmt.Errorf("flexitype: a media token needs a tenant and an object key")
+		return "", time.Time{}, errFlexitypeMediaTokenNeedsTenant
 	}
 	if ttl <= 0 {
 		ttl = DefaultTTL
@@ -114,7 +125,7 @@ func (s *Signer) Sign(tenant, objectKey string, ttl time.Duration, now time.Time
 	expires := now.Add(ttl).UTC().Truncate(time.Second)
 
 	payload := encodePayload(tenant, objectKey, expires)
-	return payload + "." + s.sign(payload), expires, nil
+	return payload + "." + s.signature(payload), expires, nil
 }
 
 // Verify checks a token and returns what it asserts.
@@ -127,7 +138,7 @@ func (s *Signer) Verify(token string, now time.Time) (Claims, error) {
 	if !ok || payload == "" || signature == "" {
 		return Claims{}, ErrMalformed
 	}
-	expected := s.sign(payload)
+	expected := s.signature(payload)
 	if !hmac.Equal([]byte(expected), []byte(signature)) {
 		return Claims{}, ErrSignature
 	}
@@ -141,9 +152,9 @@ func (s *Signer) Verify(token string, now time.Time) (Claims, error) {
 	return claims, nil
 }
 
-func (s *Signer) sign(payload string) string {
+func (s *Signer) signature(payload string) string {
 	mac := hmac.New(sha256.New, s.secret)
-	mac.Write([]byte(payload))
+	_, _ = mac.Write([]byte(payload))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 

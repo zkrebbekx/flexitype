@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -16,6 +17,11 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errDependencyRepositoryGetForUpdateRequiresTransaction = errors.New("dependency repository: GetForUpdate requires a transaction")
 )
 
 const dependencyColumns = `id, tenant_id, source_attribute_id, target_attribute_id, conditions,
@@ -74,16 +80,19 @@ type dependencyListFilter struct {
 	Cursor          string `json:"cursor,omitempty"`
 }
 
-func (f dependencyListFilter) key() string {
-	b, _ := json.Marshal(f)
-	return string(b)
+func (f dependencyListFilter) key() (string, error) {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return "", fmt.Errorf("encode list filter: %w", err)
+	}
+	return string(b), nil
 }
 
-func (f dependencyListFilter) where() ([]string, []any) {
-	where := []string{"tenant_id = ?"}
+func (f dependencyListFilter) where() (clauses []string, clauseArgs []any) {
+	where := []string{tenantFilter}
 	args := []any{f.Tenant}
 	if !f.IncludeArchived {
-		where = append(where, "archived_at IS NULL")
+		where = append(where, notArchived)
 	}
 	if f.SourceID != "" {
 		where = append(where, "source_attribute_id = ?")
@@ -96,16 +105,16 @@ func (f dependencyListFilter) where() ([]string, []any) {
 	return where, args
 }
 
-func (f dependencyListFilter) arm(key string) (string, []any, error) {
+func (f dependencyListFilter) arm(key string) (query string, queryArgs []any, err error) {
 	where, filterArgs := f.where()
 	args := append([]any{key}, filterArgs...)
-	where, args, err := keysetWhere(where, args, idKeyset, f.Cursor)
+	where, args, err = keysetWhere(where, args, idKeyset(), f.Cursor)
 	if err != nil {
 		return "", nil, err
 	}
 	args = append(args, f.Limit+1)
 
-	query := `(SELECT ?::text AS loader_key, ` + dependencyColumns + `
+	query = `(SELECT ?::text AS loader_key, ` + dependencyColumns + `
 	 FROM flexitype_attribute_value_dependency
 	 WHERE ` + strings.Join(where, " AND ") + `
 	 ORDER BY id
@@ -113,7 +122,7 @@ func (f dependencyListFilter) arm(key string) (string, []any, error) {
 	return query, args, nil
 }
 
-func (f dependencyListFilter) countQuery() (string, []any) {
+func (f dependencyListFilter) countQuery() (query string, queryArgs []any) {
 	where, args := f.where()
 	return `SELECT count(*) FROM flexitype_attribute_value_dependency WHERE ` + strings.Join(where, " AND "), args
 }
@@ -143,92 +152,9 @@ func (r *dependencyRepository) WithTx(tx db.Tx) domaindependency.Repository {
 	return &dependencyRepository{q: txExecer(tx), inTx: true}
 }
 
-func (r *dependencyRepository) batchByID(ctx context.Context, ids []string) (map[string]domaindependency.Snapshot, error) {
-	var rows []dependencyRow
-	query := bind(`SELECT ` + dependencyColumns + ` FROM flexitype_attribute_value_dependency WHERE id = ANY(?)`)
-	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
-		return nil, fmt.Errorf("batch dependencies by id: %w", err)
-	}
-	out := make(map[string]domaindependency.Snapshot, len(rows))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		out[row.ID.String()] = snap
-	}
-	return out, nil
-}
-
-// batchByColumn builds a batch loader keyed on one attribute column
-// (source or target) — both sides share the same query shape.
-func (r *dependencyRepository) batchByColumn(column string) mapBatchFunc[string, []domaindependency.Snapshot] {
-	return func(ctx context.Context, ids []string) (map[string][]domaindependency.Snapshot, error) {
-		query := bind(`SELECT ` + dependencyColumns + ` FROM flexitype_attribute_value_dependency
-		 WHERE ` + column + ` = ANY(?) AND archived_at IS NULL
-		 ORDER BY id`)
-		var rows []dependencyRow
-		if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
-			return nil, fmt.Errorf("batch dependencies by %s: %w", column, err)
-		}
-
-		out := make(map[string][]domaindependency.Snapshot, len(ids))
-		for _, row := range rows {
-			snap, err := row.snapshot()
-			if err != nil {
-				return nil, err
-			}
-			key := row.TargetAttributeID.String()
-			if column == "source_attribute_id" {
-				key = row.SourceAttributeID.String()
-			}
-			out[key] = append(out[key], snap)
-		}
-		return out, nil
-	}
-}
-
-// batchList runs every unique filter key as one UNION ALL statement.
-func (r *dependencyRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domaindependency.Snapshot], error) {
-	arms := make([]string, 0, len(keys))
-	var args []any
-	for _, key := range keys {
-		var f dependencyListFilter
-		if err := json.Unmarshal([]byte(key), &f); err != nil {
-			return nil, fmt.Errorf("decode list key: %w", err)
-		}
-		arm, armArgs, err := f.arm(key)
-		if err != nil {
-			return nil, err
-		}
-		arms = append(arms, arm)
-		args = append(args, armArgs...)
-	}
-
-	var rows []struct {
-		LoaderKey string `db:"loader_key"`
-		dependencyRow
-	}
-	if err := r.q.SelectContext(ctx, &rows, bind(strings.Join(arms, "\nUNION ALL\n")), args...); err != nil {
-		return nil, fmt.Errorf("batch list dependencies: %w", err)
-	}
-
-	out := make(map[string]pagedResult[domaindependency.Snapshot], len(keys))
-	for _, row := range rows {
-		snap, err := row.snapshot()
-		if err != nil {
-			return nil, err
-		}
-		pr := out[row.LoaderKey]
-		pr.Items = append(pr.Items, snap)
-		out[row.LoaderKey] = pr
-	}
-	return out, nil
-}
-
 func (r *dependencyRepository) Get(ctx context.Context, id valueobjects.DependencyID) (*domaindependency.Dependency, error) {
 	if r.inTx {
-		return r.getDirect(ctx, id, false)
+		return r.getDirect(ctx, id, noLock)
 	}
 	snap, err := load(ctx, r.byID, id.String())
 	if err != nil {
@@ -242,28 +168,9 @@ func (r *dependencyRepository) Get(ctx context.Context, id valueobjects.Dependen
 
 func (r *dependencyRepository) GetForUpdate(ctx context.Context, id valueobjects.DependencyID) (*domaindependency.Dependency, error) {
 	if !r.inTx {
-		return nil, fmt.Errorf("dependency repository: GetForUpdate requires a transaction")
+		return nil, errDependencyRepositoryGetForUpdateRequiresTransaction
 	}
-	return r.getDirect(ctx, id, true)
-}
-
-func (r *dependencyRepository) getDirect(ctx context.Context, id valueobjects.DependencyID, forUpdate bool) (*domaindependency.Dependency, error) {
-	query := `SELECT ` + dependencyColumns + ` FROM flexitype_attribute_value_dependency WHERE id = ?`
-	if forUpdate {
-		query += " FOR UPDATE"
-	}
-	var row dependencyRow
-	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
-		if isNoRows(err) {
-			return nil, domainerrors.NewNotFound(domaindependency.AggregateType, id.String())
-		}
-		return nil, fmt.Errorf("get dependency: %w", err)
-	}
-	snap, err := row.snapshot()
-	if err != nil {
-		return nil, err
-	}
-	return domaindependency.Rehydrate(snap), nil
+	return r.getDirect(ctx, id, lockForUpdate)
 }
 
 func (r *dependencyRepository) ListByTarget(ctx context.Context, targetID valueobjects.AttributeDefinitionID) ([]*domaindependency.Dependency, error) {
@@ -287,7 +194,8 @@ func (r *dependencyRepository) ListEnforcedOnWrite(ctx context.Context, tenant v
 		return nil, fmt.Errorf("list enforced dependencies: %w", err)
 	}
 	out := make([]*domaindependency.Dependency, 0, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		snap, err := row.snapshot()
 		if err != nil {
 			return nil, err
@@ -301,68 +209,26 @@ func (r *dependencyRepository) ListBySource(ctx context.Context, sourceID valueo
 	return r.listByColumn(ctx, r.bySource, "source_attribute_id", sourceID.String())
 }
 
-func (r *dependencyRepository) listByColumn(ctx context.Context, loader *dataloader.Loader[string, []domaindependency.Snapshot], column, id string) ([]*domaindependency.Dependency, error) {
-	var snaps []domaindependency.Snapshot
-	if r.inTx {
-		fetched, err := r.batchByColumn(column)(ctx, []string{id})
-		if err != nil {
-			return nil, err
-		}
-		snaps = fetched[id]
-	} else {
-		var err error
-		snaps, err = load(ctx, loader, id)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	out := make([]*domaindependency.Dependency, 0, len(snaps))
-	for _, snap := range snaps {
-		out = append(out, domaindependency.Rehydrate(snap))
-	}
-	return out, nil
-}
-
 func (r *dependencyRepository) List(ctx context.Context, filter domaindependency.Filter, page db.Page) ([]*domaindependency.Dependency, int, error) {
 	f := dependencyListFilter{
 		Tenant:          filter.TenantID.String(),
 		IncludeArchived: filter.IncludeArchived,
 		Limit:           page.Limit,
 		Cursor:          page.Cursor,
+		SourceID:        idString(filter.SourceAttributeID),
+		TargetID:        idString(filter.TargetAttributeID),
 	}
-	if !filter.SourceAttributeID.IsZero() {
-		f.SourceID = filter.SourceAttributeID.String()
-	}
-	if !filter.TargetAttributeID.IsZero() {
-		f.TargetID = filter.TargetAttributeID.String()
-	}
-	key := f.key()
-
-	var result pagedResult[domaindependency.Snapshot]
-	var err error
-	if r.inTx {
-		fetched, ferr := r.batchList(ctx, []string{key})
-		if ferr != nil {
-			return nil, 0, ferr
-		}
-		result = fetched[key]
-	} else {
-		result, err = load(ctx, r.byList, key)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-
-	out := make([]*domaindependency.Dependency, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domaindependency.Rehydrate(snap))
-	}
-	total, err := countIf(ctx, r.q, page.WantTotal, f.countQuery)
+	key, err := f.key()
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, total, nil
+
+	result, err := pageFor(ctx, r.inTx, r.batchList, r.byList, key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return rehydratedPage(ctx, r.q, page, result, domaindependency.Rehydrate, f.countQuery)
 }
 
 func (r *dependencyRepository) Save(ctx context.Context, d *domaindependency.Dependency) error {
@@ -397,4 +263,116 @@ func (r *dependencyRepository) Save(ctx context.Context, d *domaindependency.Dep
 		return fmt.Errorf("save dependency: %w", err)
 	}
 	return nil
+}
+
+func (r *dependencyRepository) batchByID(ctx context.Context, ids []string) (map[string]domaindependency.Snapshot, error) {
+	var rows []dependencyRow
+	query := bind(`SELECT ` + dependencyColumns + ` FROM flexitype_attribute_value_dependency WHERE id = ANY(?)`)
+	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
+		return nil, fmt.Errorf("batch dependencies by id: %w", err)
+	}
+	out := make(map[string]domaindependency.Snapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		snap, err := row.snapshot()
+		if err != nil {
+			return nil, err
+		}
+		out[row.ID.String()] = snap
+	}
+	return out, nil
+}
+
+// batchByColumn builds a batch loader keyed on one attribute column
+// (source or target) — both sides share the same query shape.
+func (r *dependencyRepository) batchByColumn(column string) mapBatchFunc[string, []domaindependency.Snapshot] {
+	return func(ctx context.Context, ids []string) (map[string][]domaindependency.Snapshot, error) {
+		query := bind(`SELECT ` + dependencyColumns + ` FROM flexitype_attribute_value_dependency
+		 WHERE ` + column + ` = ANY(?) AND archived_at IS NULL
+		 ORDER BY id`)
+		var rows []dependencyRow
+		if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
+			return nil, fmt.Errorf("batch dependencies by %s: %w", column, err)
+		}
+
+		out := make(map[string][]domaindependency.Snapshot, len(ids))
+		for i := range rows {
+			row := &rows[i]
+			snap, err := row.snapshot()
+			if err != nil {
+				return nil, err
+			}
+			key := row.TargetAttributeID.String()
+			if column == "source_attribute_id" {
+				key = row.SourceAttributeID.String()
+			}
+			out[key] = append(out[key], snap)
+		}
+		return out, nil
+	}
+}
+
+// batchList runs every unique filter key as one UNION ALL statement.
+func (r *dependencyRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domaindependency.Snapshot], error) {
+	query, args, err := unionOfArms[dependencyListFilter](keys)
+	if err != nil {
+		return nil, err
+	}
+	var rows []dependencyRowKeyed
+	if err := r.q.SelectContext(ctx, &rows, bind(query), args...); err != nil {
+		return nil, fmt.Errorf("batch list dependencies: %w", err)
+	}
+	return groupByLoaderKey[dependencyRowKeyed, domaindependency.Snapshot](rows, len(keys))
+}
+
+// dependencyRowKeyed is one row of a batched list, tagged with the loader key it answers.
+type dependencyRowKeyed struct {
+	dependencyRow
+
+	LoaderKey string `db:"loader_key"`
+}
+
+func (r *dependencyRowKeyed) loaderKey() string { return r.LoaderKey }
+
+func (r *dependencyRowKeyed) loaded() (domaindependency.Snapshot, error) { return r.snapshot() }
+
+func (r *dependencyRepository) getDirect(ctx context.Context, id valueobjects.DependencyID, lock rowLock) (*domaindependency.Dependency, error) {
+	query := `SELECT ` + dependencyColumns + ` FROM flexitype_attribute_value_dependency WHERE id = ?`
+	query += string(lock)
+	var row dependencyRow
+	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
+		if isNoRows(err) {
+			return nil, domainerrors.NewNotFound(domaindependency.AggregateType, id.String())
+		}
+		return nil, fmt.Errorf("get dependency: %w", err)
+	}
+	snap, err := row.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return domaindependency.Rehydrate(snap), nil
+}
+
+func (r *dependencyRepository) listByColumn(ctx context.Context, loader *dataloader.Loader[string, []domaindependency.Snapshot], column, id string) ([]*domaindependency.Dependency, error) {
+	var snaps []domaindependency.Snapshot
+	if r.inTx {
+		fetched, err := r.batchByColumn(column)(ctx, []string{id})
+		if err != nil {
+			return nil, err
+		}
+		snaps = fetched[id]
+	} else {
+		var err error
+		snaps, err = load(ctx, loader, id)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]*domaindependency.Dependency, 0, len(snaps))
+	for i := range snaps {
+		snap := &snaps[i]
+		out = append(out, domaindependency.Rehydrate(*snap))
+	}
+	return out, nil
 }

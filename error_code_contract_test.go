@@ -3,7 +3,7 @@ package flexitype_test
 import (
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -147,6 +147,6 @@ func sorted(in []string) []string {
 		seen[s] = true
 		out = append(out, s)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }

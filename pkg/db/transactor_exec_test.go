@@ -4,11 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	. "github.com/smartystreets/goconvey/convey"
+)
+
+// Errors that this file's tests inject.
+var (
+	errDeadlockDetected        = errors.New("deadlock detected")
+	errTooManyConnections      = errors.New("too many connections")
+	errSerializationFailure    = errors.New("serialization failure")
+	errConnectionLost          = errors.New("connection lost")
+	errCacheInvalidationFailed = errors.New("cache invalidation failed")
+	errAuditWriteFailed        = errors.New("audit write failed")
+	errBusinessRuleViolated    = errors.New("business rule violated")
 )
 
 func TestTxMarkerSealsTx(t *testing.T) {
@@ -39,7 +49,7 @@ func TestPoolTransactorQueries(t *testing.T) {
 
 	Convey("Given the pool-level transactor", t, func() {
 		transactor, mock := newMockTransactor(t)
-		exec := transactor.(QueryExecer)
+		exec := as[QueryExecer](transactor)
 
 		Convey("When a single row is fetched with GetContext", func() {
 			mock.ExpectQuery("SELECT count").
@@ -97,7 +107,7 @@ func TestPoolTransactorQueries(t *testing.T) {
 		})
 
 		Convey("When ExecContext fails", func() {
-			boom := fmt.Errorf("deadlock detected")
+			boom := errDeadlockDetected
 			mock.ExpectExec("DELETE FROM entities").WillReturnError(boom)
 
 			_, err := exec.ExecContext(ctx, "DELETE FROM entities")
@@ -114,16 +124,17 @@ func TestPoolTransactorQueries(t *testing.T) {
 			rows, err := exec.QueryContext(ctx, "SELECT id FROM entities")
 			So(err, ShouldBeNil)
 
+			defer func() { _ = rows.Close() }()
 			var got []string
 			for rows.Next() {
 				var id string
 				So(rows.Scan(&id), ShouldBeNil)
 				got = append(got, id)
 			}
+			rowsErr := rows.Err()
 
 			Convey("Then the raw rows carry the same data", func() {
-				So(rows.Err(), ShouldBeNil)
-				So(rows.Close(), ShouldBeNil)
+				So(rowsErr, ShouldBeNil)
 				So(got, ShouldResemble, []string{"a", "b"})
 				So(mock.ExpectationsWereMet(), ShouldBeNil)
 			})
@@ -162,7 +173,7 @@ func TestPoolTransactorQueries(t *testing.T) {
 		})
 
 		Convey("When BEGIN fails at the driver", func() {
-			boom := fmt.Errorf("too many connections")
+			boom := errTooManyConnections
 			mock.ExpectBegin().WillReturnError(boom)
 
 			tx, err := transactor.Begin(ctx)
@@ -176,7 +187,7 @@ func TestPoolTransactorQueries(t *testing.T) {
 		})
 
 		Convey("When InTransaction cannot begin", func() {
-			boom := fmt.Errorf("too many connections")
+			boom := errTooManyConnections
 			mock.ExpectBegin().WillReturnError(boom)
 
 			var ran bool
@@ -201,7 +212,7 @@ func TestTxTransactorQueries(t *testing.T) {
 		mock.ExpectBegin()
 		tx, err := transactor.Begin(ctx)
 		So(err, ShouldBeNil)
-		exec := tx.(QueryExecer)
+		exec := as[QueryExecer](tx)
 
 		Convey("When queries run through the transaction-bound executor", func() {
 			mock.ExpectQuery("SELECT count").
@@ -226,10 +237,11 @@ func TestTxTransactorQueries(t *testing.T) {
 
 			rows, queryErr := exec.QueryContext(ctx, "SELECT raw FROM entities")
 			So(queryErr, ShouldBeNil)
+			defer func() { _ = rows.Close() }()
 			So(rows.Next(), ShouldBeTrue)
 			var raw string
 			So(rows.Scan(&raw), ShouldBeNil)
-			So(rows.Close(), ShouldBeNil)
+			So(rows.Err(), ShouldBeNil)
 
 			var one string
 			rowErr := exec.QueryRowContext(ctx, "SELECT one FROM entities").Scan(&one)
@@ -268,7 +280,7 @@ func TestTxTransactorQueries(t *testing.T) {
 		})
 
 		Convey("When COMMIT fails at the driver", func() {
-			boom := fmt.Errorf("serialization failure")
+			boom := errSerializationFailure
 			mock.ExpectCommit().WillReturnError(boom)
 
 			var postRan bool
@@ -288,7 +300,7 @@ func TestTxTransactorQueries(t *testing.T) {
 		})
 
 		Convey("When ROLLBACK fails at the driver", func() {
-			boom := fmt.Errorf("connection lost")
+			boom := errConnectionLost
 			mock.ExpectRollback().WillReturnError(boom)
 
 			var hookRan bool
@@ -309,7 +321,7 @@ func TestTxTransactorQueries(t *testing.T) {
 
 		Convey("When a rollback hook itself fails", func() {
 			mock.ExpectRollback()
-			tx.OnRollback(func(context.Context) error { return fmt.Errorf("cache invalidation failed") })
+			tx.OnRollback(func(context.Context) error { return errCacheInvalidationFailed })
 
 			rbErr := tx.Rollback(ctx)
 
@@ -339,8 +351,8 @@ func TestTxTransactorQueries(t *testing.T) {
 		})
 
 		Convey("When a pre-commit hook fails and the rollback fails too", func() {
-			mock.ExpectRollback().WillReturnError(fmt.Errorf("connection lost"))
-			tx.OnPreCommit(func(context.Context) error { return fmt.Errorf("audit write failed") })
+			mock.ExpectRollback().WillReturnError(errConnectionLost)
+			tx.OnPreCommit(func(context.Context) error { return errAuditWriteFailed })
 
 			commitErr := tx.Commit(ctx)
 
@@ -361,7 +373,7 @@ func TestTxTransactorQueries(t *testing.T) {
 			var innerIsOuter bool
 			inTxErr := tx.InTransaction(ctx, func(inner Transactor) error {
 				innerIsOuter = inner == tx
-				_, err := inner.(QueryExecer).ExecContext(ctx, "INSERT INTO entities VALUES (1)")
+				_, err := as[QueryExecer](inner).ExecContext(ctx, "INSERT INTO entities VALUES (1)")
 				return err
 			})
 
@@ -398,7 +410,7 @@ func TestRunInTransaction(t *testing.T) {
 					order = append(order, "rollback")
 					return nil
 				})
-				_, execErr := tx.(QueryExecer).ExecContext(ctx, "INSERT INTO entities VALUES (1)")
+				_, execErr := as[QueryExecer](tx).ExecContext(ctx, "INSERT INTO entities VALUES (1)")
 				return execErr
 			})
 
@@ -412,9 +424,9 @@ func TestRunInTransaction(t *testing.T) {
 		Convey("When the work function fails and the rollback fails too", func() {
 			transactor, mock := newMockTransactor(t)
 			mock.ExpectBegin()
-			mock.ExpectRollback().WillReturnError(fmt.Errorf("connection lost"))
+			mock.ExpectRollback().WillReturnError(errConnectionLost)
 
-			workErr := fmt.Errorf("business rule violated")
+			workErr := errBusinessRuleViolated
 			err := transactor.InTransaction(ctx, func(Transactor) error { return workErr })
 
 			Convey("Then both errors are joined, with the original still identifiable", func() {

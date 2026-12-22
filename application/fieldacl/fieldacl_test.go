@@ -21,15 +21,6 @@ type stubAttrs struct {
 	byID map[string]string // attribute id -> internal name
 }
 
-func (s *stubAttrs) def(id valueobjects.AttributeDefinitionID) *domainattribute.Definition {
-	return domainattribute.Rehydrate(domainattribute.Snapshot{
-		ID:           id,
-		TenantID:     valueobjects.DefaultTenant,
-		InternalName: s.byID[id.String()],
-		DataType:     valueobjects.DataTypeString,
-	})
-}
-
 func (s *stubAttrs) Get(_ context.Context, id valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	if _, ok := s.byID[id.String()]; !ok {
 		return nil, domainerrors.NewNotFound("attribute_definition", id.String())
@@ -48,19 +39,33 @@ func (s *stubAttrs) GetMany(_ context.Context, ids []valueobjects.AttributeDefin
 }
 
 func (s *stubAttrs) WithTx(db.Tx) domainattribute.Repository { panic("unused") }
+
 func (s *stubAttrs) GetForUpdate(context.Context, valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) GetByInternalName(context.Context, valueobjects.TypeDefinitionID, string) (*domainattribute.Definition, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) ListByTypeDefinition(context.Context, valueobjects.TypeDefinitionID, db.Page) ([]*domainattribute.Definition, int, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) List(context.Context, domainattribute.Filter, db.Page) ([]*domainattribute.Definition, int, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) Save(context.Context, *domainattribute.Definition) error { panic("unused") }
+
+func (s *stubAttrs) def(id valueobjects.AttributeDefinitionID) *domainattribute.Definition {
+	return domainattribute.Rehydrate(domainattribute.Snapshot{
+		ID:           id,
+		TenantID:     valueobjects.DefaultTenant,
+		InternalName: s.byID[id.String()],
+		DataType:     valueobjects.DataTypeString,
+	})
+}
 
 func TestResolverReadable(t *testing.T) {
 	Convey("Given a resolver over a sku attribute and a restricted cost attribute", t, func() {

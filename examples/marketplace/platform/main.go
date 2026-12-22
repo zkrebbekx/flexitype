@@ -31,6 +31,20 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
+// The errors that this file returns. Test for them with errors.Is.
+var (
+	errBadPair = errors.New("expected tenant=url pairs")
+)
+
+// Errors that this file's tests inject.
+var (
+	errPLATFORMDBDSNIsRequired            = errors.New("PLATFORM_DB_DSN is required")
+	errSTOREFRONTURLSIsRequiredIt         = errors.New("STOREFRONT_URLS is required: it maps each merchant to its own storefront")
+	errMARKETPLACEINTERNALTOKENIsRequired = errors.New("MARKETPLACE_INTERNAL_TOKEN is required: it authenticates this service to the storefront")
+	errPLATFORMAPITOKENIsRequired         = errors.New("PLATFORM_API_TOKEN is required: it authenticates the merchant console")
+	errDatabaseDidNotBecomeReachable      = errors.New("database did not become reachable in time")
+)
+
 // Logger is the service's structured logger. A merchant token is never an
 // argument to it.
 type Logger = *slog.Logger
@@ -47,24 +61,24 @@ func run(log Logger) error {
 	addr := envOr("PLATFORM_ADDR", ":9300")
 	dsn := os.Getenv("PLATFORM_DB_DSN")
 	if dsn == "" {
-		return errors.New("PLATFORM_DB_DSN is required")
+		return errPLATFORMDBDSNIsRequired
 	}
-	flexitypeURL := envOr("FLEXITYPE_URL", "http://flexitype:8080")
+	flexitypeURL := envOr("FLEXITYPE_URL", "http://flexitype:8080") //nolint:revive // unsecure-url-scheme: the service address on the private compose network.
 	// One storefront per merchant: "alpine=http://storefront-alpine:9200,bolt=..."
 	storefrontURLs, err := parsePerTenant(envOr("STOREFRONT_URLS", ""))
 	if err != nil {
 		return fmt.Errorf("STOREFRONT_URLS: %w", err)
 	}
 	if len(storefrontURLs) == 0 {
-		return errors.New("STOREFRONT_URLS is required: it maps each merchant to its own storefront")
+		return errSTOREFRONTURLSIsRequiredIt
 	}
 	internalToken := os.Getenv("MARKETPLACE_INTERNAL_TOKEN")
 	if internalToken == "" {
-		return errors.New("MARKETPLACE_INTERNAL_TOKEN is required: it authenticates this service to the storefront")
+		return errMARKETPLACEINTERNALTOKENIsRequired
 	}
 	apiToken := os.Getenv("PLATFORM_API_TOKEN")
 	if apiToken == "" {
-		return errors.New("PLATFORM_API_TOKEN is required: it authenticates the merchant console")
+		return errPLATFORMAPITOKENIsRequired
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -77,11 +91,13 @@ func run(log Logger) error {
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(envInt("PLATFORM_DB_MAX_CONNS", 10))
 
-	if err := waitForDB(ctx, db, 60*time.Second); err != nil {
+	err = waitForDB(ctx, db, 60*time.Second)
+	if err != nil {
 		return err
 	}
 	store := NewStore(db, envOr("PLATFORM_DB_SCHEMA", "platform"))
-	if err := store.Migrate(ctx); err != nil {
+	err = store.Migrate(ctx)
+	if err != nil {
 		return err
 	}
 
@@ -108,7 +124,7 @@ func run(log Logger) error {
 	srv := &http.Server{Addr: addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
@@ -167,7 +183,7 @@ func waitForDB(ctx context.Context, db *sql.DB, timeout time.Duration) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return errors.New("database did not become reachable in time")
+			return errDatabaseDidNotBecomeReachable
 		}
 		select {
 		case <-ctx.Done():
@@ -183,14 +199,14 @@ func waitForDB(ctx context.Context, db *sql.DB, timeout time.Duration) error {
 // is addressed by the merchant it serves.
 func parsePerTenant(raw string) (map[string]string, error) {
 	out := map[string]string{}
-	for _, pair := range strings.Split(raw, ",") {
+	for pair := range strings.SplitSeq(raw, ",") {
 		pair = strings.TrimSpace(pair)
 		if pair == "" {
 			continue
 		}
 		tenant, value, ok := strings.Cut(pair, "=")
 		if !ok || strings.TrimSpace(tenant) == "" || strings.TrimSpace(value) == "" {
-			return nil, fmt.Errorf("expected tenant=url pairs, got %q", pair)
+			return nil, fmt.Errorf("%w, got %q", errBadPair, pair)
 		}
 		out[strings.TrimSpace(tenant)] = strings.TrimRight(strings.TrimSpace(value), "/")
 	}

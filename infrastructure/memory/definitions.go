@@ -1,9 +1,10 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"sort"
+	"slices"
 
 	"github.com/zkrebbekx/flexitype/application/activity"
 	"github.com/zkrebbekx/flexitype/application/erasure"
@@ -71,14 +72,15 @@ func (r *typeDefRepo) List(_ context.Context, filter domaintypedef.Filter, page 
 	r.s.mu.RUnlock()
 
 	sortByID(snaps, func(s domaintypedef.Snapshot) string { return s.ID.String() })
-	pageItems, total, err := paginate(snaps, page, idKeyset, func(s domaintypedef.Snapshot) []string { return idKey(s.ID.String()) })
+	pageItems, total, err := paginate(snaps, page, idKeyset(), func(s domaintypedef.Snapshot) []string { return idKey(s.ID.String()) })
 	if err != nil {
 		return nil, 0, err
 	}
 
 	out := make([]*domaintypedef.TypeDefinition, 0, len(pageItems))
-	for _, snap := range pageItems {
-		out = append(out, domaintypedef.Rehydrate(snap))
+	for i := range pageItems {
+		snap := &pageItems[i]
+		out = append(out, domaintypedef.Rehydrate(*snap))
 	}
 	return out, total, nil
 }
@@ -103,25 +105,51 @@ func (r *typeDefRepo) ListChildren(_ context.Context, parentID valueobjects.Type
 // Postgres refuses outright. Archived rows are skipped, because every one of
 // those indexes is partial on archived_at IS NULL, and a row never collides
 // with itself.
+//
+// A type change reshapes the GraphQL schema, so a save bumps the schema
+// version.
 func (r *typeDefRepo) Save(_ context.Context, t *domaintypedef.TypeDefinition) error {
-	r.s.mu.Lock()
-	defer r.s.mu.Unlock()
-	snap := t.Snapshot()
-	if snap.ArchivedAt == nil {
-		for _, other := range r.s.typeDefs {
-			if other.ID.Equals(snap.ID) || other.ArchivedAt != nil {
-				continue
-			}
-			if other.TenantID == snap.TenantID && other.InternalName == snap.InternalName {
-				return domainerrors.NewConflict(
-					"a type with this internal name already exists",
-					"internal_name", snap.InternalName)
-			}
+	return saveDefinition(r.s, r.j, collTypeDefs, r.s.typeDefs, t.Snapshot(), "type",
+		func(o domaintypedef.Snapshot) liveName {
+			return liveName{o.ID.String(), o.TenantID, o.InternalName, o.ArchivedAt == nil}
+		})
+}
+
+// liveName is the natural key of a definition, and whether it is live.
+type liveName struct {
+	id     string
+	tenant valueobjects.TenantID
+	name   string
+	live   bool
+}
+
+// nameTaken reports whether another live definition in all has the same
+// tenant and internal name. A definition never collides with itself.
+func nameTaken[S any](all map[string]S, id string, tenant valueobjects.TenantID, name string, key func(S) liveName) bool {
+	for _, other := range all {
+		k := key(other)
+		if k.id != id && k.live && k.tenant == tenant && k.name == name {
+			return true
 		}
 	}
-	captureMap(r.j, collTypeDefs, r.s.typeDefs, snap.ID.String())
-	r.s.typeDefs[snap.ID.String()] = snap
-	r.s.bumpSchemaVersion(snap.TenantID.String()) // a type change reshapes the GraphQL schema
+	return false
+}
+
+// saveDefinition stores a schema definition snapshot. A live definition is
+// refused when another live one in the tenant has its internal name. The
+// save bumps the tenant's schema version.
+func saveDefinition[S any](st *Store, j *undoJournal, coll string, all map[string]S, snap S, what string, key func(S) liveName) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	k := key(snap)
+	if k.live && nameTaken(all, k.id, k.tenant, k.name, key) {
+		return domainerrors.NewConflict(
+			"a "+what+" with this internal name already exists",
+			"internal_name", k.name)
+	}
+	captureMap(j, coll, all, k.id)
+	all[k.id] = snap
+	st.bumpSchemaVersion(k.tenant.String())
 	return nil
 }
 
@@ -187,14 +215,15 @@ func (r *attrRepo) ListByTypeDefinition(_ context.Context, typeDefID valueobject
 	r.s.mu.RUnlock()
 
 	sortByID(snaps, func(s domainattribute.Snapshot) string { return s.ID.String() })
-	pageItems, total, err := paginate(snaps, page, idKeyset, func(s domainattribute.Snapshot) []string { return idKey(s.ID.String()) })
+	pageItems, total, err := paginate(snaps, page, idKeyset(), func(s domainattribute.Snapshot) []string { return idKey(s.ID.String()) })
 	if err != nil {
 		return nil, 0, err
 	}
 
 	out := make([]*domainattribute.Definition, 0, len(pageItems))
-	for _, snap := range pageItems {
-		out = append(out, domainattribute.Rehydrate(snap))
+	for i := range pageItems {
+		snap := &pageItems[i]
+		out = append(out, domainattribute.Rehydrate(*snap))
 	}
 	return out, total, nil
 }
@@ -203,48 +232,39 @@ func (r *attrRepo) List(_ context.Context, filter domainattribute.Filter, page d
 	r.s.mu.RLock()
 	var snaps []domainattribute.Snapshot
 	for _, snap := range r.s.attrs {
-		if snap.TenantID != filter.TenantID {
-			continue
+		if attrMatches(filter, &snap) {
+			snaps = append(snaps, snap)
 		}
-		if !filter.IncludeArchived && snap.ArchivedAt != nil {
-			continue
-		}
-		if !filter.TypeDefinitionID.IsZero() && !snap.TypeDefinitionID.Equals(filter.TypeDefinitionID) {
-			continue
-		}
-		if !matchNames(filter.InternalNames, snap.InternalName) {
-			continue
-		}
-		if len(filter.DataTypes) > 0 {
-			found := false
-			for _, dt := range filter.DataTypes {
-				if snap.DataType == dt {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
-		}
-		if filter.UnitFamilyID != "" && snap.UnitFamilyID != filter.UnitFamilyID {
-			continue
-		}
-		snaps = append(snaps, snap)
 	}
 	r.s.mu.RUnlock()
 
 	sortByID(snaps, func(s domainattribute.Snapshot) string { return s.ID.String() })
-	pageItems, total, err := paginate(snaps, page, idKeyset, func(s domainattribute.Snapshot) []string { return idKey(s.ID.String()) })
+	pageItems, total, err := paginate(snaps, page, idKeyset(), func(s domainattribute.Snapshot) []string { return idKey(s.ID.String()) })
 	if err != nil {
 		return nil, 0, err
 	}
 
 	out := make([]*domainattribute.Definition, 0, len(pageItems))
-	for _, snap := range pageItems {
-		out = append(out, domainattribute.Rehydrate(snap))
+	for i := range pageItems {
+		snap := &pageItems[i]
+		out = append(out, domainattribute.Rehydrate(*snap))
 	}
 	return out, total, nil
+}
+
+// attrMatches reports whether an attribute definition passes the filter.
+func attrMatches(filter domainattribute.Filter, snap *domainattribute.Snapshot) bool {
+	switch {
+	case snap.TenantID != filter.TenantID,
+		!filter.IncludeArchived && snap.ArchivedAt != nil,
+		!filter.TypeDefinitionID.IsZero() && !snap.TypeDefinitionID.Equals(filter.TypeDefinitionID),
+		!matchNames(filter.InternalNames, snap.InternalName),
+		len(filter.DataTypes) > 0 && !slices.Contains(filter.DataTypes, snap.DataType),
+		filter.UnitFamilyID != "" && snap.UnitFamilyID != filter.UnitFamilyID:
+		return false
+	default:
+		return true
+	}
 }
 
 func (r *attrRepo) Save(_ context.Context, a *domainattribute.Definition) error {
@@ -288,7 +308,8 @@ func (l *activityLog) Write(_ context.Context, tx db.Tx, entries []activity.Entr
 func (l *activityLog) List(_ context.Context, filter activity.Filter, page db.Page) ([]activity.Entry, int, error) {
 	l.s.mu.RLock()
 	var out []activity.Entry
-	for _, e := range l.s.activities {
+	for i := range l.s.activities {
+		e := &l.s.activities[i]
 		if e.TenantID != filter.TenantID {
 			continue
 		}
@@ -301,19 +322,16 @@ func (l *activityLog) List(_ context.Context, filter activity.Filter, page db.Pa
 		if filter.Actor != "" && e.Actor != filter.Actor {
 			continue
 		}
-		out = append(out, e)
+		out = append(out, *e)
 	}
 	l.s.mu.RUnlock()
 
 	// Newest first (occurred-at then id, both descending), matching the SQL
 	// implementation and the keyset cursor.
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].OccurredAt.Equal(out[j].OccurredAt) {
-			return out[i].OccurredAt.After(out[j].OccurredAt)
-		}
-		return out[i].ID.String() > out[j].ID.String()
+	slices.SortFunc(out, func(a, b activity.Entry) int {
+		return cmp.Or(b.OccurredAt.Compare(a.OccurredAt), cmp.Compare(b.ID.String(), a.ID.String()))
 	})
-	pageItems, total, err := paginate(out, page, activityKeyset, entryKey)
+	pageItems, total, err := paginate(out, page, activityKeyset(), entryKey)
 	if err != nil {
 		return nil, 0, err
 	}

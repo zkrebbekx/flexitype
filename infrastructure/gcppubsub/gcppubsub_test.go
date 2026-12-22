@@ -13,6 +13,14 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/events"
 )
 
+// Errors that this file's tests inject.
+var (
+	errPubsubPublishingPausedForOrdering = errors.New("pubsub: publishing paused for ordering key")
+	errDeadlineExceeded                  = errors.New("deadline exceeded")
+	errRPCErrorCodeUnavailable           = errors.New("rpc error: code = Unavailable")
+	errBoom                              = errors.New("boom")
+)
+
 type fakeResult struct {
 	id  string
 	err error
@@ -32,7 +40,7 @@ type fakePublisher struct {
 
 func (f *fakePublisher) Publish(_ context.Context, msg *pubsub.Message) result {
 	if f.paused[msg.OrderingKey] {
-		return fakeResult{err: errors.New("pubsub: publishing paused for ordering key")}
+		return fakeResult{err: errPubsubPublishingPausedForOrdering}
 	}
 	f.messages = append(f.messages, msg)
 	if f.err != nil && msg.OrderingKey != "" {
@@ -101,7 +109,7 @@ func TestHandler(t *testing.T) {
 		})
 
 		Convey("When the broker rejects the publish", func() {
-			fake.err = errors.New("deadline exceeded")
+			fake.err = errDeadlineExceeded
 			err := h.Handle(ctx, envelope())
 
 			Convey("Then the error surfaces so the outbox retries", func() {
@@ -132,7 +140,7 @@ func TestOrderingKeyResumesAfterFailure(t *testing.T) {
 		key := PerAggregate(env)
 
 		Convey("When a publish fails", func() {
-			fake.err = errors.New("rpc error: code = Unavailable")
+			fake.err = errRPCErrorCodeUnavailable
 			err := h.Handle(ctx, env)
 			So(err, ShouldNotBeNil)
 
@@ -154,7 +162,7 @@ func TestOrderingKeyResumesAfterFailure(t *testing.T) {
 		})
 
 		Convey("When a publish fails without an ordering key", func() {
-			plain := &fakePublisher{err: errors.New("boom")}
+			plain := &fakePublisher{err: errBoom}
 			unordered := &Handler{name: "gcp-pubsub", pub: plain}
 			So(unordered.Handle(ctx, env), ShouldNotBeNil)
 

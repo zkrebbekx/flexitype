@@ -69,10 +69,9 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	}
 	// Time until the bucket accumulates one whole token.
 	deficit := 1 - b.tokens
-	retry := time.Duration(deficit / l.ratePerSec * float64(time.Second))
-	if retry < time.Second {
-		retry = time.Second // Retry-After is whole seconds; never advertise 0
-	}
+	retry := max(time.Duration(deficit/l.ratePerSec*float64(time.Second)),
+		// Retry-After is whole seconds; never advertise 0
+		time.Second)
 	return false, retry
 }
 

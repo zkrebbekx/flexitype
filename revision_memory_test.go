@@ -314,7 +314,7 @@ func TestRevisionLifecycle(t *testing.T) {
 				restored, err := revs.Restore(ctx, first.ID.String())
 				So(err, ShouldBeNil)
 
-				Convey("And history is never mutated: a new revision is appended", func() {
+				Convey("Then history is never mutated: a new revision is appended", func() {
 					So(restored.Seq, ShouldEqual, 3)
 					So(restored.Label, ShouldContainSubstring, "restored from revision 1")
 
@@ -323,7 +323,7 @@ func TestRevisionLifecycle(t *testing.T) {
 					So(list, ShouldHaveLength, 3)
 				})
 
-				Convey("And the live values match the restored revision at every scope", func() {
+				Convey("Then the live values match the restored revision at every scope", func() {
 					diff, err := revs.Diff(ctx, first.ID.String(), restored.ID.String())
 					So(err, ShouldBeNil)
 

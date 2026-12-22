@@ -263,18 +263,18 @@ func TestAttributeUpdateAndLifecycle(t *testing.T) {
 				So(snap.ArchivedAt, ShouldNotBeNil)
 			})
 
-			Convey("And archiving twice is refused", func() {
+			Convey("Then archiving twice is refused", func() {
 				_, err := f.it.Attributes().Archive(f.ctx, id)
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And updating an archived attribute is refused", func() {
+			Convey("Then updating an archived attribute is refused", func() {
 				_, err := f.it.Attributes().Update(f.ctx,
 					appattribute.UpdateInput{ID: id, DisplayName: "X"})
 				So(domainerrors.IsArchived(err), ShouldBeTrue)
 			})
 
-			Convey("And restoring brings it back live", func() {
+			Convey("Then restoring brings it back live", func() {
 				restored, err := f.it.Attributes().Restore(f.ctx, id)
 				So(err, ShouldBeNil)
 				So(restored.ArchivedAt, ShouldBeNil)

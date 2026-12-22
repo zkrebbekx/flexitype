@@ -126,7 +126,7 @@ func TestDependencyAuthoringRequiresFieldAccess(t *testing.T) {
 				So(err, ShouldBeNil)
 			})
 
-			Convey("And the restricted principal cannot update it", func() {
+			Convey("Then the restricted principal cannot update it", func() {
 				So(err, ShouldBeNil)
 				deps, lerr := f.svc.Interactors(f.admin).Dependencies().List(f.admin, appdependency.ListInput{})
 				So(lerr, ShouldBeNil)
@@ -152,7 +152,7 @@ func TestDependencyAuthoringRequiresFieldAccess(t *testing.T) {
 				So(domainerrors.CodeOf(aerr), ShouldEqual, domainerrors.CodeForbidden)
 			})
 
-			Convey("And an admin still can", func() {
+			Convey("Then an admin still can", func() {
 				_, aerr := f.svc.Interactors(f.admin).Dependencies().Archive(f.admin, deps.Items[0].ID.String())
 				So(aerr, ShouldBeNil)
 			})
@@ -228,7 +228,7 @@ func TestCompletenessRespectsFieldACL(t *testing.T) {
 				So(out.Required, ShouldEqual, 1) // notes only; the salary-keyed rule does not fire
 				So(out.Filled, ShouldEqual, 1)
 				So(out.Missing, ShouldBeEmpty)
-				raw, _ := json.Marshal(out)
+				raw := mustJSON(out)
 				So(string(raw), ShouldNotContainSubstring, "salary")
 			})
 		})

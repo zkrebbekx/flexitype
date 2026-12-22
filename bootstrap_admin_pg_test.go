@@ -22,12 +22,12 @@ func TestBootstrapAdminPostgres(t *testing.T) {
 		So(svc.Migrate(ctx), ShouldBeNil)
 		truncateAll(t, pool)
 
-		Convey("The first BootstrapAdmin seeds one admin and returns its token", func() {
+		Convey("When the first BootstrapAdmin seeds one admin and returns its token", func() {
 			token, err := svc.BootstrapAdmin(ctx, "default", "bootstrap-admin")
 			So(err, ShouldBeNil)
 			So(token, ShouldNotEqual, "")
 
-			Convey("And a second run is an idempotent no-op — no new token, no new account", func() {
+			Convey("Then a second run is an idempotent no-op — no new token, no new account", func() {
 				token2, err := svc.BootstrapAdmin(ctx, "default", "bootstrap-admin")
 				So(err, ShouldBeNil)
 				So(token2, ShouldEqual, "")
@@ -74,7 +74,7 @@ func TestBootstrapAdminWithTokenPostgres(t *testing.T) {
 				So(created, ShouldBeTrue)
 			})
 
-			Convey("And that exact token authenticates", func() {
+			Convey("Then that exact token authenticates", func() {
 				So(err, ShouldBeNil)
 				account, aerr := svc.NewAccountLookup(0).Authenticate(token)
 				So(aerr, ShouldBeNil)
@@ -86,7 +86,7 @@ func TestBootstrapAdminWithTokenPostgres(t *testing.T) {
 				So(scopes, ShouldContain, "admin")
 			})
 
-			Convey("And a second run leaves the live credential alone", func() {
+			Convey("Then a second run leaves the live credential alone", func() {
 				So(err, ShouldBeNil)
 				other := serviceaccount.MintToken(ulid.New().String(), "ffffffffffffffffffffffffffffffffffffffffffff")
 				again, aerr := svc.BootstrapAdminWithToken(ctx, "default", "bootstrap-admin", other)

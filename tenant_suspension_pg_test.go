@@ -36,7 +36,7 @@ func TestTenantSuspensionPostgres(t *testing.T) {
 		// A caching authenticator, as provisioning mode uses, wired to the
 		// admin interactor so a rotation can evict it.
 		auth := svc.NewAccountLookup(30 * time.Second)
-		a := svc.AdminInteractor(admin.WithAuthCache(auth.(serviceaccount.Invalidator)))
+		a := svc.AdminInteractor(admin.WithAuthCache(as[serviceaccount.Invalidator](auth)))
 		So(a, ShouldNotBeNil)
 
 		tenant, err := a.CreateTenant(ctx, "acme")
@@ -49,7 +49,7 @@ func TestTenantSuspensionPostgres(t *testing.T) {
 		So(token, ShouldNotBeBlank)
 
 		authenticate := func() error {
-			_, err := auth.(serviceaccount.AuthenticatorCtx).AuthenticateCtx(ctx, token)
+			_, err := as[serviceaccount.AuthenticatorCtx](auth).AuthenticateCtx(ctx, token)
 			return err
 		}
 		So(authenticate(), ShouldBeNil)
@@ -62,15 +62,15 @@ func TestTenantSuspensionPostgres(t *testing.T) {
 				// window is bounded rather than indefinite. Authenticate with a
 				// fresh lookup to read the durable state.
 				fresh := svc.NewAccountLookup(0)
-				_, err := fresh.(serviceaccount.AuthenticatorCtx).AuthenticateCtx(ctx, token)
+				_, err := as[serviceaccount.AuthenticatorCtx](fresh).AuthenticateCtx(ctx, token)
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "tenant is deactivated")
 			})
 
-			Convey("And reactivating the tenant restores them", func() {
+			Convey("Then reactivating the tenant restores them", func() {
 				So(a.SetTenantActive(ctx, tenant.Name, true), ShouldBeNil)
 				fresh := svc.NewAccountLookup(0)
-				_, err := fresh.(serviceaccount.AuthenticatorCtx).AuthenticateCtx(ctx, token)
+				_, err := as[serviceaccount.AuthenticatorCtx](fresh).AuthenticateCtx(ctx, token)
 				So(err, ShouldBeNil)
 			})
 		})
@@ -84,7 +84,7 @@ func TestTenantSuspensionPostgres(t *testing.T) {
 			})
 
 			Convey("Then the new token works", func() {
-				_, err := auth.(serviceaccount.AuthenticatorCtx).AuthenticateCtx(ctx, rotated.Token)
+				_, err := as[serviceaccount.AuthenticatorCtx](auth).AuthenticateCtx(ctx, rotated.Token)
 				So(err, ShouldBeNil)
 			})
 		})

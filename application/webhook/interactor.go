@@ -134,7 +134,7 @@ func (i *Interactor) Update(ctx context.Context, in UpdateInput) (*Subscription,
 	tenant := uow.TenantFromContext(ctx)
 
 	var out Subscription
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		store := i.subs.WithTx(tx)
 		sub, err := store.Get(ctx, tenant, id)
 		if err != nil {
@@ -249,9 +249,9 @@ func (i *Interactor) ListDeliveries(ctx context.Context, in ListDeliveriesInput)
 	}
 	filter := DeliveryFilter{TenantID: uow.TenantFromContext(ctx), Status: in.Status}
 	if in.SubscriptionID != "" {
-		id, err := ulid.Parse(in.SubscriptionID)
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
+		id, ierr := ulid.Parse(in.SubscriptionID)
+		if ierr != nil {
+			return nil, domainerrors.NewValidation(ierr.Error())
 		}
 		filter.SubscriptionID = id
 	}

@@ -185,7 +185,7 @@ func TestMediaBlobGCCollectsSharedKey(t *testing.T) {
 				So(present(), ShouldBeTrue)
 			})
 
-			Convey("And when the second is archived too", func() {
+			Convey("When the second is archived too", func() {
 				_, rerr := svc.Interactors(ctx).Values().Remove(ctx, adopted.ID.String())
 				So(rerr, ShouldBeNil)
 

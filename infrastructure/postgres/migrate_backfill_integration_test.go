@@ -74,7 +74,7 @@ func TestEntitySummaryBackfillIntegration(t *testing.T) {
 			}
 		}
 		pool.MustExec(`ALTER TABLE flexitype_attribute_value ENABLE TRIGGER USER`)
-		pool.MustExec(`DELETE FROM flexitype_schema_backfill WHERE name = $1`, entitySummaryBackfill.name)
+		pool.MustExec(`DELETE FROM flexitype_schema_backfill WHERE name = $1`, entitySummaryBackfill().name)
 
 		count := func() int {
 			var n int
@@ -84,7 +84,7 @@ func TestEntitySummaryBackfillIntegration(t *testing.T) {
 		So(count(), ShouldEqual, 0)
 
 		Convey("When the backfill runs one entity at a time", func() {
-			first, err := entitySummaryBackfill.step(ctx, pool, 1)
+			first, err := entitySummaryBackfill().step(ctx, pool, 1)
 			So(err, ShouldBeNil)
 
 			Convey("Then a bounded batch inserts only that batch", func() {
@@ -94,7 +94,7 @@ func TestEntitySummaryBackfillIntegration(t *testing.T) {
 
 			Convey("Then running to exhaustion covers every entity", func() {
 				for {
-					n, err := entitySummaryBackfill.step(ctx, pool, 1)
+					n, err := entitySummaryBackfill().step(ctx, pool, 1)
 					So(err, ShouldBeNil)
 					if n == 0 {
 						break
@@ -120,7 +120,7 @@ func TestEntitySummaryBackfillIntegration(t *testing.T) {
 			Convey("Then the step is recorded so it does not re-run", func() {
 				var done bool
 				So(pool.Get(&done, `SELECT EXISTS (SELECT 1 FROM flexitype_schema_backfill WHERE name = $1)`,
-					entitySummaryBackfill.name), ShouldBeNil)
+					entitySummaryBackfill().name), ShouldBeNil)
 				So(done, ShouldBeTrue)
 			})
 
@@ -132,7 +132,7 @@ func TestEntitySummaryBackfillIntegration(t *testing.T) {
 
 		Convey("When the backfill has already caught up", func() {
 			for {
-				n, err := entitySummaryBackfill.step(ctx, pool, 100)
+				n, err := entitySummaryBackfill().step(ctx, pool, 100)
 				So(err, ShouldBeNil)
 				if n == 0 {
 					break
@@ -140,7 +140,7 @@ func TestEntitySummaryBackfillIntegration(t *testing.T) {
 			}
 
 			Convey("Then a further step reports no work and changes nothing", func() {
-				n, err := entitySummaryBackfill.step(ctx, pool, 100)
+				n, err := entitySummaryBackfill().step(ctx, pool, 100)
 				So(err, ShouldBeNil)
 				So(n, ShouldEqual, 0)
 				So(count(), ShouldEqual, 3)

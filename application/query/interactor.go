@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	appunit "github.com/zkrebbekx/flexitype/application/unit"
@@ -136,7 +137,7 @@ func (i *Interactor) prepare(ctx context.Context, rootType, queryText string) ([
 
 	node, err := fql.Parse(queryText)
 	if err != nil {
-		if perr, ok := err.(*fql.Error); ok {
+		if perr, ok := errors.AsType[*fql.Error](err); ok {
 			return nil, nil, domainerrors.NewValidation(perr.Message, "position", perr.Pos)
 		}
 		return nil, nil, domainerrors.NewValidation(err.Error())

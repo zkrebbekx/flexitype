@@ -24,7 +24,7 @@ func TestLimiter(t *testing.T) {
 				So(r3, ShouldBeTrue)
 			})
 
-			Convey("And the next request is rejected with a Retry-After of at least a second", func() {
+			Convey("Then the next request is rejected with a Retry-After of at least a second", func() {
 				ok, retry := l.Allow("acct")
 				So(ok, ShouldBeFalse)
 				So(retry, ShouldBeGreaterThanOrEqualTo, time.Second)
@@ -32,7 +32,7 @@ func TestLimiter(t *testing.T) {
 		})
 
 		Convey("When the bucket is drained then time passes", func() {
-			for i := 0; i < 3; i++ {
+			for range 3 {
 				l.Allow("acct")
 			}
 			denied, _ := l.Allow("acct")
@@ -64,14 +64,14 @@ func TestLimiter(t *testing.T) {
 		})
 	})
 
-	Convey("A nil limiter always allows", t, func() {
+	Convey("Given a nil limiter always allows", t, func() {
 		var l *Limiter
 		ok, retry := l.Allow("anything")
 		So(ok, ShouldBeTrue)
 		So(retry, ShouldEqual, time.Duration(0))
 	})
 
-	Convey("A non-positive rate or burst disables the limiter", t, func() {
+	Convey("Given a non-positive rate or burst disables the limiter", t, func() {
 		So(New(0, 10), ShouldBeNil)
 		So(New(10, 0), ShouldBeNil)
 	})

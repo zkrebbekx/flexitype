@@ -40,7 +40,7 @@ func TestLoadGuards(t *testing.T) {
 			So(err.Error(), ShouldContainSubstring, "sslmode=disable")
 		})
 
-		Convey("And a URL expressing the same thing is refused too", func() {
+		Convey("Then a URL expressing the same thing is refused too", func() {
 			t.Setenv("FLEXITYPE_DB_HOST", "localhost")
 			t.Setenv("FLEXITYPE_DB_SSLMODE", "require")
 			t.Setenv("FLEXITYPE_DB_URL", "postgres://u:p@db.example.com:5432/n?sslmode=disable")
@@ -50,7 +50,7 @@ func TestLoadGuards(t *testing.T) {
 			So(err.Error(), ShouldContainSubstring, "db.example.com")
 		})
 
-		Convey("And a URL to a loopback host is allowed", func() {
+		Convey("Then a URL to a loopback host is allowed", func() {
 			t.Setenv("FLEXITYPE_DB_URL", "postgres://u:p@localhost:5432/n?sslmode=disable")
 
 			cfg, err := Load()

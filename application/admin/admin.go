@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/application/activity"
@@ -189,15 +190,6 @@ func (directUnitOfWork) Execute(_ context.Context, fn func(tx db.Transactor, c *
 	return fn(nil, &uow.Collector{})
 }
 
-// storeFor binds the store to the unit of work's transaction. A nil tx comes
-// from directUnitOfWork, which has none.
-func (i *Interactor) storeFor(tx db.Transactor) Store {
-	if tx == nil {
-		return i.store
-	}
-	return i.store.WithTx(tx)
-}
-
 // forTenant stamps the AFFECTED tenant onto the context.
 //
 // The unit of work takes an activity entry's tenant from the context, and an
@@ -230,30 +222,6 @@ type roleAssignment struct {
 	// the schema API. What a permission change grants or removes is the
 	// substance of the entry, so redacting it would leave nothing to audit.
 	FieldPermissions map[string]string `json:"field_permissions,omitempty"`
-}
-
-// invalidate drops an account's cached authentications, if a cache is wired.
-func (i *Interactor) invalidate(id ulid.ID) {
-	if i.authCache != nil {
-		i.authCache.Invalidate(id.String())
-	}
-}
-
-// invalidateTenant drops every cached authentication for one tenant.
-//
-// A role edit and a tenant deactivation both change what many accounts may do
-// at once, and the cache is keyed by token, so neither is expressible as a
-// per-account eviction. Without this, the change an operator most needs to
-// take effect at once — removing a grant during an incident — was the one
-// deferred by up to the cache TTL on every replica, while the API had already
-// confirmed it.
-//
-// An authenticator with no tenant index simply does not implement the
-// interface, and the change then waits for the TTL as before.
-func (i *Interactor) invalidateTenant(tenant string) {
-	if inv, ok := i.authCache.(serviceaccount.TenantInvalidator); ok && i.authCache != nil {
-		inv.InvalidateTenant(tenant)
-	}
 }
 
 // CreateTenant provisions a new tenant.
@@ -397,7 +365,7 @@ func (i *Interactor) CreateAccount(ctx context.Context, in CreateAccountInput) (
 
 	var out AccountWithToken
 	tctx := forTenant(ctx, in.TenantName)
-	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		s := i.storeFor(tx)
 		tenant, err := s.GetTenantByName(tctx, in.TenantName)
 		if err != nil {
@@ -478,7 +446,7 @@ func (i *Interactor) RotateSecret(ctx context.Context, rawID string) (*AccountWi
 
 	var out AccountWithToken
 	tctx := forTenant(ctx, owner.TenantID)
-	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		s := i.storeFor(tx)
 		acct, err := s.GetAccount(tctx, id)
 		if err != nil {
@@ -519,7 +487,7 @@ func (i *Interactor) Revoke(ctx context.Context, rawID string) error {
 		return err
 	}
 	tctx := forTenant(ctx, owner.TenantID)
-	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		s := i.storeFor(tx)
 		before, err := s.GetAccount(tctx, id)
 		if err != nil {
@@ -631,20 +599,19 @@ func (i *Interactor) UpsertRole(ctx context.Context, in UpsertRoleInput) (*Role,
 	// control plane. It would also be invisible: the account row would still
 	// read scopes:["read"] with a field restriction, so a permissions review
 	// would call it safe. Grant admin directly on an account, where it shows.
-	for _, sc := range scopes {
-		if sc == serviceaccount.ScopeAdmin {
-			return nil, domainerrors.NewValidation(
-				"a role may not grant the admin scope; grant it on the account, where it is visible in the account row")
-		}
+	if slices.Contains(scopes, serviceaccount.ScopeAdmin) {
+		return nil, domainerrors.NewValidation(
+			"a role may not grant the admin scope; grant it on the account, where it is visible in the account row")
 	}
-	if err := validateFieldPermissions(in.FieldPermissions); err != nil {
+	err = validateFieldPermissions(in.FieldPermissions)
+	if err != nil {
 		return nil, err
 	}
 	now := i.now()
 
 	var stored Role
 	tctx := forTenant(ctx, in.TenantName)
-	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		s := i.storeFor(tx)
 		tenant, err := s.GetTenantByName(tctx, in.TenantName)
 		if err != nil {
@@ -784,7 +751,8 @@ func (i *Interactor) EffectiveAccount(ctx context.Context, rawID string) (*Effec
 		return nil, err
 	}
 	grants := make([]serviceaccount.RoleGrant, 0, len(roles))
-	for _, r := range roles {
+	for i := range roles {
+		r := &roles[i]
 		grants = append(grants, serviceaccount.RoleGrant{
 			Name: r.Name, Scopes: r.Scopes, FieldPermissions: r.FieldPermissions,
 		})
@@ -867,7 +835,8 @@ func (i *Interactor) AssignRoles(ctx context.Context, in AssignRolesInput) error
 	if err != nil {
 		return domainerrors.NewValidation(err.Error())
 	}
-	if err := validateFieldPermissions(in.FieldPermissions); err != nil {
+	err = validateFieldPermissions(in.FieldPermissions)
+	if err != nil {
 		return err
 	}
 	owner, err := i.store.GetAccount(ctx, id)
@@ -875,7 +844,7 @@ func (i *Interactor) AssignRoles(ctx context.Context, in AssignRolesInput) error
 		return err
 	}
 	tctx := forTenant(ctx, owner.TenantID)
-	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.unit.Execute(tctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		s := i.storeFor(tx)
 		acct, err := s.GetAccount(tctx, id)
 		if err != nil {
@@ -904,6 +873,39 @@ func (i *Interactor) AssignRoles(ctx context.Context, in AssignRolesInput) error
 	}
 	i.invalidate(id)
 	return nil
+}
+
+// storeFor binds the store to the unit of work's transaction. A nil tx comes
+// from directUnitOfWork, which has none.
+func (i *Interactor) storeFor(tx db.Transactor) Store {
+	if tx == nil {
+		return i.store
+	}
+	return i.store.WithTx(tx)
+}
+
+// invalidate drops an account's cached authentications, if a cache is wired.
+func (i *Interactor) invalidate(id ulid.ID) {
+	if i.authCache != nil {
+		i.authCache.Invalidate(id.String())
+	}
+}
+
+// invalidateTenant drops every cached authentication for one tenant.
+//
+// A role edit and a tenant deactivation both change what many accounts may do
+// at once, and the cache is keyed by token, so neither is expressible as a
+// per-account eviction. Without this, the change an operator most needs to
+// take effect at once — removing a grant during an incident — was the one
+// deferred by up to the cache TTL on every replica, while the API had already
+// confirmed it.
+//
+// An authenticator with no tenant index simply does not implement the
+// interface, and the change then waits for the TTL as before.
+func (i *Interactor) invalidateTenant(tenant string) {
+	if inv, ok := i.authCache.(serviceaccount.TenantInvalidator); ok && i.authCache != nil {
+		inv.InvalidateTenant(tenant)
+	}
 }
 
 // checkRolesExist refuses an assignment that names a role the tenant does not

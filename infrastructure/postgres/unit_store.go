@@ -46,8 +46,11 @@ func (r unitFamilyRow) toFamily() (unit.Family, error) {
 }
 
 func (s *unitStore) Create(ctx context.Context, f unit.Family) error {
-	units, _ := json.Marshal(f.Units)
-	_, err := s.q.ExecContext(ctx, bind(
+	units, err := json.Marshal(f.Units)
+	if err != nil {
+		return fmt.Errorf("encode units: %w", err)
+	}
+	_, err = s.q.ExecContext(ctx, bind(
 		`INSERT INTO flexitype_unit_family (id, tenant_id, name, base_unit, units)
 		 VALUES (?, ?, ?, ?, ?)`),
 		f.ID, f.TenantID.String(), f.Name, f.BaseUnit, jsonbParam(units))
@@ -76,9 +79,10 @@ func (s *unitStore) Get(ctx context.Context, tenant valueobjects.TenantID, id ul
 
 func (s *unitStore) List(ctx context.Context, tenant valueobjects.TenantID) ([]unit.Family, error) {
 	var rows []unitFamilyRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT id, tenant_id, name, base_unit, units FROM flexitype_unit_family WHERE tenant_id = ? ORDER BY name`),
-		tenant.String()); err != nil {
+		tenant.String())
+	if err != nil {
 		return nil, fmt.Errorf("list unit families: %w", err)
 	}
 	out := make([]unit.Family, 0, len(rows))
@@ -93,8 +97,9 @@ func (s *unitStore) List(ctx context.Context, tenant valueobjects.TenantID) ([]u
 }
 
 func (s *unitStore) Delete(ctx context.Context, tenant valueobjects.TenantID, id ulid.ID) error {
-	if _, err := s.q.ExecContext(ctx, bind(
-		`DELETE FROM flexitype_unit_family WHERE id = ? AND tenant_id = ?`), id, tenant.String()); err != nil {
+	_, err := s.q.ExecContext(ctx, bind(
+		`DELETE FROM flexitype_unit_family WHERE id = ? AND tenant_id = ?`), id, tenant.String())
+	if err != nil {
 		return fmt.Errorf("delete unit family: %w", err)
 	}
 	return nil

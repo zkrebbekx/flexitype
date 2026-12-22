@@ -13,6 +13,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/events"
 )
 
+// Errors that this file's tests inject.
+var (
+	errProjectionExploded = errors.New("projection exploded")
+)
+
 // fakeTx is a minimal Transactor for exercising the unit-of-work commit
 // lifecycle without a database: Begin returns itself, Commit runs the
 // registered pre-commit hooks (aborting on error), marks the change durable,
@@ -20,6 +25,7 @@ import (
 // real sqlx transactor uses.
 type fakeTx struct {
 	db.TxMarker
+
 	preCommit  []db.Hook
 	postCommit []db.Hook
 	rollback   []db.Hook
@@ -29,8 +35,10 @@ type fakeTx struct {
 
 func (f *fakeTx) Begin(context.Context) (db.Transactor, error) { return f, nil }
 func (f *fakeTx) OnPreCommit(h db.Hook)                        { f.preCommit = append(f.preCommit, h) }
-func (f *fakeTx) OnPostCommit(h db.Hook)                       { f.postCommit = append(f.postCommit, h) }
-func (f *fakeTx) OnRollback(h db.Hook)                         { f.rollback = append(f.rollback, h) }
+
+func (f *fakeTx) OnPostCommit(h db.Hook) { f.postCommit = append(f.postCommit, h) }
+
+func (f *fakeTx) OnRollback(h db.Hook) { f.rollback = append(f.rollback, h) }
 
 func (f *fakeTx) Commit(ctx context.Context) error {
 	for _, h := range f.preCommit {
@@ -79,7 +87,7 @@ func TestInternalProjectionFailureSurfaced(t *testing.T) {
 
 		projections := events.NewDispatcher()
 		projections.RegisterFunc("boom-projection", func(context.Context, events.Envelope) error {
-			return errors.New("projection exploded")
+			return errProjectionExploded
 		})
 
 		var observed error
@@ -101,7 +109,7 @@ func TestInternalProjectionFailureSurfaced(t *testing.T) {
 				So(tx.rolledBack, ShouldBeFalse)
 			})
 
-			Convey("And the failure is surfaced to the observer, not silently swallowed into permanent staleness", func() {
+			Convey("Then the failure is surfaced to the observer, not silently swallowed into permanent staleness", func() {
 				So(observed, ShouldNotBeNil)
 				So(observed.Error(), ShouldContainSubstring, "projection exploded")
 			})

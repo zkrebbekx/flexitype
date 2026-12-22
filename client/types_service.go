@@ -35,6 +35,7 @@ type UpdateTypeInput struct {
 // ListTypesOptions filters a type listing.
 type ListTypesOptions struct {
 	ListOptions
+
 	InternalNames   []string
 	IncludeArchived bool
 }

@@ -11,6 +11,16 @@ import (
 	"time"
 )
 
+// The errors that this file returns. Test for them with errors.Is.
+var (
+	errEmptyTokenFile = errors.New("is empty")
+)
+
+// Errors that this file's tests inject.
+var (
+	errSetFLEXITYPEADMINTOKENOr = errors.New("set FLEXITYPE_ADMIN_TOKEN or FLEXITYPE_ADMIN_TOKEN_FILE")
+)
+
 // TokenSource returns the flexitype admin credential to present on the next
 // request.
 //
@@ -53,13 +63,13 @@ func (f *fileToken) Token() (string, error) {
 	if f.token != "" && info.ModTime().Equal(f.modTime) && info.Size() == f.size {
 		return f.token, nil
 	}
-	raw, err := os.ReadFile(f.path) //nolint:gosec // an operator-supplied secret path
+	raw, err := os.ReadFile(f.path)
 	if err != nil {
 		return "", fmt.Errorf("read admin token %s: %w", f.path, err)
 	}
 	token := strings.TrimSpace(string(raw))
 	if token == "" {
-		return "", fmt.Errorf("admin token file %s is empty", f.path)
+		return "", fmt.Errorf("admin token file %s %w", f.path, errEmptyTokenFile)
 	}
 	f.token, f.modTime, f.size = token, info.ModTime(), info.Size()
 	return token, nil
@@ -96,7 +106,7 @@ func newAdminTokenSource(ctx context.Context, log Logger) (TokenSource, error) {
 	// deployment it is a mounted secret.
 	path := os.Getenv("FLEXITYPE_ADMIN_TOKEN_FILE")
 	if path == "" {
-		return nil, errors.New("set FLEXITYPE_ADMIN_TOKEN or FLEXITYPE_ADMIN_TOKEN_FILE")
+		return nil, errSetFLEXITYPEADMINTOKENOr
 	}
 	source := newFileToken(path)
 	if err := source.waitFor(ctx, log); err != nil {

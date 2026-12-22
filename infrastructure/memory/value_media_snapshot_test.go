@@ -22,7 +22,7 @@ import (
 )
 
 // onePixelPNG is the smallest thing http.DetectContentType calls an image/png.
-var onePixelPNG = []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("\x00", 32))
+func onePixelPNG() []byte { return []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("\x00", 32)) }
 
 func TestUploadMediaGuards(t *testing.T) {
 	Convey("Given a media attribute and a working blob store", t, func() {
@@ -53,10 +53,10 @@ func TestUploadMediaGuards(t *testing.T) {
 
 		Convey("When the attribute ID is malformed or unknown", func() {
 			_, badErr := it.Values().UploadMedia(ctx, typeID, "p1", "nope",
-				bytes.NewReader(onePixelPNG), "a.png")
+				bytes.NewReader(onePixelPNG()), "a.png")
 			_, missingErr := it.Values().UploadMedia(ctx, typeID, "p1",
 				valueobjects.NewAttributeDefinitionID().String(),
-				bytes.NewReader(onePixelPNG), "a.png")
+				bytes.NewReader(onePixelPNG()), "a.png")
 
 			Convey("Then the malformed ID is validation and the unknown one is not-found", func() {
 				So(domainerrors.IsValidation(badErr), ShouldBeTrue)
@@ -66,7 +66,7 @@ func TestUploadMediaGuards(t *testing.T) {
 
 		Convey("When the target attribute is not a media attribute", func() {
 			_, err := it.Values().UploadMedia(ctx, typeID, "p1", sku.ID.String(),
-				bytes.NewReader(onePixelPNG), "a.png")
+				bytes.NewReader(onePixelPNG()), "a.png")
 
 			Convey("Then the upload is refused naming the attribute", func() {
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
@@ -77,7 +77,7 @@ func TestUploadMediaGuards(t *testing.T) {
 		Convey("When another tenant uploads to the attribute", func() {
 			other := uow.WithTenant(context.Background(), valueobjects.TenantID("other"))
 			_, err := it.Values().UploadMedia(other, typeID, "p1", image.ID.String(),
-				bytes.NewReader(onePixelPNG), "a.png")
+				bytes.NewReader(onePixelPNG()), "a.png")
 
 			Convey("Then it is refused across the tenant boundary", func() {
 				So(domainerrors.IsNotFound(err), ShouldBeTrue)
@@ -86,20 +86,20 @@ func TestUploadMediaGuards(t *testing.T) {
 
 		Convey("When a PNG is uploaded", func() {
 			snap, err := it.Values().UploadMedia(ctx, typeID, "p1", image.ID.String(),
-				bytes.NewReader(onePixelPNG), "photo.PNG")
+				bytes.NewReader(onePixelPNG()), "photo.PNG")
 
 			Convey("Then the sniffed mime, size, checksum and lowercased extension are stored", func() {
 				So(err, ShouldBeNil)
 				meta := snap.Value.Media()
 				So(meta.MIME, ShouldEqual, "image/png")
-				So(meta.Size, ShouldEqual, int64(len(onePixelPNG)))
+				So(meta.Size, ShouldEqual, int64(len(onePixelPNG())))
 				So(meta.Checksum, ShouldStartWith, "sha256:")
 				So(meta.Filename, ShouldEqual, "photo.PNG")
 				So(meta.ObjectKey, ShouldEndWith, ".png")
 				So(cleanupErrs, ShouldBeEmpty)
 			})
 
-			Convey("And the caller's tenant owns the object key", func() {
+			Convey("Then the caller's tenant owns the object key", func() {
 				owned, err := it.Values().MediaKeyReadable(ctx, snap.Value.Media().ObjectKey)
 				So(err, ShouldBeNil)
 				So(owned, ShouldBeTrue)
@@ -111,7 +111,6 @@ func TestUploadMediaGuards(t *testing.T) {
 			})
 		})
 	})
-
 }
 
 func TestUploadMediaRejectionCleansUpTheBlob(t *testing.T) {
@@ -133,7 +132,7 @@ func TestUploadMediaRejectionCleansUpTheBlob(t *testing.T) {
 
 		Convey("When a PNG is uploaded", func() {
 			_, err := it.Values().UploadMedia(ctx, product.ID.String(), "p1",
-				image.ID.String(), bytes.NewReader(onePixelPNG), "a.png")
+				image.ID.String(), bytes.NewReader(onePixelPNG()), "a.png")
 
 			Convey("Then the value is rejected and no blob is left orphaned", func() {
 				So(err, ShouldNotBeNil)

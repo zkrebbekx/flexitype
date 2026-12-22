@@ -2,7 +2,7 @@ package memory
 
 import (
 	"context"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/zkrebbekx/flexitype/application/dedup"
@@ -50,7 +50,7 @@ func (s *matchStore) ListRules(_ context.Context, tenant valueobjects.TenantID, 
 			out = append(out, r)
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].CreatedAt.Before(out[b].CreatedAt) })
+	slices.SortFunc(out, func(a, b dedup.Rule) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out, nil
 }
 

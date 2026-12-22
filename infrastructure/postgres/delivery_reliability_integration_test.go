@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
-
 	_ "github.com/lib/pq"
 	. "github.com/smartystreets/goconvey/convey"
 
@@ -82,9 +81,9 @@ func TestOutboxRetrySchedulingIntegration(t *testing.T) {
 		})
 
 		Convey("When a row exhausts its attempt cap", func() {
-			for i := 0; i < 3; i++ {
+			for range 3 {
 				// Make it due again so the next claim reaches it.
-				_, err := pool.Exec(
+				_, err := pool.ExecContext(context.Background(),
 					`UPDATE flexitype_event_outbox SET next_attempt_at = now() - interval '1 hour' WHERE id = $1`, bad)
 				So(err, ShouldBeNil)
 				claimed := claimAll()
@@ -103,7 +102,7 @@ func TestOutboxRetrySchedulingIntegration(t *testing.T) {
 			})
 
 			Convey("Then a parked row is no longer claimable, so it starves nothing", func() {
-				_, err := pool.Exec(
+				_, err := pool.ExecContext(context.Background(),
 					`UPDATE flexitype_event_outbox SET next_attempt_at = now() - interval '1 hour' WHERE id = $1`, bad)
 				So(err, ShouldBeNil)
 				So(claimAll(), ShouldBeEmpty)

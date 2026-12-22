@@ -165,41 +165,6 @@ func (i *Interactor) List(ctx context.Context, in ListInput) (*ListOutput, error
 	return out, nil
 }
 
-// redact masks the value fields of every event whose attribute the principal
-// may not read. The envelope, its sequence and its identifiers stay intact so
-// cursors remain gap-free and a consumer still learns that the attribute
-// changed; only the value itself is replaced, and the payload carries the
-// redaction marker.
-//
-// The SSE tail pages through List, so it inherits the same filter.
-func (i *Interactor) redact(ctx context.Context, items []Event) ([]Event, error) {
-	if i.acl == nil || uow.AccessFromContext(ctx).Admin || len(items) == 0 {
-		return items, nil
-	}
-	var ids []valueobjects.AttributeDefinitionID
-	for _, e := range items {
-		if id, ok := fieldacl.PayloadAttribute(e.Envelope.Payload); ok {
-			ids = append(ids, id)
-		}
-	}
-	readable, err := i.acl.Readable(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	for idx := range items {
-		id, ok := fieldacl.PayloadAttribute(items[idx].Envelope.Payload)
-		if !ok || readable[id.String()] {
-			continue
-		}
-		masked, err := fieldacl.MaskPayload(items[idx].Envelope.Payload)
-		if err != nil {
-			return nil, err
-		}
-		items[idx].Envelope.Payload = masked
-	}
-	return items, nil
-}
-
 // Cursor returns a named consumer's committed position (0 = start).
 func (i *Interactor) Cursor(ctx context.Context, consumer string) (int64, error) {
 	if !consumerPattern.MatchString(consumer) {
@@ -221,6 +186,42 @@ func (i *Interactor) CommitCursor(ctx context.Context, consumer string, position
 		return domainerrors.NewValidation("cursor cannot move backwards")
 	}
 	return i.cursors.Commit(ctx, uow.TenantFromContext(ctx), consumer, position, expected, i.now())
+}
+
+// redact masks the value fields of every event whose attribute the principal
+// may not read. The envelope, its sequence and its identifiers stay intact so
+// cursors remain gap-free and a consumer still learns that the attribute
+// changed; only the value itself is replaced, and the payload carries the
+// redaction marker.
+//
+// The SSE tail pages through List, so it inherits the same filter.
+func (i *Interactor) redact(ctx context.Context, items []Event) ([]Event, error) {
+	if i.acl == nil || uow.AccessFromContext(ctx).Admin || len(items) == 0 {
+		return items, nil
+	}
+	var ids []valueobjects.AttributeDefinitionID
+	for i := range items {
+		e := &items[i]
+		if id, ok := fieldacl.PayloadAttribute(e.Envelope.Payload); ok {
+			ids = append(ids, id)
+		}
+	}
+	readable, err := i.acl.Readable(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for idx := range items {
+		id, ok := fieldacl.PayloadAttribute(items[idx].Envelope.Payload)
+		if !ok || readable[id.String()] {
+			continue
+		}
+		masked, err := fieldacl.MaskPayload(items[idx].Envelope.Payload)
+		if err != nil {
+			return nil, err
+		}
+		items[idx].Envelope.Payload = masked
+	}
+	return items, nil
 }
 
 // DefaultDeadLetterRetention bounds how long a dead delivery is kept.

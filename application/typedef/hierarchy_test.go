@@ -26,12 +26,15 @@ func (r *fakeAttrs) WithTx(db.Tx) domainattribute.Repository { return r }
 func (r *fakeAttrs) Get(context.Context, valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	return nil, domainerrors.NewNotFound(domainattribute.AggregateType, "unused")
 }
+
 func (r *fakeAttrs) GetMany(context.Context, []valueobjects.AttributeDefinitionID) ([]*domainattribute.Definition, error) {
 	return nil, nil
 }
+
 func (r *fakeAttrs) GetForUpdate(context.Context, valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	return nil, domainerrors.NewNotFound(domainattribute.AggregateType, "unused")
 }
+
 func (r *fakeAttrs) GetByInternalName(_ context.Context, typeDefID valueobjects.TypeDefinitionID, name string) (*domainattribute.Definition, error) {
 	for _, a := range r.byType[typeDefID.String()] {
 		if a.InternalName() == name {
@@ -40,13 +43,16 @@ func (r *fakeAttrs) GetByInternalName(_ context.Context, typeDefID valueobjects.
 	}
 	return nil, domainerrors.NewNotFound(domainattribute.AggregateType, name)
 }
+
 func (r *fakeAttrs) ListByTypeDefinition(_ context.Context, typeDefID valueobjects.TypeDefinitionID, _ db.Page) ([]*domainattribute.Definition, int, error) {
 	attrs := r.byType[typeDefID.String()]
 	return attrs, len(attrs), nil
 }
+
 func (r *fakeAttrs) List(context.Context, domainattribute.Filter, db.Page) ([]*domainattribute.Definition, int, error) {
 	return nil, 0, nil
 }
+
 func (r *fakeAttrs) Save(_ context.Context, a *domainattribute.Definition) error {
 	key := a.TypeDefinitionID().String()
 	r.byType[key] = append(r.byType[key], a)

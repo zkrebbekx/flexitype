@@ -48,13 +48,13 @@ func TestSavedViewsParityPostgres(t *testing.T) {
 				So(got.Sort, ShouldEqual, "name")
 			})
 
-			Convey("And it appears in the list", func() {
+			Convey("Then it appears in the list", func() {
 				list, err := a.List(ctxA)
 				So(err, ShouldBeNil)
 				So(list, ShouldHaveLength, 1)
 			})
 
-			Convey("And renaming then deleting works", func() {
+			Convey("Then renaming then deleting works", func() {
 				_, err := a.Update(ctxA, v.ID.String(), appsavedview.Input{
 					Name: "Bikes", RootType: "product", Query: v.Query, Columns: v.Columns,
 				})
@@ -92,18 +92,18 @@ func TestSavedViewsParityPostgres(t *testing.T) {
 				So(second.Version, ShouldEqual, 3)
 			})
 
-			Convey("And Get and List report the stored version, not zero", func() {
+			Convey("Then get and List report the stored version, not zero", func() {
 				So(err, ShouldBeNil)
-				got, err := a.Get(ctxA, v.ID.String())
-				So(err, ShouldBeNil)
+				got, gerr := a.Get(ctxA, v.ID.String())
+				So(gerr, ShouldBeNil)
 				So(got.Version, ShouldEqual, 3)
-				list, err := a.List(ctxA)
-				So(err, ShouldBeNil)
+				list, gerr := a.List(ctxA)
+				So(gerr, ShouldBeNil)
 				So(list, ShouldHaveLength, 1)
 				So(list[0].Version, ShouldEqual, 3)
 			})
 
-			Convey("And a patch against the version a client read is a conflict once it is stale", func() {
+			Convey("Then a patch against the version a client read is a conflict once it is stale", func() {
 				So(err, ShouldBeNil)
 				stale := first.Version // the row is now at second.Version
 				staleName := "Twice stale"

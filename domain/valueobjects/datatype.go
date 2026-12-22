@@ -1,6 +1,15 @@
 package valueobjects
 
-import "fmt"
+import (
+	"errors"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errUnknownDataType = errors.New("unknown data type")
+)
 
 // DataType enumerates the soft types an attribute definition can declare.
 type DataType string
@@ -37,29 +46,11 @@ const (
 	DataTypeQuantity DataType = "quantity"
 )
 
-var dataTypes = map[DataType]struct{}{
-	DataTypeBool:     {},
-	DataTypeString:   {},
-	DataTypeText:     {},
-	DataTypeInteger:  {},
-	DataTypeFloat:    {},
-	DataTypeDecimal:  {},
-	DataTypeDate:     {},
-	DataTypeTime:     {},
-	DataTypeDateTime: {},
-	DataTypeEnum:     {},
-	DataTypeURL:      {},
-	DataTypeEmail:    {},
-	DataTypeJSON:     {},
-	DataTypeMedia:    {},
-	DataTypeQuantity: {},
-}
-
 // ParseDataType validates a data type name.
 func ParseDataType(s string) (DataType, error) {
 	dt := DataType(s)
-	if _, ok := dataTypes[dt]; !ok {
-		return "", fmt.Errorf("unknown data type %q", s)
+	if !dt.known() {
+		return "", xerr.New(errUnknownDataType, "unknown data type %q", s)
 	}
 	return dt, nil
 }
@@ -98,4 +89,27 @@ func (d DataType) IsTemporal() bool {
 	default:
 		return false
 	}
+}
+
+// known reports whether d is one of the declared data types.
+func (d DataType) known() bool {
+	switch d {
+	case DataTypeBool,
+		DataTypeString,
+		DataTypeText,
+		DataTypeInteger,
+		DataTypeFloat,
+		DataTypeDecimal,
+		DataTypeDate,
+		DataTypeTime,
+		DataTypeDateTime,
+		DataTypeEnum,
+		DataTypeURL,
+		DataTypeEmail,
+		DataTypeJSON,
+		DataTypeMedia,
+		DataTypeQuantity:
+		return true
+	}
+	return false
 }

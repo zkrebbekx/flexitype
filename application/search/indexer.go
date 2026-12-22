@@ -13,11 +13,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/application/appctx"
 	"github.com/zkrebbekx/flexitype/application/uow"
-
 	domaintypedef "github.com/zkrebbekx/flexitype/domain/typedef"
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
@@ -115,7 +115,8 @@ func (i *Indexer) HandleBatch(ctx context.Context, envs []events.Envelope) error
 	order := make([]key, 0, len(envs))
 	var errs []error
 
-	for _, env := range envs {
+	for i := range envs {
+		env := &envs[i]
 		var p valuePayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			errs = append(errs, fmt.Errorf("decode value event payload: %w", err))
@@ -195,17 +196,18 @@ func (i *Indexer) Rebuild(ctx context.Context, tenant valueobjects.TenantID, typ
 		SearchableValues: make(map[string][]string, len(names)),
 		UpdatedAt:        i.now(),
 	}
-	text := entityID.String()
+	var text strings.Builder
+	text.WriteString(entityID.String())
 	for _, v := range values {
 		name := names[v.AttributeDefinitionID().String()]
 		rendered := v.Value().String()
 		doc.Values[name] = append(doc.Values[name], rendered)
 		if v.Value().DataType().IsTextual() {
-			text += " " + rendered
+			text.WriteString(" " + rendered)
 			doc.SearchableValues[name] = append(doc.SearchableValues[name], rendered)
 		}
 	}
-	doc.Text = text
+	doc.Text = text.String()
 
 	return i.store.Upsert(ctx, doc)
 }

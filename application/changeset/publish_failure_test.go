@@ -13,6 +13,12 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
+// Errors that this file's tests inject.
+var (
+	errBoom                   = errors.New("boom")
+	errChangeSetWasModifiedBy = errors.New("the change-set was modified by someone else")
+)
+
 // TestPublishFailureObserver covers the report a scheduled publish makes when
 // it fails.
 //
@@ -27,7 +33,7 @@ func TestPublishFailureObserver(t *testing.T) {
 
 		Convey("Then reporting a failure is a no-op rather than a panic", func() {
 			So(func() {
-				i.reportPublishFailure(ChangeSet{ID: ulid.New()}, errors.New("boom"))
+				i.reportPublishFailure(ChangeSet{ID: ulid.New()}, errBoom)
 			}, ShouldNotPanic)
 		})
 	})
@@ -42,7 +48,7 @@ func TestPublishFailureObserver(t *testing.T) {
 		})
 
 		Convey("When a set fails to publish", func() {
-			boom := errors.New("attribute was archived")
+			boom := errAttributeWasArchived
 			i.reportPublishFailure(ChangeSet{
 				ID: ulid.New(), Name: "spring pricing", TenantID: valueobjects.DefaultTenant,
 			}, boom)
@@ -92,7 +98,7 @@ func (s *claimStore) List(context.Context, valueobjects.TenantID) ([]ChangeSet, 
 func (s *claimStore) Update(_ context.Context, cs ChangeSet) error {
 	s.updates++
 	if s.failAt == s.updates {
-		return errors.New("the change-set was modified by someone else")
+		return errChangeSetWasModifiedBy
 	}
 	s.states = append(s.states, cs.State)
 	cs.Version++
@@ -140,7 +146,7 @@ func TestPublishTakesTheClaimFirst(t *testing.T) {
 		Convey("When the FIRST compare-and-swap fails", func() {
 			store := &claimStore{cs: base, failAt: 1}
 			i := &Interactor{store: store, values: &applier{}, now: time.Now}
-			err := i.publish(context.Background(), &base)
+			err := i.publishLoaded(context.Background(), &base)
 
 			Convey("Then it stops before the mutations, so nothing is applied", func() {
 				So(err, ShouldNotBeNil)
@@ -151,7 +157,7 @@ func TestPublishTakesTheClaimFirst(t *testing.T) {
 		Convey("When the publish runs with no mutations to apply", func() {
 			store := &claimStore{cs: base}
 			i := &Interactor{store: store, values: &applier{}, now: time.Now}
-			err := i.publish(context.Background(), &base)
+			err := i.publishLoaded(context.Background(), &base)
 
 			Convey("Then it claims first and finalises second", func() {
 				So(err, ShouldBeNil)

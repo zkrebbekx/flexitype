@@ -1,18 +1,24 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/client"
+)
+
+// keyItems is the JSON key of a list response.
+const (
+	keyItems = "items"
 )
 
 // API is the kitchen's HTTP surface: ingredients, dishes and their lines, the
@@ -131,8 +137,10 @@ func (a *API) listIngredients(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, *ing)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	slices.SortFunc(out, func(a, b Ingredient) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: out})
 }
 
 func (a *API) readIngredient(ctx context.Context, entityID string) (*Ingredient, error) {
@@ -145,13 +153,14 @@ func (a *API) readIngredient(ctx context.Context, entityID string) (*Ingredient,
 		byID[id] = name
 	}
 	out := Ingredient{ID: entityID}
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		switch byID[v.AttributeDefinitionID] {
-		case "name":
+		case attrName:
 			out.Name = asString(v.Value)
 		case "supplier":
 			out.Supplier = asString(v.Value)
-		case "pack_price":
+		case attrPackPrice:
 			out.PackPrice = asString(v.Value)
 		case "cost_per_kg":
 			out.CostPerKg = asString(v.Value)
@@ -200,9 +209,9 @@ func (a *API) writeIngredient(ctx context.Context, entityID string, in putIngred
 			TypeDefinitionID: a.ingredientType, Value: raw,
 		})
 	}
-	add("name", jsonString(in.Name))
+	add(attrName, jsonString(in.Name))
 	add("supplier", jsonString(in.Supplier))
-	add("pack_price", jsonString(in.PackPrice))
+	add(attrPackPrice, jsonString(in.PackPrice))
 	if in.PackSize != nil {
 		add("pack_size", quantity(in.PackSize.Magnitude, in.PackSize.Unit))
 	}
@@ -237,7 +246,7 @@ func (a *API) importPriceList(w http.ResponseWriter, r *http.Request) {
 	for i, name := range rows[0] {
 		index[strings.TrimSpace(strings.ToLower(name))] = i
 	}
-	for _, required := range []string{"id", "pack_price"} {
+	for _, required := range []string{"id", attrPackPrice} {
 		if _, ok := index[required]; !ok {
 			writeError(w, http.StatusBadRequest, "the CSV needs an "+required+" column")
 			return
@@ -258,9 +267,9 @@ func (a *API) importPriceList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		in := putIngredientInput{
-			Name:      field("name"),
+			Name:      field(attrName),
 			Supplier:  field("supplier"),
-			PackPrice: field("pack_price"),
+			PackPrice: field(attrPackPrice),
 		}
 		if size, unit := field("pack_size"), field("pack_unit"); size != "" && unit != "" {
 			in.PackSize = &Quantity{Magnitude: size, Unit: unit}
@@ -325,19 +334,21 @@ func (a *API) listDishes(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]Dish, 0, len(page.Items))
 	for _, entity := range page.Items {
-		dish, derr := a.readDish(r.Context(), entity.EntityID, false)
+		dish, derr := a.readDish(r.Context(), entity.EntityID)
 		if derr != nil {
 			a.fail(w, "read dish", derr)
 			return
 		}
 		out = append(out, *dish)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	slices.SortFunc(out, func(a, b Dish) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: out})
 }
 
 func (a *API) getDish(w http.ResponseWriter, r *http.Request) {
-	dish, err := a.readDish(r.Context(), r.PathValue("id"), true)
+	dish, err := a.readDishWithLines(r.Context(), r.PathValue("id"))
 	if err != nil {
 		a.fail(w, "read dish", err)
 		return
@@ -345,7 +356,7 @@ func (a *API) getDish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dish)
 }
 
-func (a *API) readDish(ctx context.Context, entityID string, withLines bool) (*Dish, error) {
+func (a *API) readDish(ctx context.Context, entityID string) (*Dish, error) {
 	values, err := a.c.Entities().Values(ctx, a.dishType, entityID)
 	if err != nil {
 		return nil, err
@@ -358,9 +369,10 @@ func (a *API) readDish(ctx context.Context, entityID string, withLines bool) (*D
 		ID: entityID, Name: map[string]string{}, Description: map[string]string{},
 		Price: map[string]string{},
 	}
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		switch byID[v.AttributeDefinitionID] {
-		case "name":
+		case attrName:
 			out.Name[v.Locale] = asString(v.Value)
 		case "description":
 			out.Description[v.Locale] = asString(v.Value)
@@ -376,22 +388,28 @@ func (a *API) readDish(ctx context.Context, entityID string, withLines bool) (*D
 			out.Allergens = append(out.Allergens, asString(v.Value))
 		case "contains_allergens":
 			out.ContainsAllergens = asBool(v.Value)
-		case "food_cost":
+		case attrFoodCost:
 			out.FoodCost = asString(v.Value)
-		case "line_count":
+		case attrLineCount:
 			out.LineCount = asInt(v.Value)
 		}
 	}
 	out.Margin = marginsFor(out.FoodCost, out.Price)
-
-	if withLines {
-		lines, lerr := a.readLines(ctx, entityID)
-		if lerr != nil {
-			return nil, lerr
-		}
-		out.Lines = lines
-	}
 	return &out, nil
+}
+
+// readDishWithLines reads a dish and its recipe lines.
+func (a *API) readDishWithLines(ctx context.Context, entityID string) (*Dish, error) {
+	dish, err := a.readDish(ctx, entityID)
+	if err != nil {
+		return nil, err
+	}
+	lines, err := a.readLines(ctx, entityID)
+	if err != nil {
+		return nil, err
+	}
+	dish.Lines = lines
+	return dish, nil
 }
 
 // readLines loads a dish's recipe lines and the ingredient each points at.
@@ -406,7 +424,8 @@ func (a *API) readLines(ctx context.Context, dishID string) ([]Line, error) {
 	}
 
 	out := []Line{}
-	for _, link := range links {
+	for k := range links {
+		link := &links[k]
 		if link.Definition.InternalName != relHasLine || link.Role != "parent" {
 			continue
 		}
@@ -416,9 +435,10 @@ func (a *API) readLines(ctx context.Context, dishID string) ([]Line, error) {
 			return nil, verr
 		}
 		line := Line{ID: lineID}
-		for _, v := range values {
+		for i := range values {
+			v := &values[i]
 			switch byID[v.AttributeDefinitionID] {
-			case "quantity":
+			case attrQuantity:
 				line.Quantity = asQuantity(v.Value)
 			case "ingredient_cost":
 				line.CostPerKg = asString(v.Value)
@@ -426,28 +446,33 @@ func (a *API) readLines(ctx context.Context, dishID string) ([]Line, error) {
 				line.LineCost = asString(v.Value)
 			}
 		}
-		if ing, ierr := a.ingredientOf(ctx, lineID); ierr == nil && ing != nil {
+		if ing, found, ierr := a.ingredientOf(ctx, lineID); ierr == nil && found {
 			line.IngredientID = ing.ID
 			line.Ingredient = ing.Name
 		}
 		out = append(out, line)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	slices.SortFunc(out, func(a, b Line) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
 	return out, nil
 }
 
-// ingredientOf resolves the ingredient a line points at.
-func (a *API) ingredientOf(ctx context.Context, lineID string) (*Ingredient, error) {
+// ingredientOf resolves the ingredient a line points at. It reports false
+// when the line links to no ingredient.
+func (a *API) ingredientOf(ctx context.Context, lineID string) (*Ingredient, bool, error) {
 	links, err := a.c.Entities().Relationships(ctx, a.lineType, lineID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	for _, link := range links {
+	for i := range links {
+		link := &links[i]
 		if link.Definition.InternalName == relOfIngredient && link.Role == "child" {
-			return a.readIngredient(ctx, link.Relationship.ParentEntityID)
+			ing, err := a.readIngredient(ctx, link.Relationship.ParentEntityID)
+			return ing, err == nil, err
 		}
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 // putDishInput writes a dish. food_cost and line_count are absent: they are
@@ -462,37 +487,33 @@ type putDishInput struct {
 	ContainsAllergens *bool             `json:"contains_allergens"`
 }
 
-func (a *API) putDish(w http.ResponseWriter, r *http.Request) {
-	var in putDishInput
-	if err := decode(w, r, &in); err != nil {
-		writeError(w, http.StatusBadRequest, "bad request body")
-		return
-	}
-	entityID := r.PathValue("id")
-
-	// A channel or locale the model does not declare is refused here.
-	//
-	// flexitype would accept it: a scope is part of a value's address, not a
-	// closed set, so `price` in channel "dinein" would be written and stored
-	// happily — and then read by nothing, because every read path iterates the
-	// channels the menu knows. A typo would silently price a dish for nobody.
+// unknownScope names the first channel or locale of the input that the
+// model does not declare. It is empty when every scope is known.
+//
+// A channel or locale the model does not declare is refused here.
+//
+// flexitype would accept it: a scope is part of a value's address, not a
+// closed set, so `price` in channel "dinein" would be written and stored
+// happily — and then read by nothing, because every read path iterates the
+// channels the menu knows. A typo would silently price a dish for nobody.
+func (in *putDishInput) unknownScope() string {
 	for channel := range in.Price {
-		if !known(channels, channel) {
-			writeError(w, http.StatusUnprocessableEntity,
-				"unknown channel "+channel+"; this menu prices for "+strings.Join(channels, ", "))
-			return
+		if !known(channels(), channel) {
+			return "unknown channel " + channel + "; this menu prices for " + strings.Join(channels(), ", ")
 		}
 	}
 	for _, byLocale := range []map[string]string{in.Name, in.Description} {
 		for locale := range byLocale {
-			if locale != "" && !known(locales, locale) {
-				writeError(w, http.StatusUnprocessableEntity,
-					"unknown locale "+locale+"; this menu is written in "+strings.Join(locales, ", "))
-				return
+			if locale != "" && !known(locales(), locale) {
+				return "unknown locale " + locale + "; this menu is written in " + strings.Join(locales(), ", ")
 			}
 		}
 	}
+	return ""
+}
 
+// dishBatch is the value writes of one dish input, as one batch.
+func (a *API) dishBatch(entityID string, in *putDishInput) []client.SetValueInput {
 	batch := []client.SetValueInput{}
 	add := func(name, locale, channel string, raw json.RawMessage) {
 		batch = append(batch, client.SetValueInput{
@@ -501,7 +522,7 @@ func (a *API) putDish(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	for locale, text := range in.Name {
-		add("name", locale, "", jsonString(text))
+		add(attrName, locale, "", jsonString(text))
 	}
 	for locale, text := range in.Description {
 		add("description", locale, "", jsonString(text))
@@ -516,12 +537,27 @@ func (a *API) putDish(w http.ResponseWriter, r *http.Request) {
 		add("status", "", "", jsonString(in.Status))
 	}
 	if in.ContainsAllergens != nil {
-		raw, _ := json.Marshal(*in.ContainsAllergens)
-		add("contains_allergens", "", "", raw)
+		add("contains_allergens", "", "", json.RawMessage(strconv.FormatBool(*in.ContainsAllergens)))
 	}
 	for _, allergen := range in.Allergens {
 		add("allergens", "", "", jsonString(allergen))
 	}
+	return batch
+}
+
+func (a *API) putDish(w http.ResponseWriter, r *http.Request) {
+	var in putDishInput
+	if err := decode(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad request body")
+		return
+	}
+	entityID := r.PathValue("id")
+
+	if msg := in.unknownScope(); msg != "" {
+		writeError(w, http.StatusUnprocessableEntity, msg)
+		return
+	}
+	batch := a.dishBatch(entityID, &in)
 	if len(batch) == 0 {
 		writeError(w, http.StatusBadRequest, "nothing to write")
 		return
@@ -534,7 +570,7 @@ func (a *API) putDish(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "write dish", err)
 		return
 	}
-	dish, err := a.readDish(r.Context(), entityID, true)
+	dish, err := a.readDishWithLines(r.Context(), entityID)
 	if err != nil {
 		a.fail(w, "read dish", err)
 		return
@@ -544,12 +580,7 @@ func (a *API) putDish(w http.ResponseWriter, r *http.Request) {
 
 // known reports whether a scope is one the menu declares.
 func known(allowed []string, value string) bool {
-	for _, candidate := range allowed {
-		if candidate == value {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(allowed, value)
 }
 
 // deleteDish withdraws a dish: its values are archived and its links are
@@ -584,25 +615,28 @@ func (a *API) putLine(w http.ResponseWriter, r *http.Request) {
 	}
 	dishID, lineID := r.PathValue("id"), r.PathValue("lineID")
 
-	if _, err := a.c.Values().Set(r.Context(), client.SetValueInput{
-		AttributeDefinitionID: a.lineAttrs["quantity"], EntityID: lineID,
+	_, err := a.c.Values().Set(r.Context(), client.SetValueInput{
+		AttributeDefinitionID: a.lineAttrs[attrQuantity], EntityID: lineID,
 		TypeDefinitionID: a.lineType, Value: quantity(in.Quantity.Magnitude, in.Quantity.Unit),
-	}); err != nil {
+	})
+	if err != nil {
 		a.fail(w, "write line", err)
 		return
 	}
 	// The links are what the rollups traverse. Linking a line to its dish is
 	// what makes the dish's cost include it — no value is written to the dish.
-	if err := a.ensureLink(r.Context(), a.relOfIngredient, in.IngredientID, lineID); err != nil {
+	err = a.ensureLink(r.Context(), a.relOfIngredient, in.IngredientID, lineID)
+	if err != nil {
 		a.fail(w, "link ingredient", err)
 		return
 	}
-	if err := a.ensureLink(r.Context(), a.relHasLine, dishID, lineID); err != nil {
+	err = a.ensureLink(r.Context(), a.relHasLine, dishID, lineID)
+	if err != nil {
 		a.fail(w, "link line", err)
 		return
 	}
 
-	dish, err := a.readDish(r.Context(), dishID, true)
+	dish, err := a.readDishWithLines(r.Context(), dishID)
 	if err != nil {
 		a.fail(w, "read dish", err)
 		return
@@ -617,7 +651,8 @@ func (a *API) deleteLine(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "read line", err)
 		return
 	}
-	for _, link := range links {
+	for i := range links {
+		link := &links[i]
 		if link.Definition.InternalName == relHasLine {
 			if uerr := a.c.Relationships().Unlink(r.Context(), link.Relationship.ID); uerr != nil {
 				a.fail(w, "unlink line", uerr)
@@ -626,7 +661,7 @@ func (a *API) deleteLine(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// The dish's cost follows the link, with nothing written to the dish.
-	dish, err := a.readDish(r.Context(), dishID, true)
+	dish, err := a.readDishWithLines(r.Context(), dishID)
 	if err != nil {
 		a.fail(w, "read dish", err)
 		return
@@ -640,7 +675,8 @@ func (a *API) ensureLink(ctx context.Context, definitionID, parent, child string
 	if err != nil {
 		return err
 	}
-	for _, link := range links {
+	for i := range links {
+		link := &links[i]
 		if link.Relationship.DefinitionID == definitionID &&
 			link.Relationship.ParentEntityID == parent {
 			return nil
@@ -678,7 +714,7 @@ func (a *API) publishDish(w http.ResponseWriter, r *http.Request) {
 		for _, m := range report.Missing {
 			missing = append(missing, m.InternalName)
 		}
-		sort.Strings(missing)
+		slices.Sort(missing)
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"error": map[string]string{
 				"message": "this dish is not ready for the menu: " + strings.Join(missing, ", "),
@@ -688,14 +724,15 @@ func (a *API) publishDish(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if _, err := a.c.Values().Set(r.Context(), client.SetValueInput{
+	_, err = a.c.Values().Set(r.Context(), client.SetValueInput{
 		AttributeDefinitionID: a.dishAttrs["status"], EntityID: dishID,
 		TypeDefinitionID: a.dishType, Value: jsonString("on_menu"),
-	}); err != nil {
+	})
+	if err != nil {
 		a.fail(w, "publish dish", err)
 		return
 	}
-	dish, err := a.readDish(r.Context(), dishID, true)
+	dish, err := a.readDishWithLines(r.Context(), dishID)
 	if err != nil {
 		a.fail(w, "read dish", err)
 		return
@@ -743,20 +780,22 @@ func (a *API) scheduleMenuChange(w http.ResponseWriter, r *http.Request) {
 	}
 	for dishID, byChannel := range in.Prices {
 		for channel, price := range byChannel {
-			if _, aerr := a.c.ChangeSets().AddMutation(r.Context(), cs.ID, client.Mutation{
+			_, aerr := a.c.ChangeSets().AddMutation(r.Context(), cs.ID, client.Mutation{
 				Kind:                  "set",
 				AttributeDefinitionID: a.dishAttrs["price"],
 				EntityID:              dishID,
 				TypeDefinitionID:      a.dishType,
 				Channel:               channel,
 				Value:                 jsonString(price),
-			}); aerr != nil {
+			})
+			if aerr != nil {
 				a.fail(w, "stage a price", aerr)
 				return
 			}
 		}
 	}
-	if _, err := a.c.ChangeSets().Submit(r.Context(), cs.ID); err != nil {
+	_, err = a.c.ChangeSets().Submit(r.Context(), cs.ID)
+	if err != nil {
 		a.fail(w, "submit the menu change", err)
 		return
 	}
@@ -785,7 +824,7 @@ func (a *API) listMenuChanges(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "list menu changes", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": sets})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: sets})
 }
 
 // --- cost history ------------------------------------------------------------
@@ -819,19 +858,20 @@ func (a *API) costHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p := point{Revision: rev.ID, Label: rev.Label, At: rev.CreatedAt}
-		for _, v := range values {
+		for i := range values {
+			v := &values[i]
 			switch v.InternalName {
 			// A revision snapshot renders every value as text, so these two
 			// need no JSON decode.
-			case "food_cost":
+			case attrFoodCost:
 				p.FoodCost = v.Value
-			case "line_count":
+			case attrLineCount:
 				p.LineCount = atoiOrZero(v.Value)
 			}
 		}
 		out = append(out, p)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: out})
 }
 
 // --- helpers -----------------------------------------------------------------
@@ -852,10 +892,17 @@ func decode(w http.ResponseWriter, r *http.Request, dst any) error {
 	return dec.Decode(dst)
 }
 
+// writeJSON encodes body before it writes the header, so a value that cannot be
+// encoded becomes a 500 and not a success status with a broken body.
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
+	raw, err := json.Marshal(body)
+	if err != nil {
+		status = http.StatusInternalServerError
+		raw = []byte(`{"error":"internal error"}`)
+	}
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = w.Write(append(raw, '\n'))
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

@@ -68,14 +68,14 @@ func TestSchemaBundleRoundTrip(t *testing.T) {
 				So(res.RelationshipDefinitions.Created, ShouldEqual, 1)
 				So(res.Dependencies.Created, ShouldEqual, 1)
 
-				reExport, err := dst.Interactors(ctx).Schema().Export(ctx)
-				So(err, ShouldBeNil)
-				orig, _ := json.Marshal(bundle)
-				round, _ := json.Marshal(reExport)
+				reExport, rerr := dst.Interactors(ctx).Schema().Export(ctx)
+				So(rerr, ShouldBeNil)
+				orig := mustJSON(bundle)
+				round := mustJSON(reExport)
 				So(string(round), ShouldEqual, string(orig))
 			})
 
-			Convey("And re-importing is idempotent — nothing is created twice", func() {
+			Convey("Then re-importing is idempotent — nothing is created twice", func() {
 				So(err, ShouldBeNil)
 				res2, err := dst.Interactors(ctx).Schema().Import(ctx, bundle)
 				So(err, ShouldBeNil)

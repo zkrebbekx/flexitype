@@ -3,6 +3,7 @@ package value
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/zkrebbekx/flexitype/application/appctx"
 	"github.com/zkrebbekx/flexitype/application/fieldacl"
@@ -55,12 +56,24 @@ func (g *requiredGate) add(ref entityRef) {
 // noteWrite records that a caller wrote to an entity, and arms the
 // end-of-transaction check.
 //
-// Internal writes are excluded. The materializer writes computed values in its
-// own transaction, and gating those would make a recompute fail whenever the
-// entity happened to be incomplete — turning a reporting gap into a broken
-// derived value. The requirement is about what a CALLER submits.
-func (i *Interactor) noteWrite(c *uow.Collector, tx db.Transactor, ref entityRef, internal bool) {
-	i.noteWriteFull(c, tx, ref, internal, false)
+// Callers skip internal writes. The materializer writes computed values in
+// its own transaction, and gating those would make a recompute fail whenever
+// the entity happened to be incomplete — turning a reporting gap into a
+// broken derived value. The requirement is about what a CALLER submits.
+func (i *Interactor) noteWrite(c *uow.Collector, tx db.Transactor, ref entityRef) {
+	if c == nil {
+		return
+	}
+	gate, _ := c.Stash(requiredGateKey, func() any {
+		return &requiredGate{seen: make(map[entityRef]bool, 1)}
+	}).(*requiredGate)
+	if gate == nil {
+		return
+	}
+	gate.add(ref)
+	c.CheckBeforeCommitOnce(requiredGateKey, func(ctx context.Context) error {
+		return i.enforceRequiredOnWrite(ctx, tx, gate)
+	})
 }
 
 // noteRemoval records a removal, and what it took away.
@@ -93,9 +106,8 @@ func (i *Interactor) noteRemoval(
 	tx db.Transactor,
 	ref entityRef,
 	removed *domainvalue.AttributeValue,
-	internal bool,
 ) {
-	if c == nil || internal || removed == nil {
+	if c == nil || removed == nil {
 		return
 	}
 	gate, _ := c.Stash(requiredGateKey, func() any {
@@ -115,25 +127,6 @@ func (i *Interactor) noteRemoval(
 	})
 }
 
-func (i *Interactor) noteWriteFull(c *uow.Collector, tx db.Transactor, ref entityRef, internal, fullView bool) {
-	if c == nil || internal {
-		return
-	}
-	if fullView {
-		ref.fullView = true
-	}
-	gate, _ := c.Stash(requiredGateKey, func() any {
-		return &requiredGate{seen: make(map[entityRef]bool, 1)}
-	}).(*requiredGate)
-	if gate == nil {
-		return
-	}
-	gate.add(ref)
-	c.CheckBeforeCommitOnce(requiredGateKey, func(ctx context.Context) error {
-		return i.enforceRequiredOnWrite(ctx, tx, gate)
-	})
-}
-
 // enforceRequiredOnWrite refuses the transaction when an entity it wrote to
 // leaves a dependency's demand unmet.
 //
@@ -146,8 +139,6 @@ func (i *Interactor) enforceRequiredOnWrite(ctx context.Context, tx db.Transacto
 	if gate == nil || len(gate.order) == 0 {
 		return nil
 	}
-	attrs := i.attrs.WithTx(tx)
-	typeDefs := i.typeDefs.WithTx(tx)
 	deps := i.deps.WithTx(tx)
 
 	// One question, once per transaction: does this tenant have any rule that
@@ -175,140 +166,185 @@ func (i *Interactor) enforceRequiredOnWrite(ctx context.Context, tx db.Transacto
 	for _, d := range blocking {
 		candidates[d.TargetAttributeID()] = true
 	}
-	// Asserted, not tested: everywhere else in this package the same
-	// assertion is unchecked. Returning nil on a failed assertion would make
-	// enforcement disappear silently on a backend that does not satisfy it,
-	// which is the one failure mode a rule that refuses writes must not have.
-	reads := i.values.WithTx(tx).(appctx.ValueReader)
+	// ReaderOf fails closed: a backend without the read view refuses the
+	// write, so enforcement never disappears silently.
+	reads, err := appctx.ReaderOf(i.values.WithTx(tx))
+	if err != nil {
+		return err
+	}
 
-	// One transaction commonly writes many entities of the same type — an
-	// import chunk writes hundreds — so the schema walk is done once per type.
-	schemas := make(map[valueobjects.TypeDefinitionID][]*domainattribute.Definition, 1)
-	targeting := make(map[valueobjects.AttributeDefinitionID][]*domaindependency.Dependency, 1)
-
+	rc := &requiredCheck{
+		i:          i,
+		tx:         tx,
+		gate:       gate,
+		attrs:      i.attrs.WithTx(tx),
+		typeDefs:   i.typeDefs.WithTx(tx),
+		deps:       deps,
+		reads:      reads,
+		candidates: candidates,
+		// One transaction commonly writes many entities of the same type — an
+		// import chunk writes hundreds — so the schema walk is done once per
+		// type.
+		schemas:   make(map[valueobjects.TypeDefinitionID][]*domainattribute.Definition, 1),
+		targeting: make(map[valueobjects.AttributeDefinitionID][]*domaindependency.Dependency, 1),
+	}
 	for _, ref := range gate.order {
-		values, err := reads.ListByEntity(ctx, domainvalue.EntityKey{
-			TenantID:         ref.tenant,
-			TypeDefinitionID: ref.typeID,
-			EntityID:         ref.entity,
-		})
-		if err != nil {
-			return fmt.Errorf("load entity values: %w", err)
-		}
-		// An entity with nothing left is one that was deleted, not one that is
-		// incomplete. Refusing here would make an entity with a matched
-		// requirement impossible to remove.
-		if len(values) == 0 {
-			continue
-		}
-		// Resolve against the caller's READABLE values, which is what every
-		// other path that resolves a dependency does — completeness and the
-		// effective schema both filter, and both say why: a rule keyed on a
-		// value the caller cannot see turns the answer into an oracle over
-		// that value.
-		//
-		// This gate is a louder oracle than a report, because it answers with
-		// a refusal on a write to ANY attribute of the entity. Reading raw
-		// values here also made the gate disagree with the effective schema,
-		// which told the same caller the attribute was not required and then
-		// watched the write be refused for that requirement. A validation
-		// feature whose description and enforcement disagree is the specific
-		// failure this codebase keeps paying for.
-		//
-		// The cost is stated rather than hidden: a principal who cannot see a
-		// rule's source can write a state that principal cannot see is
-		// forbidden. That is the same trade the read paths already make, and
-		// it is the one that keeps the three answers consistent.
-		if !ref.fullView {
-			values, err = i.readableOnly(ctx, tx, values)
-			if err != nil {
-				return err
-			}
-		}
-		filled := make(map[valueobjects.AttributeDefinitionID][]valueobjects.Value, len(values))
-		for _, av := range values {
-			id := av.AttributeDefinitionID()
-			filled[id] = append(filled[id], av.Value())
-		}
-
-		schema, err := gateSchema(ctx, typeDefs, attrs, schemas, ref.typeID)
-		if err != nil {
+		if err := rc.checkEntity(ctx, ref); err != nil {
 			return err
-		}
-		for _, a := range schema {
-			// Not a target of any blocking rule in this tenant — the common
-			// case for all but a handful of attributes.
-			if !candidates[a.ID()] {
-				continue
-			}
-			// An attribute the caller may not read is skipped entirely, the
-			// same way completeness leaves it out of Missing. With the value
-			// set filtered above, a restricted attribute always looks absent,
-			// so enforcing it would refuse every write this caller makes to
-			// the entity, for a requirement it cannot see, name or satisfy.
-			if !ref.fullView && !uow.AccessFromContext(ctx).CanRead(a.InternalName()) {
-				continue
-			}
-			targets, ok := targeting[a.ID()]
-			if !ok {
-				targets, err = deps.ListByTarget(ctx, a.ID())
-				if err != nil {
-					return fmt.Errorf("load dependencies: %w", err)
-				}
-				targeting[a.ID()] = targets
-			}
-			if len(targets) == 0 {
-				continue
-			}
-			// The same resolver every other path uses, with the caller's own
-			// facts and the tenant-local day, so a rule cannot mean one thing
-			// to the gate and another to the report that describes it.
-			eff, err := domaindependency.ResolveEffectiveWithContext(
-				a, targets, filled, uow.ContextValuesFromContext(ctx), uow.LocalNow(ctx))
-			if err != nil {
-				return err
-			}
-			// Only a MATCHED dependency asking for on_write blocks. An
-			// attribute's own declared required flag never reaches here,
-			// because the resolver raises the mode only for a dependency that
-			// demanded the value — see EffectiveSchema.RequiredEnforcement.
-			if !eff.Required ||
-				eff.RequiredEnforcement.Or(domaindependency.DefaultEnforcement) != domaindependency.EnforceOnWrite {
-				continue
-			}
-			if _, ok := filled[a.ID()]; ok {
-				continue
-			}
-			// A removal is judged on the TRANSITION it caused. If the entity
-			// was already violating this rule before, the removal did not
-			// create the state and refusing would answer a question about
-			// values the caller may not be able to read — see noteRemoval.
-			if ref.fullView {
-				was, berr := violatedBefore(ctx, a, targets, filled, gate.removed[ref.entity])
-				if berr != nil {
-					return berr
-				}
-				if was {
-					continue
-				}
-			}
-			// An unreadable attribute is never named. Completeness already
-			// leaves such a name out of Missing, and a refusal that prints it
-			// discloses exactly what the field ACL hides.
-			if !uow.AccessFromContext(ctx).CanRead(a.InternalName()) {
-				return domainerrors.NewDependencyViolation(
-					"an attribute dependency requires a value this entity does not have",
-					"entity", ref.entity.String(),
-				)
-			}
-			return domainerrors.NewDependencyViolation(
-				fmt.Sprintf("an attribute dependency requires a value for %q", a.InternalName()),
-				"attribute", a.InternalName(),
-				"entity", ref.entity.String(),
-			)
 		}
 	}
 	return nil
+}
+
+// requiredCheck is the state of one end-of-transaction required-on-write
+// check.
+type requiredCheck struct {
+	i          *Interactor
+	tx         db.Transactor
+	gate       *requiredGate
+	attrs      domainattribute.Repository
+	typeDefs   domaintypedef.Repository
+	deps       domaindependency.Repository
+	reads      appctx.ValueReader
+	candidates map[valueobjects.AttributeDefinitionID]bool
+	schemas    map[valueobjects.TypeDefinitionID][]*domainattribute.Definition
+	targeting  map[valueobjects.AttributeDefinitionID][]*domaindependency.Dependency
+}
+
+// checkEntity checks one written entity against the blocking rules.
+func (rc *requiredCheck) checkEntity(ctx context.Context, ref entityRef) error {
+	values, err := rc.reads.ListByEntity(ctx, domainvalue.EntityKey{
+		TenantID:         ref.tenant,
+		TypeDefinitionID: ref.typeID,
+		EntityID:         ref.entity,
+	})
+	if err != nil {
+		return fmt.Errorf("load entity values: %w", err)
+	}
+	// An entity with nothing left is one that was deleted, not one that is
+	// incomplete. Refusing here would make an entity with a matched
+	// requirement impossible to remove.
+	if len(values) == 0 {
+		return nil
+	}
+	// Resolve against the caller's READABLE values, which is what every other
+	// path that resolves a dependency does — completeness and the effective
+	// schema both filter, and both say why: a rule keyed on a value the caller
+	// cannot see turns the answer into an oracle over that value.
+	//
+	// This gate is a louder oracle than a report, because it answers with a
+	// refusal on a write to ANY attribute of the entity. Reading raw values
+	// here also made the gate disagree with the effective schema, which told
+	// the same caller the attribute was not required and then watched the
+	// write be refused for that requirement. A validation feature whose
+	// description and enforcement disagree is the specific failure this
+	// codebase keeps paying for.
+	//
+	// The cost is stated rather than hidden: a principal who cannot see a
+	// rule's source can write a state that principal cannot see is forbidden.
+	// That is the same trade the read paths already make, and it is the one
+	// that keeps the three answers consistent.
+	if !ref.fullView {
+		values, err = rc.i.readableOnly(ctx, rc.tx, values)
+		if err != nil {
+			return err
+		}
+	}
+	filled := make(map[valueobjects.AttributeDefinitionID][]valueobjects.Value, len(values))
+	for _, av := range values {
+		id := av.AttributeDefinitionID()
+		filled[id] = append(filled[id], av.Value())
+	}
+
+	schema, err := gateSchema(ctx, rc.typeDefs, rc.attrs, rc.schemas, ref.typeID)
+	if err != nil {
+		return err
+	}
+	for _, a := range schema {
+		if err := rc.checkAttribute(ctx, ref, a, filled); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkAttribute refuses the write when a matched on_write rule demands a
+// value for a that the entity does not hold.
+func (rc *requiredCheck) checkAttribute(ctx context.Context, ref entityRef, a *domainattribute.Definition, filled map[valueobjects.AttributeDefinitionID][]valueobjects.Value) error {
+	// Not a target of any blocking rule in this tenant — the common case for
+	// all but a handful of attributes.
+	if !rc.candidates[a.ID()] {
+		return nil
+	}
+	// An attribute the caller may not read is skipped entirely, the same way
+	// completeness leaves it out of Missing. With the value set filtered
+	// above, a restricted attribute always looks absent, so enforcing it
+	// would refuse every write this caller makes to the entity, for a
+	// requirement it cannot see, name or satisfy.
+	if !ref.fullView && !uow.AccessFromContext(ctx).CanRead(a.InternalName()) {
+		return nil
+	}
+	targets, err := rc.targetsOf(ctx, a.ID())
+	if err != nil || len(targets) == 0 {
+		return err
+	}
+	// The same resolver every other path uses, with the caller's own facts
+	// and the tenant-local day, so a rule cannot mean one thing to the gate
+	// and another to the report that describes it.
+	eff, err := domaindependency.ResolveEffectiveWithContext(
+		a, targets, filled, uow.ContextValuesFromContext(ctx), uow.LocalNow(ctx))
+	if err != nil {
+		return err
+	}
+	// Only a MATCHED dependency asking for on_write blocks. An attribute's
+	// own declared required flag never reaches here, because the resolver
+	// raises the mode only for a dependency that demanded the value — see
+	// EffectiveSchema.RequiredEnforcement.
+	if !eff.Required ||
+		eff.RequiredEnforcement.Or(domaindependency.DefaultEnforcement) != domaindependency.EnforceOnWrite {
+		return nil
+	}
+	if _, ok := filled[a.ID()]; ok {
+		return nil
+	}
+	// A removal is judged on the TRANSITION it caused. If the entity was
+	// already violating this rule before, the removal did not create the
+	// state and refusing would answer a question about values the caller may
+	// not be able to read — see noteRemoval.
+	if ref.fullView {
+		was, err := violatedBefore(ctx, a, targets, filled, rc.gate.removed[ref.entity])
+		if err != nil || was {
+			return err
+		}
+	}
+	// An unreadable attribute is never named. Completeness already leaves
+	// such a name out of Missing, and a refusal that prints it discloses
+	// exactly what the field ACL hides.
+	if !uow.AccessFromContext(ctx).CanRead(a.InternalName()) {
+		return domainerrors.NewDependencyViolation(
+			"an attribute dependency requires a value this entity does not have",
+			"entity", ref.entity.String(),
+		)
+	}
+	return domainerrors.NewDependencyViolation(
+		fmt.Sprintf("an attribute dependency requires a value for %q", a.InternalName()),
+		"attribute", a.InternalName(),
+		"entity", ref.entity.String(),
+	)
+}
+
+// targetsOf is the dependencies targeting an attribute, read once per
+// transaction.
+func (rc *requiredCheck) targetsOf(ctx context.Context, id valueobjects.AttributeDefinitionID) ([]*domaindependency.Dependency, error) {
+	if targets, ok := rc.targeting[id]; ok {
+		return targets, nil
+	}
+	targets, err := rc.deps.ListByTarget(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("load dependencies: %w", err)
+	}
+	rc.targeting[id] = targets
+	return targets, nil
 }
 
 // violatedBefore reports whether this rule was ALREADY unsatisfied before the
@@ -329,9 +365,7 @@ func violatedBefore(
 		return false, nil
 	}
 	before := make(map[valueobjects.AttributeDefinitionID][]valueobjects.Value, len(filled)+1)
-	for id, vs := range filled {
-		before[id] = vs
-	}
+	maps.Copy(before, filled)
 	for _, av := range removed {
 		id := av.AttributeDefinitionID()
 		before[id] = append(before[id], av.Value())

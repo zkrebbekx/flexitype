@@ -91,33 +91,6 @@ const MaxTenantLabels = 100
 // drop: an operator has to be able to tell "no traffic" from "not labelled".
 const OverflowTenantLabel = "other"
 
-// tenantLabel maps a tenant id to the label to record under, admitting new
-// ids until the cap is reached.
-func (m *Metrics) tenantLabel(tenant string) string {
-	m.mu.RLock()
-	known := m.tenantLabels[tenant]
-	full := len(m.tenantLabels) >= MaxTenantLabels
-	m.mu.RUnlock()
-	if known {
-		return tenant
-	}
-	if full {
-		return OverflowTenantLabel
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	// Re-check under the write lock: another request may have taken the last
-	// slot in between.
-	if m.tenantLabels[tenant] {
-		return tenant
-	}
-	if len(m.tenantLabels) >= MaxTenantLabels {
-		return OverflowTenantLabel
-	}
-	m.tenantLabels[tenant] = true
-	return tenant
-}
-
 // CountTenantRequest records one authenticated request for a tenant. Safe
 // on a nil Metrics.
 func (m *Metrics) CountTenantRequest(tenant string) {
@@ -153,6 +126,9 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 		m.httpInFlight.Inc()
 		defer m.httpInFlight.Dec()
 
+		// It measures elapsed time, which needs the real monotonic clock. A pinned
+		// evaluation clock would report every duration as zero.
+		// ast-grep-ignore: no-time-now-in-library
 		start := time.Now()
 		rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
@@ -162,6 +138,9 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 			route = "unmatched"
 		}
 		m.httpRequests.WithLabelValues(r.Method, route, statusClass(rec.status)).Inc()
+		// It measures elapsed time, which needs the real monotonic clock. A pinned
+		// evaluation clock would report every duration as zero.
+		// ast-grep-ignore: no-time-now-in-library
 		m.httpDuration.WithLabelValues(r.Method, route).Observe(time.Since(start).Seconds())
 	})
 }
@@ -185,6 +164,7 @@ func statusClass(code int) string {
 
 type statusWriter struct {
 	http.ResponseWriter
+
 	status int
 }
 
@@ -217,43 +197,77 @@ type DeliveryDepth = deliverystats.Depth
 // registry queries stats.Snapshot when Prometheus scrapes, so the gauges
 // are always fresh without a background poller.
 func (m *Metrics) RegisterDeliveryCollector(stats DeliveryStats) {
-	m.registry.MustRegister(&deliveryCollector{stats: stats})
+	m.registry.MustRegister(newDeliveryCollector(stats))
+}
+
+// tenantLabel maps a tenant id to the label to record under, admitting new
+// ids until the cap is reached.
+func (m *Metrics) tenantLabel(tenant string) string {
+	m.mu.RLock()
+	known := m.tenantLabels[tenant]
+	full := len(m.tenantLabels) >= MaxTenantLabels
+	m.mu.RUnlock()
+	if known {
+		return tenant
+	}
+	if full {
+		return OverflowTenantLabel
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Re-check under the write lock: another request may have taken the last
+	// slot in between.
+	if m.tenantLabels[tenant] {
+		return tenant
+	}
+	if len(m.tenantLabels) >= MaxTenantLabels {
+		return OverflowTenantLabel
+	}
+	m.tenantLabels[tenant] = true
+	return tenant
 }
 
 type deliveryCollector struct {
 	stats DeliveryStats
+
+	outboxPending, outboxParked, deliveries, oldestPending *prometheus.Desc
 }
 
-var (
-	outboxPendingDesc = prometheus.NewDesc(
-		"flexitype_outbox_pending",
-		"Undispatched envelopes the relay will still retry. Excludes parked envelopes.", nil, nil)
-	// Parked envelopes are committed changes no external consumer has seen,
-	// waiting for an operator redrive. Alert on non-zero: nothing but
-	// POST /admin/outbox/redrive moves them, and the parked retention
-	// eventually deletes them.
-	outboxParkedDesc = prometheus.NewDesc(
-		"flexitype_outbox_parked",
-		"Envelopes parked after exhausting their retry budget, awaiting an operator redrive.", nil, nil)
-	deliveriesDesc = prometheus.NewDesc(
-		"flexitype_webhook_deliveries", "Webhook deliveries by status.", []string{"status"}, nil)
-	// The expansion lag: how long the oldest undispatched envelope has been
-	// waiting. A depth alone cannot tell a healthy backlog from a stalled
-	// relay — 500 pending is normal under load and alarming if the oldest of
-	// them is an hour old. Alert on this, not on the count.
-	oldestPendingDesc = prometheus.NewDesc(
-		"flexitype_outbox_oldest_pending_seconds",
-		"Age of the oldest undispatched envelope, in seconds. 0 when none is pending.", nil, nil)
-)
+func newDeliveryCollector(stats DeliveryStats) *deliveryCollector {
+	return &deliveryCollector{
+		stats: stats,
+		outboxPending: prometheus.NewDesc(
+			"flexitype_outbox_pending",
+			"Undispatched envelopes the relay will still retry. Excludes parked envelopes.", nil, nil),
+		// Parked envelopes are committed changes no external consumer has
+		// seen, waiting for an operator redrive. Alert on non-zero: nothing
+		// but POST /admin/outbox/redrive moves them, and the parked retention
+		// eventually deletes them.
+		outboxParked: prometheus.NewDesc(
+			"flexitype_outbox_parked",
+			"Envelopes parked after exhausting their retry budget, awaiting an operator redrive.", nil, nil),
+		deliveries: prometheus.NewDesc(
+			"flexitype_webhook_deliveries", "Webhook deliveries by status.", []string{"status"}, nil),
+		// The expansion lag: how long the oldest undispatched envelope has
+		// been waiting. A depth alone cannot tell a healthy backlog from a
+		// stalled relay — 500 pending is normal under load and alarming if
+		// the oldest of them is an hour old. Alert on this, not on the count.
+		oldestPending: prometheus.NewDesc(
+			"flexitype_outbox_oldest_pending_seconds",
+			"Age of the oldest undispatched envelope, in seconds. 0 when none is pending.", nil, nil),
+	}
+}
 
 func (c *deliveryCollector) Describe(ch chan<- *prometheus.Desc) {
-	ch <- outboxPendingDesc
-	ch <- outboxParkedDesc
-	ch <- deliveriesDesc
-	ch <- oldestPendingDesc
+	ch <- c.outboxPending
+	ch <- c.outboxParked
+	ch <- c.deliveries
+	ch <- c.oldestPending
 }
 
 func (c *deliveryCollector) Collect(ch chan<- prometheus.Metric) {
+	// prometheus.Collector.Collect takes no context. The timeout bounds the scrape.
+	// ast-grep-ignore: no-context-background-in-library
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	depth, err := c.stats.Snapshot(ctx)
@@ -262,11 +276,11 @@ func (c *deliveryCollector) Collect(ch chan<- prometheus.Metric) {
 		// simply omit the gauges this round.
 		return
 	}
-	ch <- prometheus.MustNewConstMetric(outboxPendingDesc, prometheus.GaugeValue, float64(depth.OutboxPending))
-	ch <- prometheus.MustNewConstMetric(outboxParkedDesc, prometheus.GaugeValue, float64(depth.OutboxParked))
-	ch <- prometheus.MustNewConstMetric(oldestPendingDesc, prometheus.GaugeValue, depth.OldestPendingAge.Seconds())
+	ch <- prometheus.MustNewConstMetric(c.outboxPending, prometheus.GaugeValue, float64(depth.OutboxPending))
+	ch <- prometheus.MustNewConstMetric(c.outboxParked, prometheus.GaugeValue, float64(depth.OutboxParked))
+	ch <- prometheus.MustNewConstMetric(c.oldestPending, prometheus.GaugeValue, depth.OldestPendingAge.Seconds())
 	for _, status := range []string{"pending", "inflight", "delivered", "dead"} {
-		ch <- prometheus.MustNewConstMetric(deliveriesDesc, prometheus.GaugeValue,
+		ch <- prometheus.MustNewConstMetric(c.deliveries, prometheus.GaugeValue,
 			float64(depth.DeliveriesByStatus[status]), status)
 	}
 }

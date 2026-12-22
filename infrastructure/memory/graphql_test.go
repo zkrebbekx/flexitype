@@ -19,8 +19,8 @@ import (
 )
 
 // gqlData navigates a GraphQL result's data as nested maps/slices.
-func gqlData(res interface{}) map[string]interface{} {
-	m, ok := res.(map[string]interface{})
+func gqlData(res any) map[string]any {
+	m, ok := res.(map[string]any)
 	So(ok, ShouldBeTrue)
 	return m
 }
@@ -95,19 +95,19 @@ func TestGraphQLReadAPI(t *testing.T) {
 
 			Convey("Then the connection wraps the matching product and its nested supplier", func() {
 				So(res.Errors, ShouldBeEmpty)
-				conn := gqlData(res.Data)["product"].(map[string]interface{})
+				conn := as[map[string]any](gqlData(res.Data)["product"])
 				So(conn["totalCount"], ShouldEqual, 1)
-				edges := conn["edges"].([]interface{})
+				edges := as[[]any](conn["edges"])
 				So(len(edges), ShouldEqual, 1)
-				edge := edges[0].(map[string]interface{})
+				edge := as[map[string]any](edges[0])
 				So(edge["cursor"], ShouldNotBeNil)
-				node := edge["node"].(map[string]interface{})
+				node := as[map[string]any](edge["node"])
 				So(node["entityId"], ShouldEqual, "prod1")
 				So(node["name"], ShouldEqual, "Widget")
-				sConn := node["suppliers"].(map[string]interface{})
-				sEdges := sConn["edges"].([]interface{})
+				sConn := as[map[string]any](node["suppliers"])
+				sEdges := as[[]any](sConn["edges"])
 				So(len(sEdges), ShouldEqual, 1)
-				So(sEdges[0].(map[string]interface{})["node"].(map[string]interface{})["region"], ShouldEqual, "EU")
+				So(as[map[string]any](as[map[string]any](sEdges[0])["node"])["region"], ShouldEqual, "EU")
 			})
 		})
 
@@ -116,18 +116,18 @@ func TestGraphQLReadAPI(t *testing.T) {
 
 			Convey("Then the first page reports more and a cursor resumes the next", func() {
 				So(page1.Errors, ShouldBeEmpty)
-				c1 := gqlData(page1.Data)["product"].(map[string]interface{})
+				c1 := as[map[string]any](gqlData(page1.Data)["product"])
 				So(c1["totalCount"], ShouldEqual, 2)
-				pi := c1["pageInfo"].(map[string]interface{})
+				pi := as[map[string]any](c1["pageInfo"])
 				So(pi["hasNextPage"], ShouldBeTrue)
-				cursor := pi["endCursor"].(string)
-				So(len(gqlData(page1.Data)["product"].(map[string]interface{})["edges"].([]interface{})), ShouldEqual, 1)
+				cursor := as[string](pi["endCursor"])
+				So(len(as[[]any](as[map[string]any](gqlData(page1.Data)["product"])["edges"])), ShouldEqual, 1)
 
 				page2 := exec(ctx, `{ product(first: 5, after: "`+cursor+`") { pageInfo { hasNextPage } edges { node { entityId } } } }`)
 				So(page2.Errors, ShouldBeEmpty)
-				c2 := gqlData(page2.Data)["product"].(map[string]interface{})
-				So(c2["pageInfo"].(map[string]interface{})["hasNextPage"], ShouldBeFalse)
-				So(len(c2["edges"].([]interface{})), ShouldEqual, 1)
+				c2 := as[map[string]any](gqlData(page2.Data)["product"])
+				So(as[map[string]any](c2["pageInfo"])["hasNextPage"], ShouldBeFalse)
+				So(len(as[[]any](c2["edges"])), ShouldEqual, 1)
 			})
 		})
 
@@ -168,12 +168,12 @@ func TestGraphQLReadAPI(t *testing.T) {
 			Convey("Then it reflects only this tenant's types", func() {
 				So(res.Errors, ShouldBeEmpty)
 				data := gqlData(res.Data)
-				schema := data["__schema"].(map[string]interface{})
-				qt := schema["queryType"].(map[string]interface{})
-				fields := qt["fields"].([]interface{})
+				schema := as[map[string]any](data["__schema"])
+				qt := as[map[string]any](schema["queryType"])
+				fields := as[[]any](qt["fields"])
 				names := map[string]bool{}
 				for _, f := range fields {
-					names[f.(map[string]interface{})["name"].(string)] = true
+					names[as[string](as[map[string]any](f)["name"])] = true
 				}
 				So(names["product"], ShouldBeTrue)
 				So(names["supplier"], ShouldBeTrue)
@@ -190,12 +190,12 @@ func TestGraphQLReadAPI(t *testing.T) {
 			Convey("Then it sees only its own type, not the first tenant's", func() {
 				So(res.Errors, ShouldBeEmpty)
 				data := gqlData(res.Data)
-				schema := data["__schema"].(map[string]interface{})
-				qt := schema["queryType"].(map[string]interface{})
-				fields := qt["fields"].([]interface{})
+				schema := as[map[string]any](data["__schema"])
+				qt := as[map[string]any](schema["queryType"])
+				fields := as[[]any](qt["fields"])
 				names := map[string]bool{}
 				for _, f := range fields {
-					names[f.(map[string]interface{})["name"].(string)] = true
+					names[as[string](as[map[string]any](f)["name"])] = true
 				}
 				So(names["gadget"], ShouldBeTrue)
 				So(names["product"], ShouldBeFalse)
@@ -241,11 +241,11 @@ func TestGraphQLIntrospectionRespectsTheFieldACL(t *testing.T) {
 		introspect := func(c context.Context) []string {
 			res := exec(c, `{ __type(name: "Employee") { fields { name } } }`)
 			So(res.Errors, ShouldBeEmpty)
-			typ, ok := gqlData(res.Data)["__type"].(map[string]interface{})
+			typ, ok := gqlData(res.Data)["__type"].(map[string]any)
 			So(ok, ShouldBeTrue)
 			var names []string
-			for _, f := range typ["fields"].([]interface{}) {
-				names = append(names, f.(map[string]interface{})["name"].(string))
+			for _, f := range as[[]any](typ["fields"]) {
+				names = append(names, as[string](as[map[string]any](f)["name"]))
 			}
 			return names
 		}

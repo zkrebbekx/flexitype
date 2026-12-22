@@ -118,7 +118,8 @@ func (f *rollupFixture) link(defID, parent, child string) {
 func (f *rollupFixture) value(typeID, entity, attrID string) string {
 	values, err := f.svc.Interactors(f.ctx).Values().ListByEntity(f.ctx, typeID, entity)
 	So(err, ShouldBeNil)
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		if v.AttributeDefinitionID.String() == attrID {
 			raw, merr := json.Marshal(v.Value)
 			So(merr, ShouldBeNil)
@@ -128,16 +129,15 @@ func (f *rollupFixture) value(typeID, entity, attrID string) string {
 	return ""
 }
 
-// runComputedRollups covers the rollup evaluator.
+// computedRollupsScenario covers the rollup evaluator.
 //
 // A rollup aggregates one attribute across the entities a relationship
 // reaches. It was refused for a release — declared in the API, described in
 // the OpenAPI document, exported by both SDKs, and rejected by the service —
 // so a schema author could model a total and never receive one.
-func runComputedRollups(t *testing.T, label string, setup func() *flexitype.Service) {
+func computedRollupsScenario(t *testing.T, setup func() *flexitype.Service) func() {
 	t.Helper()
-
-	Convey("Given a dish whose cost rolls up from its ingredients ("+label+")", t, func() {
+	return func() {
 		f := newRollupFixture(t, setup())
 
 		f.set(f.costPerKg, f.ingredient, "flour", `"1.20"`)
@@ -187,7 +187,8 @@ func runComputedRollups(t *testing.T, label string, setup func() *flexitype.Serv
 			links, err := f.svc.Interactors(f.ctx).Relationships().ListByEntity(f.ctx, "line-butter")
 			So(err, ShouldBeNil)
 			removed := false
-			for _, link := range links {
+			for i := range links {
+				link := &links[i]
 				if link.Definition.InternalName == "has_line" {
 					_, uerr := f.svc.Interactors(f.ctx).Relationships().Unlink(f.ctx,
 						link.Relationship.ID.String())
@@ -232,7 +233,8 @@ func runComputedRollups(t *testing.T, label string, setup func() *flexitype.Serv
 		Convey("When an ingredient's price is removed", func() {
 			values, err := f.svc.Interactors(f.ctx).Values().ListByEntity(f.ctx, f.ingredient, "butter")
 			So(err, ShouldBeNil)
-			for _, v := range values {
+			for i := range values {
+				v := &values[i]
 				if v.AttributeDefinitionID.String() == f.costPerKg {
 					_, rerr := f.svc.Interactors(f.ctx).Values().Remove(f.ctx, v.ID.String())
 					So(rerr, ShouldBeNil)
@@ -244,7 +246,7 @@ func runComputedRollups(t *testing.T, label string, setup func() *flexitype.Serv
 				So(f.value(f.dish, "shortcrust", f.foodCost), ShouldEqual, `"0.6"`)
 			})
 		})
-	})
+	}
 }
 
 // foodCostSourceForEmptyDish gives an empty dish one plain value, so it exists
@@ -257,7 +259,8 @@ func (f *rollupFixture) foodCostSourceForEmptyDish() string {
 		// Created once per fixture; a second call reuses it.
 		attrs, lerr := f.svc.Interactors(f.ctx).TypeDefinitions().EffectiveAttributes(f.ctx, f.dish)
 		So(lerr, ShouldBeNil)
-		for _, a := range attrs {
+		for i := range attrs {
+			a := &attrs[i]
 			if a.Attribute.InternalName == "note" {
 				return a.Attribute.ID.String()
 			}
@@ -269,9 +272,9 @@ func (f *rollupFixture) foodCostSourceForEmptyDish() string {
 
 // TestComputedRollups runs the scenarios against the in-memory backend.
 func TestComputedRollups(t *testing.T) {
-	runComputedRollups(t, "memory", func() *flexitype.Service {
+	Convey("Given a dish whose cost rolls up from its ingredients (memory)", t, computedRollupsScenario(t, func() *flexitype.Service {
 		return flexitype.NewInMemory()
-	})
+	}))
 }
 
 // TestComputedRollupsPostgres re-runs them against Postgres, where the
@@ -284,10 +287,10 @@ func TestComputedRollupsPostgres(t *testing.T) {
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runComputedRollups(t, "postgres", func() *flexitype.Service {
+	Convey("Given a dish whose cost rolls up from its ingredients (postgres)", t, computedRollupsScenario(t, func() *flexitype.Service {
 		truncateAll(t, pool, svc)
 		return svc
-	})
+	}))
 }
 
 // TestRollupDefinitionIsResolved covers the guard at definition time.

@@ -13,22 +13,21 @@ import (
 )
 
 // call drives the merchant API with the console credential.
-func call(handler http.Handler, method, path, body string) (int, map[string]any, string) {
+func call(handler http.Handler, method, path, body string) (status int, decoded map[string]any, raw string) {
 	var reader *bytes.Reader
 	if body != "" {
 		reader = bytes.NewReader([]byte(body))
 	}
 	var req *http.Request
 	if reader != nil {
-		req = httptest.NewRequest(method, path, reader)
+		req = httptest.NewRequestWithContext(context.Background(), method, path, reader)
 		req.Header.Set("Content-Type", "application/json")
 	} else {
-		req = httptest.NewRequest(method, path, nil)
+		req = httptest.NewRequestWithContext(context.Background(), method, path, http.NoBody)
 	}
 	req.Header.Set("Authorization", "Bearer console-token")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	var decoded map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
 	return rec.Code, decoded, rec.Body.String()
 }
@@ -42,8 +41,8 @@ func TestMerchantAPIProxiesToTheMerchantsOwnTenant(t *testing.T) {
 	Convey("Given an onboarded merchant", t, func() {
 		ft := newFlexitype(t)
 		store := newTestStore(t)
-		sf := newFakeStorefront(t, "internal-token")
-		onboarder := newOnboarder(t, store, sf, ft)
+		sf := newFakeStorefront(t)
+		onboarder := onboarderFixture(t, store, sf, ft)
 		ctx := context.Background()
 
 		tenant := newTenant("api")
@@ -67,7 +66,7 @@ func TestMerchantAPIProxiesToTheMerchantsOwnTenant(t *testing.T) {
 
 		Convey("When the console calls with no credential", func() {
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/merchants", nil))
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/merchants", http.NoBody))
 
 			Convey("Then it is refused", func() {
 				So(rec.Code, ShouldEqual, http.StatusUnauthorized)
@@ -186,10 +185,10 @@ func TestMerchantTokenNeverReachesALog(t *testing.T) {
 	Convey("Given an onboarded merchant and a captured log", t, func() {
 		ft := newFlexitype(t)
 		store := newTestStore(t)
-		sf := newFakeStorefront(t, "internal-token")
+		sf := newFakeStorefront(t)
 
 		var captured strings.Builder
-		onboarder := newOnboarderWithLog(t, store, sf, ft, &captured)
+		onboarder := onboarderFixtureWithLog(t, store, sf, ft, &captured)
 		tenant := newTenant("logsafe")
 
 		merchant, err := onboarder.Onboard(context.Background(), OnboardInput{

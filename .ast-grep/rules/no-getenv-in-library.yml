@@ -1,0 +1,29 @@
+id: no-getenv-in-library
+language: go
+severity: error
+message: Take configuration as an option, not from the environment.
+note: A library that reads the environment hides its configuration from the caller.
+ignores:
+  - "**/*_test.go"
+  - "cmd/**"
+  - "**/cmd/**"
+  # The examples are programs, not library code.
+  - "examples/**"
+  # Program packages: only cmd/flexitype imports them, and they read the
+  # binary's environment.
+  - "internal/config/**"
+  - "internal/telemetry/**"
+  # Test support: it reads the test database DSN.
+  - "internal/testdb/**"
+rule:
+  any:
+    - pattern:
+        # A one-argument pkg.Func(x) parses as a type conversion on its own,
+        # so the pattern sits inside a function body.
+        context: 'func _() { os.Getenv($$$) }'
+        selector: call_expression
+    - pattern:
+        # A one-argument pkg.Func(x) parses as a type conversion on its own,
+        # so the pattern sits inside a function body.
+        context: 'func _() { os.LookupEnv($$$) }'
+        selector: call_expression

@@ -1,9 +1,10 @@
 package memory
 
 import (
+	"cmp"
 	"context"
-	"fmt"
-	"sort"
+	"errors"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -11,8 +12,16 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/attribute"
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/fql"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errUnknownStringMatch   = errors.New("unknown string match")
+	errUnsupportedBoundNode = errors.New("unsupported bound node")
+	errUnsupportedOperator  = errors.New("unsupported operator")
 )
 
 // queryRepo evaluates bound FQL trees directly against the store — the
@@ -85,10 +94,10 @@ func (r *queryRepo) Search(_ context.Context, tenant valueobjects.TenantID, root
 	// written mid-sweep jumps ahead of a newest-first cursor and is dropped.
 	// The facet counts and a filtered CSV export are sweeps.
 	if page.Stable {
-		sort.Slice(matched, func(i, j int) bool {
-			return matched[i].EntityID.String() < matched[j].EntityID.String()
+		slices.SortFunc(matched, func(a, b domainvalue.EntitySummary) int {
+			return cmp.Compare(a.EntityID.String(), b.EntityID.String())
 		})
-		pageItems, total, err := paginate(matched, page, entityIDKeyset,
+		pageItems, total, err := paginate(matched, page, entityIDKeyset(),
 			func(e domainvalue.EntitySummary) []string { return []string{e.EntityID.String()} })
 		if err != nil {
 			return nil, 0, err
@@ -96,13 +105,10 @@ func (r *queryRepo) Search(_ context.Context, tenant valueobjects.TenantID, root
 		return pageItems, total, nil
 	}
 
-	sort.Slice(matched, func(i, j int) bool {
-		if !matched[i].LastUpdatedAt.Equal(matched[j].LastUpdatedAt) {
-			return matched[i].LastUpdatedAt.After(matched[j].LastUpdatedAt)
-		}
-		return matched[i].EntityID.String() < matched[j].EntityID.String()
+	slices.SortFunc(matched, func(a, b domainvalue.EntitySummary) int {
+		return cmp.Or(b.LastUpdatedAt.Compare(a.LastUpdatedAt), cmp.Compare(a.EntityID.String(), b.EntityID.String()))
 	})
-	pageItems, total, err := paginate(matched, page, entityKeyset, func(e domainvalue.EntitySummary) []string { return entityKey(e.LastUpdatedAt, e.EntityID.String()) })
+	pageItems, total, err := paginate(matched, page, entityKeyset(), func(e domainvalue.EntitySummary) []string { return entityKey(e.LastUpdatedAt, e.EntityID.String()) })
 	if err != nil {
 		return nil, 0, err
 	}
@@ -120,6 +126,9 @@ const (
 	triUnknown
 )
 
+// triOf converts a two-valued result. The bool is data, not a control flag.
+//
+//nolint:revive // flag-parameter: Go has no branch-free bool conversion.
 func triOf(b bool) tri {
 	if b {
 		return triTrue
@@ -132,28 +141,7 @@ func triOf(b bool) tri {
 func (r *queryRepo) eval(node query.BoundNode, s evalScope) (tri, error) {
 	switch n := node.(type) {
 	case *query.BoundLogical:
-		// Kleene AND/OR: AND is false if any operand is false, else unknown
-		// if any is unknown, else true; OR is the dual.
-		anyUnknown := false
-		for _, expr := range n.Exprs {
-			res, err := r.eval(expr, s)
-			if err != nil {
-				return triFalse, err
-			}
-			if n.Op == fql.OpAnd && res == triFalse {
-				return triFalse, nil
-			}
-			if n.Op == fql.OpOr && res == triTrue {
-				return triTrue, nil
-			}
-			if res == triUnknown {
-				anyUnknown = true
-			}
-		}
-		if anyUnknown {
-			return triUnknown, nil
-		}
-		return triOf(n.Op == fql.OpAnd), nil
+		return r.evalLogical(n, s)
 
 	case *query.BoundNot:
 		res, err := r.eval(n.Expr, s)
@@ -167,99 +155,134 @@ func (r *queryRepo) eval(node query.BoundNode, s evalScope) (tri, error) {
 		}
 
 	case *query.BoundType:
-		member := false
-		for _, id := range n.TypeIDs {
-			if id.String() == s.typeID {
-				member = true
-				break
-			}
-		}
-		if n.Negate {
-			return triOf(!member), nil
-		}
-		return triOf(member), nil
+		member := slices.ContainsFunc(n.TypeIDs, func(id valueobjects.TypeDefinitionID) bool {
+			return id.String() == s.typeID
+		})
+		return triOf(member != n.Negate), nil
 
 	case *query.BoundCompare:
 		return r.evalCompare(n, s)
 
 	case *query.BoundIn:
-		for _, snap := range r.scopedValues(n.Attr, n.Link, s) {
-			for _, want := range n.Values {
-				if snap.Value.Equal(want) {
-					return triTrue, nil
-				}
-			}
-		}
-		return triFalse, nil
-
-	case *query.BoundRange:
-		for _, snap := range r.scopedValues(n.Attr, n.Link, s) {
-			lo, err := snap.Value.Compare(n.Lo)
-			if err != nil {
-				return triFalse, err
-			}
-			hi, err := snap.Value.Compare(n.Hi)
-			if err != nil {
-				return triFalse, err
-			}
-			if lo >= 0 && hi <= 0 {
+		for _, snap := range r.scopedValues(valueTarget{n.Attr, n.Link}, s) {
+			if slices.ContainsFunc(n.Values, snap.Value.Equal) {
 				return triTrue, nil
 			}
 		}
 		return triFalse, nil
 
+	case *query.BoundRange:
+		return r.evalRange(n, s)
+
 	case *query.BoundHas:
-		return triOf(len(r.scopedValues(n.Attr, n.Link, s)) > 0), nil
+		return triOf(len(r.scopedValues(valueTarget{n.Attr, n.Link}, s)) > 0), nil
 
 	case *query.BoundStringMatch:
-		for _, snap := range r.scopedValues(n.Attr, n.Link, s) {
-			text := snap.Value.Text()
-			switch n.Kind {
-			case fql.MatchContains:
-				if strings.Contains(text, n.Value) {
-					return triTrue, nil
-				}
-			case fql.MatchIContains:
-				if containsFold(text, n.Value) {
-					return triTrue, nil
-				}
-			case fql.MatchIEquals:
-				if strings.EqualFold(text, n.Value) {
-					return triTrue, nil
-				}
-			default:
-				return triFalse, fmt.Errorf("unknown string match %q", n.Kind)
-			}
-		}
-		return triFalse, nil
+		return r.evalStringMatch(n, s)
 
 	case *query.BoundMatches:
-		doc, ok := r.s.searchDocs[s.tenant+"\x00"+s.entity]
-		if !ok {
-			return triFalse, nil
-		}
-		// A principal that reads everything searches the whole document. A
-		// restricted one searches ONLY the attributes it may read, plus the
-		// entity id, which is not an attribute and carries no value.
-		if n.Attrs == nil {
-			return triOf(matchesText(doc.text, n.Query)), nil
-		}
-		readable := []string{doc.entity}
-		for _, name := range n.Attrs {
-			readable = append(readable, doc.values[name]...)
-		}
-		return triOf(matchesText(strings.Join(readable, " "), n.Query)), nil
+		return r.evalMatches(n, s), nil
 
 	case *query.BoundTraversal:
 		return r.evalTraversal(n, s)
 
 	default:
-		return triFalse, fmt.Errorf("unsupported bound node %T", node)
+		return triFalse, xerr.New(errUnsupportedBoundNode, "unsupported bound node %T", node)
 	}
 }
 
+// evalLogical is Kleene AND/OR: AND is false if any operand is false, else
+// unknown if any is unknown, else true; OR is the dual.
+func (r *queryRepo) evalLogical(n *query.BoundLogical, s evalScope) (tri, error) {
+	anyUnknown := false
+	for _, expr := range n.Exprs {
+		res, err := r.eval(expr, s)
+		if err != nil {
+			return triFalse, err
+		}
+		if n.Op == fql.OpAnd && res == triFalse {
+			return triFalse, nil
+		}
+		if n.Op == fql.OpOr && res == triTrue {
+			return triTrue, nil
+		}
+		if res == triUnknown {
+			anyUnknown = true
+		}
+	}
+	if anyUnknown {
+		return triUnknown, nil
+	}
+	return triOf(n.Op == fql.OpAnd), nil
+}
+
+// evalRange reports whether any scoped value lies within [Lo, Hi].
+func (r *queryRepo) evalRange(n *query.BoundRange, s evalScope) (tri, error) {
+	for _, snap := range r.scopedValues(valueTarget{n.Attr, n.Link}, s) {
+		lo, err := snap.Value.Compare(n.Lo)
+		if err != nil {
+			return triFalse, err
+		}
+		hi, err := snap.Value.Compare(n.Hi)
+		if err != nil {
+			return triFalse, err
+		}
+		if lo >= 0 && hi <= 0 {
+			return triTrue, nil
+		}
+	}
+	return triFalse, nil
+}
+
+// evalStringMatch reports whether any scoped value's text matches.
+func (r *queryRepo) evalStringMatch(n *query.BoundStringMatch, s evalScope) (tri, error) {
+	for _, snap := range r.scopedValues(valueTarget{n.Attr, n.Link}, s) {
+		ok, err := stringMatches(n.Kind, snap.Value.Text(), n.Value)
+		if err != nil {
+			return triFalse, err
+		}
+		if ok {
+			return triTrue, nil
+		}
+	}
+	return triFalse, nil
+}
+
+// stringMatches applies one string-match kind.
+func stringMatches(kind fql.StringMatchKind, text, want string) (bool, error) {
+	switch kind {
+	case fql.MatchContains:
+		return strings.Contains(text, want), nil
+	case fql.MatchIContains:
+		return containsFold(text, want), nil
+	case fql.MatchIEquals:
+		return strings.EqualFold(text, want), nil
+	default:
+		return false, xerr.New(errUnknownStringMatch, "unknown string match %q", kind)
+	}
+}
+
+// evalMatches runs a full-text match against the entity's search document.
+// A principal that reads everything searches the whole document. A
+// restricted one searches ONLY the attributes it may read, plus the entity
+// id, which is not an attribute and carries no value.
+func (r *queryRepo) evalMatches(n *query.BoundMatches, s evalScope) tri {
+	doc, ok := r.s.searchDocs[s.tenant+"\x00"+s.entity]
+	if !ok {
+		return triFalse
+	}
+	if n.Attrs == nil {
+		return triOf(matchesText(doc.text, n.Query))
+	}
+	readable := []string{doc.entity}
+	for _, name := range n.Attrs {
+		readable = append(readable, doc.values[name]...)
+	}
+	return triOf(matchesText(strings.Join(readable, " "), n.Query))
+}
+
 func (r *queryRepo) evalCompare(n *query.BoundCompare, s evalScope) (tri, error) {
-	snaps := r.scopedValues(n.Attr, n.Link, s)
+	snaps := r.scopedValues(valueTarget{n.Attr, n.Link}, s)
 
 	switch n.Func {
 	case fql.FuncMin, fql.FuncMax:
@@ -269,15 +292,9 @@ func (r *queryRepo) evalCompare(n *query.BoundCompare, s evalScope) (tri, error)
 		if len(snaps) == 0 {
 			return triUnknown, nil
 		}
-		best := snaps[0].Value
-		for _, snap := range snaps[1:] {
-			cmp, err := snap.Value.Compare(best)
-			if err != nil {
-				return triFalse, err
-			}
-			if (n.Func == fql.FuncMin && cmp < 0) || (n.Func == fql.FuncMax && cmp > 0) {
-				best = snap.Value
-			}
+		best, err := extremeValue(snaps, n.Func)
+		if err != nil {
+			return triFalse, err
 		}
 		ok, err := compareValues(best, n.Value, n.Op)
 		return triOf(ok), err
@@ -288,29 +305,47 @@ func (r *queryRepo) evalCompare(n *query.BoundCompare, s evalScope) (tri, error)
 		return triOf(ok), err
 
 	case fql.FuncLength:
-		for _, snap := range snaps {
-			ok, err := compareInts(int64(snap.Value.Length()), n.Value.Int(), n.Op)
-			if err != nil {
-				return triFalse, err
-			}
-			if ok {
-				return triTrue, nil
-			}
-		}
-		return triFalse, nil
+		return anyValue(snaps, func(v valueobjects.Value) (bool, error) {
+			return compareInts(int64(v.Length()), n.Value.Int(), n.Op)
+		})
 
 	default:
-		for _, snap := range snaps {
-			ok, err := compareValues(snap.Value, n.Value, n.Op)
-			if err != nil {
-				return triFalse, err
-			}
-			if ok {
-				return triTrue, nil
-			}
-		}
-		return triFalse, nil
+		return anyValue(snaps, func(v valueobjects.Value) (bool, error) {
+			return compareValues(v, n.Value, n.Op)
+		})
 	}
+}
+
+// extremeValue returns the least (FuncMin) or greatest (FuncMax) of the
+// values. snaps must not be empty.
+func extremeValue(snaps []domainvalue.Snapshot, fn fql.AggFunc) (valueobjects.Value, error) {
+	best := snaps[0].Value
+	for i := range snaps[1:] {
+		snap := &snaps[1:][i]
+		order, err := snap.Value.Compare(best)
+		if err != nil {
+			return valueobjects.Value{}, err
+		}
+		if (fn == fql.FuncMin && order < 0) || (fn == fql.FuncMax && order > 0) {
+			best = snap.Value
+		}
+	}
+	return best, nil
+}
+
+// anyValue reports whether pred holds for any of the values. It stops at
+// the first error.
+func anyValue(snaps []domainvalue.Snapshot, pred func(valueobjects.Value) (bool, error)) (tri, error) {
+	for i := range snaps {
+		ok, err := pred(snaps[i].Value)
+		if err != nil {
+			return triFalse, err
+		}
+		if ok {
+			return triTrue, nil
+		}
+	}
+	return triFalse, nil
 }
 
 func (r *queryRepo) evalTraversal(n *query.BoundTraversal, s evalScope) (tri, error) {
@@ -320,29 +355,9 @@ func (r *queryRepo) evalTraversal(n *query.BoundTraversal, s evalScope) (tri, er
 			continue
 		}
 
-		parent, child := rel.ParentEntityID.String(), rel.ChildEntityID.String()
-		var far string
-		switch n.Direction {
-		case fql.DirAny:
-			// linked(): match either end, evaluate the opposite one.
-			switch s.entity {
-			case parent:
-				far = child
-			case child:
-				far = parent
-			default:
-				continue
-			}
-		case fql.DirParent:
-			if child != s.entity {
-				continue
-			}
-			far = parent
-		default:
-			if parent != s.entity {
-				continue
-			}
-			far = child
+		far, ok := farEnd(n.Direction, s.entity, rel.ParentEntityID.String(), rel.ChildEntityID.String())
+		if !ok {
+			continue
 		}
 
 		// A relationship can outlive its counterpart: removing an entity's
@@ -376,6 +391,35 @@ func (r *queryRepo) evalTraversal(n *query.BoundTraversal, s evalScope) (tri, er
 	return triFalse, nil
 }
 
+// farEnd returns the other end of a link from entity, in the traversal's
+// direction. It reports false when the link does not leave entity in that
+// direction.
+func farEnd(dir fql.Direction, entity, parent, child string) (string, bool) {
+	switch dir {
+	case fql.DirAny:
+		// linked(): match either end, evaluate the opposite one.
+		switch entity {
+		case parent:
+			return child, true
+		case child:
+			return parent, true
+		default:
+			return "", false
+		}
+	case fql.DirParent:
+		return parent, child == entity
+	default:
+		return child, parent == entity
+	}
+}
+
+// valueTarget is the attribute that a query node reads, and whether the node
+// reads it on the linked entity instead of the current one.
+type valueTarget struct {
+	attr attribute.Snapshot
+	link bool
+}
+
 // scopedValues returns the current scope's live values of one attribute.
 // Link-scoped attributes anchor on the enclosing relationship's id.
 //
@@ -387,9 +431,10 @@ func (r *queryRepo) evalTraversal(n *query.BoundTraversal, s evalScope) (tri, er
 // (issue #474).
 // Link attributes ignore scope entirely — that keeps the pre-existing
 // behavior, stated here as a deliberate choice.
-func (r *queryRepo) scopedValues(attr attribute.Snapshot, link bool, s evalScope) []domainvalue.Snapshot {
+func (r *queryRepo) scopedValues(t valueTarget, s evalScope) []domainvalue.Snapshot {
+	attr := t.attr
 	entity := s.entity
-	if link {
+	if t.link {
 		entity = s.link
 	}
 	attrDefID := attr.ID.String()
@@ -399,7 +444,7 @@ func (r *queryRepo) scopedValues(attr attribute.Snapshot, link bool, s evalScope
 			snap.AttributeDefinitionID.String() != attrDefID || snap.ArchivedAt != nil {
 			continue
 		}
-		if !link {
+		if !t.link {
 			if attr.Localizable && snap.Locale != s.query.Locale {
 				continue
 			}
@@ -432,26 +477,27 @@ func compareValues(a, b valueobjects.Value, op fql.CompareOp) (bool, error) {
 		return a.Equal(b), nil
 	case fql.CmpNeq:
 		return !a.Equal(b), nil
+	case fql.CmpGt, fql.CmpGte, fql.CmpLt, fql.CmpLte, fql.CmpIsa:
 	}
 
-	cmp, err := a.Compare(b)
+	order, err := a.Compare(b)
 	if err != nil {
 		if !a.DataType().IsTextual() {
 			return false, err
 		}
-		cmp = strings.Compare(a.Text(), b.Text())
+		order = strings.Compare(a.Text(), b.Text())
 	}
 	switch op {
 	case fql.CmpGt:
-		return cmp > 0, nil
+		return order > 0, nil
 	case fql.CmpGte:
-		return cmp >= 0, nil
+		return order >= 0, nil
 	case fql.CmpLt:
-		return cmp < 0, nil
+		return order < 0, nil
 	case fql.CmpLte:
-		return cmp <= 0, nil
+		return order <= 0, nil
 	default:
-		return false, fmt.Errorf("unsupported operator %q", op)
+		return false, xerr.New(errUnsupportedOperator, "unsupported operator %q", op)
 	}
 }
 
@@ -470,7 +516,7 @@ func compareInts(a, b int64, op fql.CompareOp) (bool, error) {
 	case fql.CmpLte:
 		return a <= b, nil
 	default:
-		return false, fmt.Errorf("unsupported operator %q", op)
+		return false, xerr.New(errUnsupportedOperator, "unsupported operator %q", op)
 	}
 }
 

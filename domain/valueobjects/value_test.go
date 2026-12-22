@@ -114,7 +114,7 @@ func TestValueSemantics(t *testing.T) {
 				So(cmp, ShouldEqual, 1) // 6000 g > 5000 g even though 6000 > 5 in display
 			})
 
-			Convey("And the original unit survives round-tripping", func() {
+			Convey("Then the original unit survives round-tripping", func() {
 				typed, err := kilos.MarshalTyped()
 				So(err, ShouldBeNil)
 				restored, err := UnmarshalTypedValue(typed)

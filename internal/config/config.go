@@ -12,6 +12,16 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errInvalidFLEXITYPEPORT = errors.New("invalid FLEXITYPE_PORT")
+	errNoAccountSourceIs    = errors.New("no account source is configured")
+	errSslmodeDisableIsNot  = errors.New("sslmode=disable is not allowed for non-loopback host")
+	errInvalid              = errors.New("invalid")
 )
 
 // Config is the standalone service configuration.
@@ -250,7 +260,95 @@ func (d Database) DSN() string {
 // defaults.
 func Load() (Config, error) {
 	e := &envReader{}
-	cfg := Config{
+	cfg := readConfig(e)
+	// Fail on an unknown zone at boot rather than silently falling back to
+	// UTC: a deployment that asked for Australia/Adelaide and got UTC has a
+	// day boundary that is wrong by hours, and nothing would say so.
+	if cfg.TimeZone != "" {
+		if _, err := time.LoadLocation(cfg.TimeZone); err != nil {
+			return Config{}, fmt.Errorf("FLEXITYPE_TIMEZONE %q is not a known IANA zone: %w", cfg.TimeZone, err)
+		}
+	}
+	if cfg.Port <= 0 || cfg.Port > 65535 {
+		return Config{}, xerr.New(errInvalidFLEXITYPEPORT, "invalid FLEXITYPE_PORT %d", cfg.Port)
+	}
+	// Authentication is required by default, and the opt-out is a variable of
+	// its own rather than RequireAuth=false. The failure this prevents is an
+	// omission, not a mistake: a deployment that forgets one variable served
+	// the entire multi-tenant API to anonymous callers with admin access —
+	// including POST /api/v1/admin/purge, the irreversible hard delete — while
+	// every symptom of correct operation was present. A configuration error
+	// must cause the service to refuse traffic, not to serve it with maximum
+	// privilege.
+	if len(e.errs) > 0 {
+		return Config{}, fmt.Errorf("invalid configuration: %w", errors.Join(e.errs...))
+	}
+	// FLEXITYPE_DEV_INSECURE is the ONLY way to boot unauthenticated.
+	//
+	// FLEXITYPE_REQUIRE_AUTH=false used to be a second, undocumented one: it
+	// skipped this check entirely, so a manifest carried over from before the
+	// fail-closed default kept booting open while the warning named a
+	// variable nobody had set. RequireAuth no longer disables anything; a
+	// deployment that set it and has no account source is refused, and told
+	// which variable actually expresses that intent.
+	cfg.RequireAuth = !cfg.DevInsecure
+	if cfg.RequireAuth && cfg.ServiceAccountsPath == "" && !cfg.EnableProvisioning {
+		hint := ""
+		if raw := os.Getenv("FLEXITYPE_REQUIRE_AUTH"); raw != "" && !parseBoolOrTrue(raw) {
+			hint = " (FLEXITYPE_REQUIRE_AUTH=false does not disable authentication)"
+		}
+		return Config{}, xerr.New(errNoAccountSourceIs,
+			"no account source is configured: set FLEXITYPE_SERVICE_ACCOUNTS or FLEXITYPE_PROVISIONING=true. "+
+				"To run without authentication — which serves the whole API, including the irreversible "+
+				"admin purge, to anonymous callers — set FLEXITYPE_DEV_INSECURE=true explicitly%s", hint)
+	}
+	// Unencrypted database traffic is only tolerated to a loopback host (local
+	// dev / a sidecar). A non-loopback host with sslmode=disable would send
+	// credentials and data in the clear, so refuse it.
+	//
+	// The dev opt-out exists because a container-network hostname is not
+	// loopback but is also not production — the compose quickstart connects to
+	// a host called "postgres", which this guard refused, so the documented
+	// first-touch experience crash-looped on config validation. Treating
+	// RFC1918 or container hostnames as loopback would have been too broad.
+	//
+	// A supplied FLEXITYPE_DB_URL goes through the SAME guard. Letting a URL
+	// past it would have made the escape hatch a way to turn the protection
+	// off by accident: the whole point of the guard is that unencrypted
+	// credentials never leave the host, and which setting expressed the
+	// connection does not change that.
+	// The guard reads the RENDERED DSN, so it sees what libpq will see.
+	//
+	// It used to read the individual settings and re-parse only when
+	// FLEXITYPE_DB_URL was set, which left FLEXITYPE_DB_PARAMS — appended
+	// verbatim to the connection string — outside it entirely. libpq resolves
+	// duplicate keywords LAST-WINS, so `FLEXITYPE_DB_PARAMS="sslmode=disable"`
+	// silently turned TLS off while the guard read the `sslmode=require` it
+	// was told about, and `host=` inside the params redirected the connection,
+	// with the configured credentials, to another server.
+	//
+	// FLEXITYPE_DB_ALLOW_PLAINTEXT is the opt-out that means ONLY this.
+	// FLEXITYPE_DEV_INSECURE implies it, so a manifest written before the two
+	// were separated keeps working — but a deployment that just needs
+	// plaintext Postgres no longer has to set the variable that turns
+	// authentication off and logs that it did.
+	cfg.DBAllowPlaintext = cfg.DBAllowPlaintext || cfg.DevInsecure
+	sslMode, host := sslModeAndHostOf(cfg.Database.DSN())
+	if sslMode == "disable" && !isLoopbackHost(host) && !cfg.DBAllowPlaintext {
+		return Config{}, xerr.New(errSslmodeDisableIsNot,
+			"sslmode=disable is not allowed for non-loopback host %q; use require/verify-full, "+
+				"or set FLEXITYPE_DB_ALLOW_PLAINTEXT=true for a local development stack", host)
+	}
+	if len(e.errs) > 0 {
+		return Config{}, fmt.Errorf("invalid configuration: %w", errors.Join(e.errs...))
+	}
+	return cfg, nil
+}
+
+// readConfig reads every setting from the environment. A malformed number,
+// boolean or duration is recorded in e.errs.
+func readConfig(e *envReader) Config {
+	return Config{
 		Port:                    e.int("FLEXITYPE_PORT", 8080),
 		ServiceAccountsPath:     os.Getenv("FLEXITYPE_SERVICE_ACCOUNTS"),
 		DevInsecure:             e.bool("FLEXITYPE_DEV_INSECURE", false),
@@ -316,88 +414,6 @@ func Load() (Config, error) {
 			Params:          os.Getenv("FLEXITYPE_DB_PARAMS"),
 		},
 	}
-	// Fail on an unknown zone at boot rather than silently falling back to
-	// UTC: a deployment that asked for Australia/Adelaide and got UTC has a
-	// day boundary that is wrong by hours, and nothing would say so.
-	if cfg.TimeZone != "" {
-		if _, err := time.LoadLocation(cfg.TimeZone); err != nil {
-			return Config{}, fmt.Errorf("FLEXITYPE_TIMEZONE %q is not a known IANA zone: %w", cfg.TimeZone, err)
-		}
-	}
-	if cfg.Port <= 0 || cfg.Port > 65535 {
-		return Config{}, fmt.Errorf("invalid FLEXITYPE_PORT %d", cfg.Port)
-	}
-	// Authentication is required by default, and the opt-out is a variable of
-	// its own rather than RequireAuth=false. The failure this prevents is an
-	// omission, not a mistake: a deployment that forgets one variable served
-	// the entire multi-tenant API to anonymous callers with admin access —
-	// including POST /api/v1/admin/purge, the irreversible hard delete — while
-	// every symptom of correct operation was present. A configuration error
-	// must cause the service to refuse traffic, not to serve it with maximum
-	// privilege.
-	if len(e.errs) > 0 {
-		return Config{}, fmt.Errorf("invalid configuration: %w", errors.Join(e.errs...))
-	}
-	// FLEXITYPE_DEV_INSECURE is the ONLY way to boot unauthenticated.
-	//
-	// FLEXITYPE_REQUIRE_AUTH=false used to be a second, undocumented one: it
-	// skipped this check entirely, so a manifest carried over from before the
-	// fail-closed default kept booting open while the warning named a
-	// variable nobody had set. RequireAuth no longer disables anything; a
-	// deployment that set it and has no account source is refused, and told
-	// which variable actually expresses that intent.
-	cfg.RequireAuth = !cfg.DevInsecure
-	if cfg.RequireAuth && cfg.ServiceAccountsPath == "" && !cfg.EnableProvisioning {
-		hint := ""
-		if raw := os.Getenv("FLEXITYPE_REQUIRE_AUTH"); raw != "" && !parseBoolOrTrue(raw) {
-			hint = " (FLEXITYPE_REQUIRE_AUTH=false does not disable authentication)"
-		}
-		return Config{}, fmt.Errorf(
-			"no account source is configured: set FLEXITYPE_SERVICE_ACCOUNTS or FLEXITYPE_PROVISIONING=true. "+
-				"To run without authentication — which serves the whole API, including the irreversible "+
-				"admin purge, to anonymous callers — set FLEXITYPE_DEV_INSECURE=true explicitly%s", hint)
-	}
-	// Unencrypted database traffic is only tolerated to a loopback host (local
-	// dev / a sidecar). A non-loopback host with sslmode=disable would send
-	// credentials and data in the clear, so refuse it.
-	//
-	// The dev opt-out exists because a container-network hostname is not
-	// loopback but is also not production — the compose quickstart connects to
-	// a host called "postgres", which this guard refused, so the documented
-	// first-touch experience crash-looped on config validation. Treating
-	// RFC1918 or container hostnames as loopback would have been too broad.
-	//
-	// A supplied FLEXITYPE_DB_URL goes through the SAME guard. Letting a URL
-	// past it would have made the escape hatch a way to turn the protection
-	// off by accident: the whole point of the guard is that unencrypted
-	// credentials never leave the host, and which setting expressed the
-	// connection does not change that.
-	// The guard reads the RENDERED DSN, so it sees what libpq will see.
-	//
-	// It used to read the individual settings and re-parse only when
-	// FLEXITYPE_DB_URL was set, which left FLEXITYPE_DB_PARAMS — appended
-	// verbatim to the connection string — outside it entirely. libpq resolves
-	// duplicate keywords LAST-WINS, so `FLEXITYPE_DB_PARAMS="sslmode=disable"`
-	// silently turned TLS off while the guard read the `sslmode=require` it
-	// was told about, and `host=` inside the params redirected the connection,
-	// with the configured credentials, to another server.
-	//
-	// FLEXITYPE_DB_ALLOW_PLAINTEXT is the opt-out that means ONLY this.
-	// FLEXITYPE_DEV_INSECURE implies it, so a manifest written before the two
-	// were separated keeps working — but a deployment that just needs
-	// plaintext Postgres no longer has to set the variable that turns
-	// authentication off and logs that it did.
-	cfg.DBAllowPlaintext = cfg.DBAllowPlaintext || cfg.DevInsecure
-	sslMode, host := sslModeAndHostOf(cfg.Database.DSN())
-	if sslMode == "disable" && !isLoopbackHost(host) && !cfg.DBAllowPlaintext {
-		return Config{}, fmt.Errorf(
-			"sslmode=disable is not allowed for non-loopback host %q; use require/verify-full, "+
-				"or set FLEXITYPE_DB_ALLOW_PLAINTEXT=true for a local development stack", host)
-	}
-	if len(e.errs) > 0 {
-		return Config{}, fmt.Errorf("invalid configuration: %w", errors.Join(e.errs...))
-	}
-	return cfg, nil
 }
 
 func envStr(key, fallback string) string {
@@ -420,7 +436,7 @@ func (e *envReader) int(key string, fallback int) int {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
-		e.errs = append(e.errs, fmt.Errorf("invalid %s=%q: must be an integer", key, v))
+		e.errs = append(e.errs, xerr.New(errInvalid, "invalid %s=%q: must be an integer", key, v))
 		return fallback
 	}
 	return n
@@ -447,7 +463,7 @@ func (e *envReader) bool(key string, fallback bool) bool {
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
-		e.errs = append(e.errs, fmt.Errorf("invalid %s=%q: must be a boolean (true/false)", key, v))
+		e.errs = append(e.errs, xerr.New(errInvalid, "invalid %s=%q: must be a boolean (true/false)", key, v))
 		return fallback
 	}
 	return b
@@ -460,7 +476,7 @@ func (e *envReader) float(key string, fallback float64) float64 {
 	}
 	f, err := strconv.ParseFloat(v, 64)
 	if err != nil {
-		e.errs = append(e.errs, fmt.Errorf("invalid %s=%q: must be a number", key, v))
+		e.errs = append(e.errs, xerr.New(errInvalid, "invalid %s=%q: must be a number", key, v))
 		return fallback
 	}
 	return f
@@ -473,7 +489,7 @@ func (e *envReader) duration(key string, fallback time.Duration) time.Duration {
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil {
-		e.errs = append(e.errs, fmt.Errorf("invalid %s=%q: must be a duration (e.g. 30s, 5m)", key, v))
+		e.errs = append(e.errs, xerr.New(errInvalid, "invalid %s=%q: must be a duration (e.g. 30s, 5m)", key, v))
 		return fallback
 	}
 	return d
@@ -537,57 +553,74 @@ func sslModeAndHostOf(dsn string) (sslMode, host string) {
 // honoured the quoted form and connected in cleartext.
 func parseKeywordDSN(dsn string) map[string]string {
 	opts := map[string]string{}
-	r := []rune(dsn)
-	i, n := 0, len(r)
-	skipSpace := func() {
-		for i < n && unicode.IsSpace(r[i]) {
-			i++
-		}
-	}
+	sc := dsnScanner{r: []rune(dsn)}
 	for {
-		skipSpace()
-		if i >= n {
+		sc.skipSpace()
+		if sc.done() {
 			return opts
 		}
-		start := i
-		for i < n && !unicode.IsSpace(r[i]) && r[i] != '=' {
-			i++
-		}
-		key := string(r[start:i])
-		skipSpace()
-		if i >= n || r[i] != '=' {
+		key := sc.key()
+		sc.skipSpace()
+		if sc.done() || sc.r[sc.i] != '=' {
 			// A bare token with no '=' is malformed. libpq rejects the whole
 			// string; the guard cannot, so it skips the token and keeps
 			// reading — the guard must not become more permissive because a
 			// string it does not understand appears earlier in the DSN.
 			continue
 		}
-		i++ // consume '='
-		skipSpace()
-		var b strings.Builder
-		if i < n && r[i] == '\'' {
-			i++
-			for i < n && r[i] != '\'' {
-				if r[i] == '\\' && i+1 < n {
-					i++
-				}
-				b.WriteRune(r[i])
-				i++
-			}
-			if i < n {
-				i++ // consume the closing quote
-			}
-		} else {
-			for i < n && !unicode.IsSpace(r[i]) {
-				if r[i] == '\\' && i+1 < n {
-					i++
-				}
-				b.WriteRune(r[i])
-				i++
-			}
-		}
+		sc.i++ // consume '='
+		sc.skipSpace()
+		value := sc.value()
 		if key != "" {
-			opts[key] = b.String()
+			opts[key] = value
 		}
 	}
+}
+
+// dsnScanner reads a keyword/value DSN one rune at a time.
+type dsnScanner struct {
+	r []rune
+	i int
+}
+
+func (sc *dsnScanner) done() bool { return sc.i >= len(sc.r) }
+
+func (sc *dsnScanner) skipSpace() {
+	for !sc.done() && unicode.IsSpace(sc.r[sc.i]) {
+		sc.i++
+	}
+}
+
+// key reads up to the next space or '='.
+func (sc *dsnScanner) key() string {
+	start := sc.i
+	for !sc.done() && !unicode.IsSpace(sc.r[sc.i]) && sc.r[sc.i] != '=' {
+		sc.i++
+	}
+	return string(sc.r[start:sc.i])
+}
+
+// value reads a single-quoted value, or a bare value up to the next space.
+// A backslash escapes the next rune in both forms.
+func (sc *dsnScanner) value() string {
+	var b strings.Builder
+	quoted := !sc.done() && sc.r[sc.i] == '\''
+	if quoted {
+		sc.i++
+	}
+	for !sc.done() {
+		c := sc.r[sc.i]
+		if (quoted && c == '\'') || (!quoted && unicode.IsSpace(c)) {
+			break
+		}
+		if c == '\\' && sc.i+1 < len(sc.r) {
+			sc.i++
+		}
+		b.WriteRune(sc.r[sc.i])
+		sc.i++
+	}
+	if quoted && !sc.done() {
+		sc.i++ // consume the closing quote
+	}
+	return b.String()
 }

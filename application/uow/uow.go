@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/zkrebbekx/flexitype/application/activity"
+	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/events"
 )
@@ -157,6 +158,8 @@ func WithProjections(d *events.Dispatcher) Option {
 // which reads as maybe-a-bug and can flip ordering-sensitive tests in non-UTC
 // timezones. Duration/TTL clocks (rate limiting, auth cache, backoff) keep
 // time.Now() instead, since they need the monotonic reading.
+// UTCNow is the default clock. WithNow and WithClock replace it.
+// ast-grep-ignore: no-time-now-in-library
 func UTCNow() time.Time { return time.Now().UTC() }
 
 // WithNow overrides the clock (tests).
@@ -199,99 +202,26 @@ func (u *unitOfWork) Execute(ctx context.Context, fn func(tx db.Transactor, c *C
 	collector := &Collector{}
 	actor := ActorFromContext(ctx)
 	tenant := TenantFromContext(ctx)
+	meta := events.Metadata{TenantID: tenant.String(), Actor: actor.String()}
 
 	// Pre-commit (outbox mode): persist the event envelopes in the same
 	// transaction, so a committed change implies its events are queued.
 	if u.sink != nil {
 		tx.OnPreCommit(func(ctx context.Context) error {
-			if len(collector.events) == 0 {
-				return nil
-			}
-			meta := events.Metadata{TenantID: tenant.String(), Actor: actor.String()}
-			envs := make([]events.Envelope, 0, len(collector.events))
-			for _, evt := range collector.events {
-				env, err := events.NewEnvelope(evt, meta, u.now())
-				if err != nil {
-					return err
-				}
-				envs = append(envs, env)
-			}
-			return u.sink.Write(ctx, tx, envs)
+			return u.queueEvents(ctx, tx, collector, meta)
 		})
 	}
 
 	// Pre-commit: persist the activity log in the same transaction, so an
 	// audit row exists if and only if the change committed.
 	tx.OnPreCommit(func(ctx context.Context) error {
-		if u.log == nil || len(collector.changes) == 0 {
-			return nil
-		}
-		entries := make([]activity.Entry, 0, len(collector.changes))
-		for _, ch := range collector.changes {
-			entry, err := activity.NewEntry(ch, tenant, actor.String(), u.now())
-			if err != nil {
-				return err
-			}
-			entries = append(entries, entry)
-		}
-		return u.log.Write(ctx, tx, entries)
+		return u.writeActivity(ctx, tx, collector, tenant, actor.String())
 	})
 
 	// Post-commit: maintain internal projections, then fan events out to
 	// external subscribers — both only once the change is durable.
 	tx.OnPostCommit(func(ctx context.Context) error {
-		if len(collector.events) == 0 {
-			return nil
-		}
-		meta := events.Metadata{TenantID: tenant.String(), Actor: actor.String()}
-
-		// Internal projections (computed-attribute materialization, the search
-		// index, the GraphQL schema-cache hint) are maintained here — in the
-		// originating request, synchronously, in BOTH delivery modes. This is the
-		// crux of #211: they ride their OWN dispatcher, never the external one the
-		// relay drains, so their consistency does not depend on WithOutbox. Because
-		// the work happens in the writing request's post-commit (never later on the
-		// relay), the request always observes its own computed values and search
-		// updates — read-your-writes, outbox on or off. A maintenance failure is
-		// surfaced to the observer rather than silently swallowed into permanent
-		// staleness; since the change is already durable it is reported, not turned
-		// into a request error (a retry would double-apply the committed write).
-		// Projections run under system access, not the writing principal's
-		// field ACL. They read an entity's FULL value set to derive state every
-		// reader shares — a computed value, a search document, a summary row.
-		// Under the writer's ACL, a value the writer may not read is redacted
-		// from those reads, so a least-privileged writer silently corrupted
-		// derived state for everyone (the write side was already exempt via
-		// Internal). The background sweeps stamp the same access; this makes
-		// the per-write path consistent with them. Tenant, actor and deadline
-		// are unchanged — only the field-permission value is replaced.
-		if u.projections != nil {
-			pctx := WithSystemAccess(ctx)
-			if perr := u.projections.Dispatch(pctx, meta, collector.events...); perr != nil {
-				if u.onDispatch != nil {
-					u.onDispatch(pctx, perr)
-				}
-			}
-		}
-
-		// External delivery keeps its existing semantics. In outbox mode the
-		// envelopes were queued pre-commit — just wake the relay for
-		// at-least-once delivery.
-		if u.sink != nil {
-			if u.afterWrite != nil {
-				u.afterWrite()
-			}
-			return nil
-		}
-		if derr := u.dispatcher.Dispatch(ctx, meta, collector.events...); derr != nil {
-			// The change has committed; a failing subscriber must not surface
-			// as a request error (that would prompt a retry and double-apply
-			// side effects). Observe it and move on — at-least-once delivery is
-			// the outbox's job, not the synchronous path's.
-			if u.onDispatch != nil {
-				u.onDispatch(ctx, derr)
-			}
-		}
+		u.afterCommit(ctx, collector, meta)
 		return nil
 	})
 
@@ -306,6 +236,8 @@ func (u *unitOfWork) Execute(ctx context.Context, fn func(tx db.Transactor, c *C
 	defer func() {
 		if r := recover(); r != nil {
 			_ = tx.Rollback(ctx)
+			// It re-raises the caller's panic after the rollback, so a bug still crashes.
+			// ast-grep-ignore: no-panic-in-library
 			panic(r)
 		}
 	}()
@@ -321,4 +253,91 @@ func (u *unitOfWork) Execute(ctx context.Context, fn func(tx db.Transactor, c *C
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// queueEvents writes the collected events to the outbox inside the
+// transaction.
+func (u *unitOfWork) queueEvents(ctx context.Context, tx db.Tx, collector *Collector, meta events.Metadata) error {
+	if len(collector.events) == 0 {
+		return nil
+	}
+	envs := make([]events.Envelope, 0, len(collector.events))
+	for _, evt := range collector.events {
+		env, err := events.NewEnvelope(evt, meta, u.now())
+		if err != nil {
+			return err
+		}
+		envs = append(envs, env)
+	}
+	return u.sink.Write(ctx, tx, envs)
+}
+
+// writeActivity writes the collected changes to the activity log inside the
+// transaction.
+func (u *unitOfWork) writeActivity(ctx context.Context, tx db.Tx, collector *Collector, tenant valueobjects.TenantID, actor string) error {
+	if u.log == nil || len(collector.changes) == 0 {
+		return nil
+	}
+	entries := make([]activity.Entry, 0, len(collector.changes))
+	for _, ch := range collector.changes {
+		entry, err := activity.NewEntry(ch, tenant, actor, u.now())
+		if err != nil {
+			return err
+		}
+		entries = append(entries, entry)
+	}
+	return u.log.Write(ctx, tx, entries)
+}
+
+// afterCommit maintains the internal projections, then delivers the events
+// to external subscribers. It reports a failure to the observer and never
+// returns it: the change is already durable.
+//
+// Internal projections (computed-attribute materialization, the search
+// index, the GraphQL schema-cache hint) are maintained here — in the
+// originating request, synchronously, in BOTH delivery modes. This is the
+// crux of #211: they ride their OWN dispatcher, never the external one the
+// relay drains, so their consistency does not depend on WithOutbox. Because
+// the work happens in the writing request's post-commit (never later on the
+// relay), the request always observes its own computed values and search
+// updates — read-your-writes, outbox on or off. A maintenance failure is
+// surfaced to the observer rather than silently swallowed into permanent
+// staleness; since the change is already durable it is reported, not turned
+// into a request error (a retry would double-apply the committed write).
+// Projections run under system access, not the writing principal's
+// field ACL. They read an entity's FULL value set to derive state every
+// reader shares — a computed value, a search document, a summary row.
+// Under the writer's ACL, a value the writer may not read is redacted
+// from those reads, so a least-privileged writer silently corrupted
+// derived state for everyone (the write side was already exempt via
+// Internal). The background sweeps stamp the same access; this makes
+// the per-write path consistent with them. Tenant, actor and deadline
+// are unchanged — only the field-permission value is replaced.
+func (u *unitOfWork) afterCommit(ctx context.Context, collector *Collector, meta events.Metadata) {
+	if len(collector.events) == 0 {
+		return
+	}
+	if u.projections != nil {
+		pctx := WithSystemAccess(ctx)
+		if err := u.projections.Dispatch(pctx, meta, collector.events...); err != nil && u.onDispatch != nil {
+			u.onDispatch(pctx, err)
+		}
+	}
+
+	// External delivery keeps its existing semantics. In outbox mode the
+	// envelopes were queued pre-commit — just wake the relay for
+	// at-least-once delivery.
+	if u.sink != nil {
+		if u.afterWrite != nil {
+			u.afterWrite()
+		}
+		return
+	}
+	// The change has committed; a failing subscriber must not surface as a
+	// request error (that would prompt a retry and double-apply side
+	// effects). Observe it and move on — at-least-once delivery is the
+	// outbox's job, not the synchronous path's.
+	if err := u.dispatcher.Dispatch(ctx, meta, collector.events...); err != nil && u.onDispatch != nil {
+		u.onDispatch(ctx, err)
+	}
 }

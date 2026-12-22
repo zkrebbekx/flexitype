@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 // Store owns the storefront's OWN database: the merchant directory and the
@@ -23,11 +25,11 @@ type Store struct {
 	schema string
 }
 
-// NewStore binds a store to one Postgres schema. The schema is a code-level
-// constant or a test-supplied name, never caller input: it is interpolated
-// into DDL and queries, where a placeholder cannot be used.
+// NewStore binds a store to one Postgres schema. The schema name comes from
+// configuration and goes into DDL and queries, where a placeholder cannot be
+// used, so NewStore quotes it as an identifier.
 func NewStore(db *sql.DB, schema string) *Store {
-	return &Store{db: db, schema: schema}
+	return &Store{db: db, schema: pq.QuoteIdentifier(schema)}
 }
 
 // Merchant is one onboarded merchant, as the platform registered it.

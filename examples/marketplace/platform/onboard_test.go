@@ -11,9 +11,9 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
-// newOnboarder wires a real onboarder against the shared test flexitype and a
+// onboarderFixture wires a real onboarder against the shared test flexitype and a
 // fake storefront.
-func newOnboarder(t *testing.T, store *Store, sf *fakeStorefront, ft testFlexitype) *Onboarder {
+func onboarderFixture(t *testing.T, store *Store, sf *fakeStorefront, ft testFlexitype) *Onboarder {
 	t.Helper()
 	admin, err := client.New(ft.url, client.WithToken(ft.adminToken))
 	if err != nil {
@@ -22,7 +22,7 @@ func newOnboarder(t *testing.T, store *Store, sf *fakeStorefront, ft testFlexity
 	// Every tenant a test onboards resolves to the one fake storefront, which
 	// stands in for that merchant's own deployment.
 	return NewOnboarder(store, admin, ft.url,
-		newTestDirectory(sf.server.URL, "internal-token"), quietLogger())
+		newTestDirectory(sf.server.URL, fakeInternalToken), quietLogger())
 }
 
 // newTestDirectory resolves ANY tenant to one storefront, so a test does not
@@ -44,8 +44,8 @@ func TestOnboardingIsIdempotent(t *testing.T) {
 	Convey("Given a platform with no merchants", t, func() {
 		ft := newFlexitype(t)
 		store := newTestStore(t)
-		sf := newFakeStorefront(t, "internal-token")
-		onboarder := newOnboarder(t, store, sf, ft)
+		sf := newFakeStorefront(t)
+		onboarder := onboarderFixture(t, store, sf, ft)
 		ctx := context.Background()
 		tenant := newTenant("alpine")
 
@@ -160,8 +160,8 @@ func TestOnboardedMerchantsAreIsolated(t *testing.T) {
 	Convey("Given two onboarded merchants", t, func() {
 		ft := newFlexitype(t)
 		store := newTestStore(t)
-		sf := newFakeStorefront(t, "internal-token")
-		onboarder := newOnboarder(t, store, sf, ft)
+		sf := newFakeStorefront(t)
+		onboarder := onboarderFixture(t, store, sf, ft)
 		ctx := context.Background()
 
 		aTenant, bTenant := newTenant("alpine"), newTenant("bolt")
@@ -210,7 +210,8 @@ func mustTypeID(t *testing.T, c *client.Client, internalName string) string {
 	if err != nil {
 		t.Fatalf("list types: %v", err)
 	}
-	for _, item := range page.Items {
+	for i := range page.Items {
+		item := &page.Items[i]
 		if item.InternalName == internalName {
 			return item.ID
 		}
@@ -226,22 +227,23 @@ func typeNames(t *testing.T, c *client.Client) []string {
 		t.Fatalf("list types: %v", err)
 	}
 	out := []string{}
-	for _, item := range page.Items {
+	for i := range page.Items {
+		item := &page.Items[i]
 		out = append(out, item.InternalName)
 	}
 	return out
 }
 
-// newOnboarderWithLog is newOnboarder with the log captured, so a test can
+// onboarderFixtureWithLog is onboarderFixture with the log captured, so a test can
 // assert on what was written.
-func newOnboarderWithLog(t *testing.T, store *Store, sf *fakeStorefront, ft testFlexitype, sink io.Writer) *Onboarder {
+func onboarderFixtureWithLog(t *testing.T, store *Store, sf *fakeStorefront, ft testFlexitype, sink io.Writer) *Onboarder {
 	t.Helper()
 	admin, err := client.New(ft.url, client.WithToken(ft.adminToken))
 	if err != nil {
 		t.Fatalf("build admin client: %v", err)
 	}
 	return NewOnboarder(store, admin, ft.url,
-		newTestDirectory(sf.server.URL, "internal-token"),
+		newTestDirectory(sf.server.URL, fakeInternalToken),
 		slog.New(slog.NewTextHandler(sink, nil)))
 }
 
@@ -255,8 +257,8 @@ func TestOnboardingEnforcesActiveProductRules(t *testing.T) {
 	Convey("Given a platform with no merchants", t, func() {
 		ft := newFlexitype(t)
 		store := newTestStore(t)
-		sf := newFakeStorefront(t, "internal-token")
-		onboarder := newOnboarder(t, store, sf, ft)
+		sf := newFakeStorefront(t)
+		onboarder := onboarderFixture(t, store, sf, ft)
 		ctx := context.Background()
 		tenant := newTenant("alpine")
 		in := OnboardInput{ID: tenant, DisplayName: "Alpine Apparel", Tenant: tenant}
@@ -294,7 +296,7 @@ func TestOnboardingEnforcesActiveProductRules(t *testing.T) {
 				So(page.Items, ShouldHaveLength, 2)
 			})
 
-			Convey("And the same merchant is onboarded again", func() {
+			Convey("When the same merchant is onboarded again", func() {
 				_, aerr := onboarder.Onboard(ctx, in)
 				So(aerr, ShouldBeNil)
 

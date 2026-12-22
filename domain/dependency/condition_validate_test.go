@@ -263,20 +263,20 @@ func TestConditionMatchingEdges(t *testing.T) {
 				So(match(OpOnAfter, yesterday), ShouldBeFalse)
 			})
 
-			Convey("And an unknown operator errors at evaluation time", func() {
+			Convey("Then an unknown operator errors at evaluation time", func() {
 				_, err := Condition{Kind: CondDynamic, Dynamic: dyn, Op: DynamicOp("sideways")}.
 					Matches(today, now)
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "unknown dynamic operator")
 			})
 
-			Convey("And a missing dynamic value simply does not match", func() {
+			Convey("Then a missing dynamic value simply does not match", func() {
 				got, err := Condition{Kind: CondDynamic, Op: OpBefore}.Matches(today, now)
 				So(err, ShouldBeNil)
 				So(got, ShouldBeFalse)
 			})
 
-			Convey("And a non-temporal source surfaces the resolve error", func() {
+			Convey("Then a non-temporal source surfaces the resolve error", func() {
 				_, err := Condition{Kind: CondDynamic, Dynamic: dyn, Op: OpBefore}.
 					Matches(valueobjects.NewStringValue("x"), now)
 				So(err, ShouldNotBeNil)

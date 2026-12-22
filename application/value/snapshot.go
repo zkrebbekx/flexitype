@@ -1,17 +1,14 @@
 package value
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
-	"context"
-
-	"github.com/zkrebbekx/flexitype/application/activity"
 	"github.com/zkrebbekx/flexitype/application/appctx"
 	apprevision "github.com/zkrebbekx/flexitype/application/revision"
 	"github.com/zkrebbekx/flexitype/application/uow"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
-	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
@@ -31,64 +28,15 @@ func (i *Interactor) ApplySnapshot(ctx context.Context, rawTypeDefID, rawEntityI
 	}
 	tenant := uow.TenantFromContext(ctx)
 
-	// The target set is keyed by (attribute, scope, VALUE). A scoped value
-	// lives at its own (locale, channel), so restore preserves and archives
-	// each scope independently rather than collapsing them onto the base
-	// value — and the value itself is part of the key because a multi-valued
-	// attribute holds several values at one scope.
-	//
-	// Keying on (attribute, scope) alone meant an attribute that held [A] at
-	// snapshot time and holds [A, B] now still held [A, B] after "restore":
-	// B's presence satisfied the key, so nothing archived it. The restore
-	// silently did not restore.
-	//
-	// The value part of the key is the EQUALITY key, not the rendering. The
-	// two passes disagreed otherwise: the set pass skips a write when the
-	// stored value is Equal to the cell, while this key compared renderings.
-	// A snapshot holding decimal "1.5" against a stored "1.50" — Equal, but
-	// rendered differently — made the set pass no-op and this pass archive
-	// the stored value, so restoring a snapshot that HELD a value left the
-	// entity with none. Quantity "5 kg" against a stored "5000 g" is the
-	// same case.
-	type valueKey struct {
-		attr  valueobjects.AttributeDefinitionID
-		scope valueobjects.Scope
-		value string
-	}
-	target := make(map[valueKey]bool, len(cells))
-	for _, c := range cells {
-		id, err := valueobjects.ParseAttributeDefinitionID(c.AttributeDefinitionID)
-		if err != nil {
-			return domainerrors.NewValidation(err.Error())
-		}
-		v, err := cellValue(c)
-		if err != nil {
-			return domainerrors.NewValidation(err.Error())
-		}
-		target[valueKey{
-			attr:  id,
-			scope: valueobjects.Scope{Locale: c.Locale, Channel: c.Channel},
-			value: v.EqualityKey(),
-		}] = true
+	target, err := snapshotTargets(cells)
+	if err != nil {
+		return err
 	}
 
 	return i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
 		// Apply every target cell (upsert with full validation), at its scope.
-		for _, cell := range cells {
-			raw, err := cellRaw(cell)
-			if err != nil {
-				return domainerrors.NewValidation(err.Error())
-			}
-			if _, err := i.setWithin(ctx, tx, c, SetInput{
-				AttributeDefinitionID: cell.AttributeDefinitionID,
-				EntityID:              rawEntityID,
-				TypeDefinitionID:      rawTypeDefID,
-				Locale:                cell.Locale,
-				Channel:               cell.Channel,
-				Value:                 raw,
-			}); err != nil {
-				return err
-			}
+		if err := i.setCells(ctx, tx, c, cells, rawTypeDefID, rawEntityID); err != nil {
+			return err
 		}
 
 		// Archive current values whose (attribute, scope) is not in the target.
@@ -102,38 +50,50 @@ func (i *Interactor) ApplySnapshot(ctx context.Context, rawTypeDefID, rawEntityI
 		// entity, so the entity-keyed read returns exactly the rows the
 		// type-keyed read returned whenever that one worked at all.
 		values := i.values.WithTx(tx)
-		reads := values.(appctx.ValueReader)
+		reads, err := appctx.ReaderOf(values)
+		if err != nil {
+			return err
+		}
 		current, err := reads.ListByEntities(ctx, tenant, []valueobjects.EntityID{entityID})
 		if err != nil {
 			return fmt.Errorf("list current values: %w", err)
 		}
 		for _, av := range current {
-			if target[valueKey{
+			if target[snapshotKey{
 				attr:  av.AttributeDefinitionID(),
 				scope: av.Scope(),
 				value: av.Value().EqualityKey(),
 			}] {
 				continue
 			}
-			before := av.Snapshot()
-			evts, err := av.Remove(i.now())
-			if err != nil {
+			if err := i.removeValue(ctx, tx, c, values, av); err != nil {
 				return err
 			}
-			if err := values.Save(ctx, av); err != nil {
-				return fmt.Errorf("archive value: %w", err)
-			}
-			i.gcMediaAfterCommit(tx, before.ID, before.Value)
-			c.CollectEvents(evts...)
-			c.RecordChange(activity.Change{
-				Entity:   domainvalue.AggregateType,
-				EntityID: av.ID().String(),
-				Action:   activity.ActionRemoved,
-				Before:   before,
-			})
 		}
 		return nil
 	})
+}
+
+// setCells writes every snapshot cell at its scope.
+func (i *Interactor) setCells(ctx context.Context, tx db.Transactor, c *uow.Collector, cells []apprevision.SnapshotCell, rawTypeDefID, rawEntityID string) error {
+	for _, cell := range cells {
+		raw, err := cellRaw(cell)
+		if err != nil {
+			return domainerrors.NewValidation(err.Error())
+		}
+		_, err = i.setWithin(ctx, tx, c, SetInput{
+			AttributeDefinitionID: cell.AttributeDefinitionID,
+			EntityID:              rawEntityID,
+			TypeDefinitionID:      rawTypeDefID,
+			Locale:                cell.Locale,
+			Channel:               cell.Channel,
+			Value:                 raw,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // cellValue decodes a snapshot cell to the value it represents.
@@ -168,4 +128,52 @@ func cellRaw(c apprevision.SnapshotCell) (json.RawMessage, error) {
 		return nil, err
 	}
 	return v.MarshalJSON()
+}
+
+// snapshotKey identifies one value in a snapshot restore.
+//
+// The target set is keyed by (attribute, scope, VALUE). A scoped value
+// lives at its own (locale, channel), so restore preserves and archives
+// each scope independently rather than collapsing them onto the base
+// value — and the value itself is part of the key because a multi-valued
+// attribute holds several values at one scope.
+//
+// Keying on (attribute, scope) alone meant an attribute that held [A] at
+// snapshot time and holds [A, B] now still held [A, B] after "restore":
+// B's presence satisfied the key, so nothing archived it. The restore
+// silently did not restore.
+//
+// The value part of the key is the EQUALITY key, not the rendering. The
+// two passes disagreed otherwise: the set pass skips a write when the
+// stored value is Equal to the cell, while this key compared renderings.
+// A snapshot holding decimal "1.5" against a stored "1.50" — Equal, but
+// rendered differently — made the set pass no-op and this pass archive
+// the stored value, so restoring a snapshot that HELD a value left the
+// entity with none. Quantity "5 kg" against a stored "5000 g" is the
+// same case.
+type snapshotKey struct {
+	attr  valueobjects.AttributeDefinitionID
+	scope valueobjects.Scope
+	value string
+}
+
+// snapshotTargets is the set of values a restore keeps.
+func snapshotTargets(cells []apprevision.SnapshotCell) (map[snapshotKey]bool, error) {
+	target := make(map[snapshotKey]bool, len(cells))
+	for _, c := range cells {
+		id, err := valueobjects.ParseAttributeDefinitionID(c.AttributeDefinitionID)
+		if err != nil {
+			return nil, domainerrors.NewValidation(err.Error())
+		}
+		v, err := cellValue(c)
+		if err != nil {
+			return nil, domainerrors.NewValidation(err.Error())
+		}
+		target[snapshotKey{
+			attr:  id,
+			scope: valueobjects.Scope{Locale: c.Locale, Channel: c.Channel},
+			value: v.EqualityKey(),
+		}] = true
+	}
+	return target, nil
 }

@@ -71,11 +71,14 @@ func TestMediaKeyLockMemory(t *testing.T) {
 				}()
 
 				// Give the waiter time to block on the held lock, then commit.
+				// The in-memory lock has no waiter count to wait on, so the test gives the
+				// waiter time to block.
+				// ast-grep-ignore: no-sleep-in-tests
 				time.Sleep(50 * time.Millisecond)
 				committed.Store(true)
 				So(tx1.Commit(ctx), ShouldBeNil)
 
-				Convey("And the waiter acquired it only after that commit", func() {
+				Convey("Then the waiter acquired it only after that commit", func() {
 					So(<-sawCommit, ShouldBeTrue)
 				})
 			})

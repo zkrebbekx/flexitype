@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/zkrebbekx/flexitype/application/uow"
-	"github.com/zkrebbekx/flexitype/pkg/events"
-
 	"github.com/zkrebbekx/flexitype/application"
 	apprelationship "github.com/zkrebbekx/flexitype/application/relationship"
+	"github.com/zkrebbekx/flexitype/application/uow"
 	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
+	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/pkg/events"
 )
 
 // rollupResult is one evaluated aggregate: the wire value, and whether the
@@ -49,7 +49,7 @@ func (m *Materializer) evalRollup(
 		// count answers 0 rather than nothing: "this dish has no lines" is a
 		// fact, and an absent value would be indistinguishable from a rollup
 		// that never ran.
-		raw, ok := integerForRat(new(big.Rat).SetInt64(int64(len(counterparts))), true)
+		raw, ok := integerForRat(new(big.Rat).SetInt64(int64(len(counterparts))))
 		return rollupResult{raw: raw, ok: ok}, nil
 	}
 	if len(counterparts) == 0 {
@@ -72,9 +72,31 @@ func (m *Materializer) evalRollup(
 		return rollupResult{}, err
 	}
 
+	acc := foldRollup(spec.Aggregate, values, targetIDs)
+	if acc == nil {
+		return rollupResult{}, nil
+	}
+
+	switch attr.DataType {
+	case valueobjects.DataTypeDecimal:
+		raw, ok := decimalForRat(acc)
+		return rollupResult{raw: raw, ok: ok}, nil
+	case valueobjects.DataTypeInteger:
+		raw, ok := integerForRat(acc)
+		return rollupResult{raw: raw, ok: ok}, nil
+	default:
+		exact, _ := acc.Float64()
+		raw, ok := numberForType(attr.DataType, exact)
+		return rollupResult{raw: raw, ok: ok}, nil
+	}
+}
+
+// foldRollup folds the base-scope target values with the aggregate. It
+// returns nil when no numeric target value exists.
+func foldRollup(aggregate domainattribute.RollupAggregate, values []domainvalue.Snapshot, targetIDs map[string]bool) *big.Rat {
 	var acc *big.Rat
-	seen := 0
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		if v.Locale != "" || v.Channel != "" {
 			continue
 		}
@@ -88,38 +110,22 @@ func (m *Materializer) evalRollup(
 			// the total disappear.
 			continue
 		}
-		seen++
 		switch {
 		case acc == nil:
 			acc = new(big.Rat).Set(r)
-		case spec.Aggregate == domainattribute.RollupSum:
+		case aggregate == domainattribute.RollupSum:
 			acc.Add(acc, r)
-		case spec.Aggregate == domainattribute.RollupMin:
+		case aggregate == domainattribute.RollupMin:
 			if r.Cmp(acc) < 0 {
 				acc.Set(r)
 			}
-		case spec.Aggregate == domainattribute.RollupMax:
+		case aggregate == domainattribute.RollupMax:
 			if r.Cmp(acc) > 0 {
 				acc.Set(r)
 			}
 		}
 	}
-	if seen == 0 {
-		return rollupResult{}, nil
-	}
-
-	switch attr.DataType {
-	case valueobjects.DataTypeDecimal:
-		raw, ok := decimalForRat(acc, true)
-		return rollupResult{raw: raw, ok: ok}, nil
-	case valueobjects.DataTypeInteger:
-		raw, ok := integerForRat(acc, true)
-		return rollupResult{raw: raw, ok: ok}, nil
-	default:
-		exact, _ := acc.Float64()
-		raw, ok := numberForType(attr.DataType, exact, true)
-		return rollupResult{raw: raw, ok: ok}, nil
-	}
+	return acc
 }
 
 // counterparts lists the entities one relationship reaches from an entity, in
@@ -139,11 +145,12 @@ func (m *Materializer) counterparts(
 	}
 	out := make([]string, 0, len(links))
 	seen := map[string]bool{}
-	for _, link := range links {
+	for i := range links {
+		link := &links[i]
 		if link.Definition.InternalName != relationship {
 			continue
 		}
-		other := counterpartOf(link, entityID)
+		other := counterpartOf(*link, entityID)
 		if other == "" || !directionMatches(direction, link.Role) {
 			continue
 		}
@@ -220,7 +227,8 @@ func (m *Materializer) attributeIDsNamed(
 		if aerr != nil {
 			return nil, fmt.Errorf("load counterpart attributes: %w", aerr)
 		}
-		for _, a := range attrs {
+		for i := range attrs {
+			a := &attrs[i]
 			if a.Attribute.InternalName == name {
 				ids[a.Attribute.ID.String()] = true
 			}
@@ -241,7 +249,8 @@ func (m *Materializer) typesOf(
 		return nil, fmt.Errorf("load counterpart values: %w", err)
 	}
 	out := map[string]bool{}
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		out[v.TypeDefinitionID.String()] = true
 	}
 	return out, nil
@@ -277,8 +286,9 @@ func (m *Materializer) handleLink(ctx context.Context, env events.Envelope) erro
 	// entity whose every attribute is a rollup holds no value yet, so its type
 	// is not discoverable from its values.
 	parentType, childType := "", ""
-	if def, derr := m.factory.New(uow.WithSystemAccess(ctx)).
-		Relationships().GetDefinition(uow.WithSystemAccess(ctx), p.RelationshipDefinitionID); derr == nil {
+	def, derr := m.factory.New(uow.WithSystemAccess(ctx)).
+		Relationships().GetDefinition(uow.WithSystemAccess(ctx), p.RelationshipDefinitionID)
+	if derr == nil {
 		parentType = def.ParentTypeID.String()
 		childType = def.ChildTypeID.String()
 	}
@@ -326,13 +336,14 @@ func (m *Materializer) cascadeToNeighbours(ctx context.Context, entityID string)
 
 	var errs []error
 	seen := map[string]bool{}
-	for _, link := range links {
-		other := counterpartOf(link, entityID)
+	for i := range links {
+		link := &links[i]
+		other := counterpartOf(*link, entityID)
 		if other == "" || seen[other] {
 			continue
 		}
 		seen[other] = true
-		if err := m.recomputeEntityByID(ctx, other, declaredTypeOf(link, other)); err != nil {
+		if err := m.recomputeEntityByID(ctx, other, declaredTypeOf(*link, other)); err != nil {
 			errs = append(errs, err)
 		}
 	}

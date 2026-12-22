@@ -70,7 +70,7 @@ func TestClientConformance(t *testing.T) {
 				So(len(vals), ShouldEqual, 2)
 			})
 
-			Convey("And an FQL query iterates the matching entities", func() {
+			Convey("Then an FQL query iterates the matching entities", func() {
 				var ids []string
 				for row, err := range c.Query(ctx, "product", `price > 10`) {
 					So(err, ShouldBeNil)
@@ -79,16 +79,9 @@ func TestClientConformance(t *testing.T) {
 				So(ids, ShouldResemble, []string{"sku-1"})
 			})
 
-			Convey("And GraphQL returns the same data", func() {
+			Convey("Then GraphQL returns the same data", func() {
 				var res struct {
-					Product struct {
-						Edges []struct {
-							Node struct {
-								EntityID string `json:"entityId"`
-								Name     string `json:"name"`
-							} `json:"node"`
-						} `json:"edges"`
-					} `json:"product"`
+					Product productConnection `json:"product"`
 				}
 				err := c.GraphQL(ctx, `{ product(filter:"price > 10") { edges { node { entityId name } } } }`, nil, &res)
 				So(err, ShouldBeNil)
@@ -114,7 +107,7 @@ func TestClientConformance(t *testing.T) {
 		})
 
 		Convey("When paging a list and requesting the total", func() {
-			for i := 0; i < 5; i++ {
+			for i := range 5 {
 				_, err := c.Types().Create(ctx, client.CreateTypeInput{InternalName: "t" + string(rune('a'+i)), DisplayName: "T"})
 				So(err, ShouldBeNil)
 			}
@@ -557,7 +550,7 @@ func TestWebhookSubscriptionUpdateConformance(t *testing.T) {
 				So(apiErr.Code, ShouldEqual, client.CodeValidation)
 			})
 
-			Convey("And the URL it was sent with did not take effect", func() {
+			Convey("Then the URL it was sent with did not take effect", func() {
 				got, gerr := c.Webhooks().Get(ctx, sub.ID)
 				So(gerr, ShouldBeNil)
 				So(got.URL, ShouldEqual, "http://127.0.0.1:9/first")
@@ -619,7 +612,7 @@ func TestSignedMediaURLConformance(t *testing.T) {
 			Convey("Then a caller with no credential at all can fetch the bytes", func() {
 				So(lerr, ShouldBeNil)
 				// A bare http.Get: no client, no token, nothing but the link.
-				resp, gerr := http.Get(ts.URL + link.URL)
+				resp, gerr := httpGet(http.DefaultClient, ts.URL+link.URL)
 				So(gerr, ShouldBeNil)
 				defer func() { _ = resp.Body.Close() }()
 				body, rerr := io.ReadAll(resp.Body)
@@ -646,4 +639,20 @@ func TestSignedMediaURLConformance(t *testing.T) {
 			})
 		})
 	})
+}
+
+// productNode is one product in a GraphQL connection.
+type productNode struct {
+	EntityID string `json:"entityId"`
+	Name     string `json:"name"`
+}
+
+// productEdge is one edge of the product connection.
+type productEdge struct {
+	Node productNode `json:"node"`
+}
+
+// productConnection is the product field of a GraphQL response.
+type productConnection struct {
+	Edges []productEdge `json:"edges"`
 }

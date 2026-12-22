@@ -24,6 +24,13 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
+// Errors that this file's tests inject.
+var (
+	errAuditWriteFailed      = errors.New("audit write failed")
+	errInnerUnitOfWorkFailed = errors.New("inner unit of work failed")
+	errValidationFailed      = errors.New("validation failed")
+)
+
 // harness spins one in-memory service and provides schema shorthand.
 type harness struct {
 	svc *flexitype.Service
@@ -333,7 +340,7 @@ func TestMemoryTransactor(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			var order []string
-			tx.OnPreCommit(func(context.Context) error { return errors.New("audit write failed") })
+			tx.OnPreCommit(func(context.Context) error { return errAuditWriteFailed })
 			tx.OnPostCommit(func(context.Context) error { order = append(order, "post"); return nil })
 			tx.OnRollback(func(context.Context) error { order = append(order, "rollback"); return nil })
 
@@ -440,7 +447,7 @@ func TestMemoryTransactor(t *testing.T) {
 			outer, err := store.Transactor().Begin(ctx)
 			So(err, ShouldBeNil)
 
-			boom := errors.New("inner unit of work failed")
+			boom := errInnerUnitOfWorkFailed
 			innerErr := outer.InTransaction(ctx, func(tx db.Transactor) error {
 				So(repos.TypeDefinitions.WithTx(tx).Save(ctx, td), ShouldBeNil)
 				return boom
@@ -573,7 +580,7 @@ func TestTransactorOutsideTransaction(t *testing.T) {
 			}, time.Now())
 			So(err, ShouldBeNil)
 
-			boom := errors.New("validation failed")
+			boom := errValidationFailed
 			var rolledBack bool
 			err = tr.InTransaction(ctx, func(tx db.Transactor) error {
 				tx.OnRollback(func(context.Context) error { rolledBack = true; return nil })

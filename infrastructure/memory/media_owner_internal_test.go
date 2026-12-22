@@ -65,7 +65,7 @@ func TestMediaValueForKeyBreaksTiesByID(t *testing.T) {
 
 		Convey("When the owning value is resolved 20 times", func() {
 			owners := map[string]int{}
-			for i := 0; i < 20; i++ {
+			for range 20 {
 				snap, ok, err := repo.MediaValueForKey(ctx, tenant, "k1")
 				So(err, ShouldBeNil)
 				So(ok, ShouldBeTrue)

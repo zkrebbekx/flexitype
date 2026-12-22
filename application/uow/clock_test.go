@@ -13,7 +13,7 @@ func TestUTCNow(t *testing.T) {
 		Convey("Then it returns UTC wall-clock time", func() {
 			So(now.Location(), ShouldEqual, time.UTC)
 		})
-		Convey("And the monotonic reading is stripped (so stored timestamps round-trip)", func() {
+		Convey("Then the monotonic reading is stripped (so stored timestamps round-trip)", func() {
 			// A time carrying a monotonic reading is not equal to its own
 			// wall-clock Round(0); UTCNow must already be wall-clock only.
 			So(now.Equal(now.Round(0)), ShouldBeTrue)

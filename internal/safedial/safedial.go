@@ -9,19 +9,20 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"syscall"
 	"time"
 )
 
-// ErrBlockedAddress is returned when a dial target resolves to a
+// BlockedAddressError is returned when a dial target resolves to a
 // non-public address and private egress is not allowed.
-type ErrBlockedAddress struct {
+type BlockedAddressError struct {
 	Host string
 	IP   string
 }
 
-func (e *ErrBlockedAddress) Error() string {
+func (e *BlockedAddressError) Error() string {
 	return fmt.Sprintf("safedial: blocked connection to non-public address %s (%s)", e.Host, e.IP)
 }
 
@@ -78,7 +79,9 @@ func NewClient(opts Options) *http.Client {
 	// allowed — and the proxy fetched the metadata service. The guard was
 	// still there, still correct, and answering a question about the wrong
 	// address.
-	proxy := func(*http.Request) (*url.URL, error) { return nil, nil }
+	proxy := func(*http.Request) (*url.URL, error) {
+		return nil, nil //nolint:nilnil // http.Transport.Proxy contract: a nil URL means no proxy.
+	}
 	if opts.UseEnvironmentProxy {
 		proxy = http.ProxyFromEnvironment
 	}
@@ -105,7 +108,7 @@ func guardAddress(address string) error {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !isPublic(ip) {
-		return &ErrBlockedAddress{Host: address, IP: host}
+		return &BlockedAddressError{Host: address, IP: host}
 	}
 	return nil
 }
@@ -118,40 +121,43 @@ func isPublic(ip net.IP) bool {
 	}
 	// Cloud metadata and shared CGNAT/benchmark/reserved ranges that
 	// net.IP does not classify as private.
-	for _, cidr := range blockedCIDRs {
-		if cidr.Contains(ip) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range blockedPrefixes() {
+		if p.Contains(addr) {
 			return false
 		}
 	}
 	return true
 }
 
-// blockedCIDRs are ranges net.IP does not classify as private but which
-// must never be dialled. IPv4-mapped IPv6 is deliberately absent: Go
-// stores IPv4 in a 16-byte ::ffff:0:0/96 form, so blocking that range
-// would reject every IPv4 address — mapped loopback/private addresses are
-// already caught by the IsLoopback/IsPrivate checks above.
-var blockedCIDRs = mustCIDRs(
-	"100.64.0.0/10",   // RFC 6598 CGNAT
-	"192.0.0.0/24",    // RFC 6890 IETF protocol assignments
-	"192.0.2.0/24",    // TEST-NET-1
-	"198.18.0.0/15",   // benchmarking
-	"198.51.100.0/24", // TEST-NET-2
-	"203.0.113.0/24",  // TEST-NET-3
-	"240.0.0.0/4",     // reserved
-	"64:ff9b::/96",    // NAT64
-	"100::/64",        // discard-only
-	"2001:db8::/32",   // documentation
-)
-
-func mustCIDRs(cidrs ...string) []*net.IPNet {
-	out := make([]*net.IPNet, 0, len(cidrs))
-	for _, c := range cidrs {
-		_, n, err := net.ParseCIDR(c)
-		if err != nil {
-			panic("safedial: bad CIDR " + c)
-		}
-		out = append(out, n)
+// blockedPrefixes are ranges net.IP does not classify as private but which
+// must never be dialled. IPv4-mapped IPv6 is deliberately absent: isPublic
+// unmaps an address before the check, and mapped loopback/private addresses
+// are already caught by the IsLoopback/IsPrivate checks.
+//
+// The prefixes are built from bytes rather than parsed, so there is no parse
+// error to handle; TestBlockedPrefixes pins their text form.
+func blockedPrefixes() []netip.Prefix {
+	v4 := func(a, b, c byte, bits int) netip.Prefix {
+		return netip.PrefixFrom(netip.AddrFrom4([4]byte{a, b, c, 0}), bits)
 	}
-	return out
+	v6 := func(hi0, hi1, hi2, hi3 byte, bits int) netip.Prefix {
+		return netip.PrefixFrom(netip.AddrFrom16([16]byte{hi0, hi1, hi2, hi3}), bits)
+	}
+	return []netip.Prefix{
+		v4(100, 64, 0, 10),             // RFC 6598 CGNAT
+		v4(192, 0, 0, 24),              // RFC 6890 IETF protocol assignments
+		v4(192, 0, 2, 24),              // TEST-NET-1
+		v4(198, 18, 0, 15),             // benchmarking
+		v4(198, 51, 100, 24),           // TEST-NET-2
+		v4(203, 0, 113, 24),            // TEST-NET-3
+		v4(240, 0, 0, 4),               // reserved
+		v6(0x00, 0x64, 0xff, 0x9b, 96), // NAT64 64:ff9b::/96
+		v6(0x01, 0x00, 0x00, 0x00, 64), // discard-only 100::/64
+		v6(0x20, 0x01, 0x0d, 0xb8, 32), // documentation 2001:db8::/32
+	}
 }

@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -27,7 +26,7 @@ func incompressible(n int) string {
 	out := make([]byte, n)
 	// A xorshift keeps this deterministic without importing a generator, so a
 	// failure is reproducible.
-	state := uint32(0x9E3779B9) ^ uint32(n)
+	state := uint32(0x9E3779B9) ^ uint32(n&0xFFFFFFFF)
 	for i := range out {
 		state ^= state << 13
 		state ^= state >> 17
@@ -69,7 +68,7 @@ func TestLongTextValuesPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		write := func(entity string, n int) error {
-			raw, _ := json.Marshal(incompressible(n))
+			raw := mustJSON(incompressible(n))
 			_, werr := ia.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: body.ID.String(), EntityID: entity,
 				TypeDefinitionID: article.ID.String(), Value: raw,
@@ -114,7 +113,7 @@ func TestLongTextValuesPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		writeSlug := func(entity, value string) error {
-			raw, _ := json.Marshal(value)
+			raw := mustJSON(value)
 			_, werr := ia.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: slug.ID.String(), EntityID: entity,
 				TypeDefinitionID: article.ID.String(), Value: raw,

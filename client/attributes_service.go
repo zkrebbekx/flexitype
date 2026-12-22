@@ -66,6 +66,7 @@ type UpdateAttributeInput struct {
 // ListAttributesOptions filters an attribute listing.
 type ListAttributesOptions struct {
 	ListOptions
+
 	TypeDefinitionID string
 	InternalNames    []string
 	DataTypes        []string

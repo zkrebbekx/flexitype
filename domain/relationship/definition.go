@@ -107,83 +107,12 @@ type NewDefinitionInput struct {
 
 // NewDefinition creates a relationship Definition.
 func NewDefinition(in NewDefinitionInput, now time.Time) (*Definition, []events.Event, error) {
-	if in.TenantID.IsZero() {
-		in.TenantID = valueobjects.DefaultTenant
+	if err := in.prepare(); err != nil {
+		return nil, nil, err
 	}
-	if !internalNamePattern.MatchString(in.InternalName) {
-		return nil, nil, domainerrors.NewValidation(
-			"internal name must be snake_case, start with a letter and be 2-63 characters",
-			"internal_name", in.InternalName,
-		)
-	}
-	if in.DisplayName == "" {
-		return nil, nil, domainerrors.NewValidation("display name is required")
-	}
-	if in.ParentType == nil || in.ChildType == nil {
-		return nil, nil, domainerrors.NewValidation("parent and child types are required")
-	}
-	if in.ParentType.Kind() != typedef.KindEntity || in.ChildType.Kind() != typedef.KindEntity {
-		return nil, nil, domainerrors.NewValidation("relationship endpoints must be entity types")
-	}
-	if in.ParentType.IsArchived() || in.ChildType.IsArchived() {
-		return nil, nil, domainerrors.NewValidation("relationship endpoints must not be archived")
-	}
-	if in.AttributeSet == nil || in.AttributeSet.Kind() != typedef.KindRelationshipAttributes {
-		return nil, nil, domainerrors.NewValidation("a relationship definition requires its attribute-set type")
-	}
-	if in.Kind == "" {
-		in.Kind = KindDirected
-	}
-	if !in.Kind.valid() {
-		return nil, nil, domainerrors.NewValidation("relationship kind must be directed or symmetric")
-	}
-	if in.ParentVersionPolicy == "" {
-		in.ParentVersionPolicy = PolicyLatest
-	}
-	if in.ChildVersionPolicy == "" {
-		in.ChildVersionPolicy = PolicyLatest
-	}
-	if !in.ParentVersionPolicy.valid() || !in.ChildVersionPolicy.valid() {
-		return nil, nil, domainerrors.NewValidation("version policies must be latest or pinned")
-	}
-	if in.Kind == KindSymmetric {
-		// Pinning is inherently directional and roles are undefined on an
-		// unordered pair.
-		if in.ParentVersionPolicy == PolicyPinned || in.ChildVersionPolicy == PolicyPinned {
-			return nil, nil, domainerrors.NewValidation("symmetric relationships cannot pin versions")
-		}
-		if in.ParentLabel != "" || in.ChildLabel != "" {
-			return nil, nil, domainerrors.NewValidation("symmetric relationships do not take side labels")
-		}
-		// A symmetric link has no parent side, so a parents bound could
-		// never be enforced: enforceCardinality and RelationshipRequirements
-		// read the CHILDREN bounds for a symmetric kind. Storing one made a
-		// declared cap invisible — a symmetric spouse_of with max_parents 1
-		// accepted a-b, a-c and a-d — so it is refused rather than ignored.
-		if in.MinParents != nil || in.MaxParents != nil {
-			return nil, nil, domainerrors.NewValidation(
-				"symmetric relationships take min_children/max_children only: the pair is unordered, so a " +
-					"parents bound is never enforced. Express the limit with min_children/max_children")
-		}
-	}
-
-	var extendsID *valueobjects.RelationshipDefinitionID
-	if in.Extends != nil {
-		// Inheritance: the extending definition must connect the same
-		// endpoint types; its attribute set layers on top of the base's.
-		if in.Extends.IsArchived() {
-			return nil, nil, domainerrors.NewValidation("cannot extend an archived relationship definition")
-		}
-		if in.Extends.Kind() != in.Kind {
-			return nil, nil, domainerrors.NewValidation(
-				"an extending relationship definition must have the same kind as its base")
-		}
-		if !in.Extends.ParentTypeID().Equals(in.ParentType.ID()) || !in.Extends.ChildTypeID().Equals(in.ChildType.ID()) {
-			return nil, nil, domainerrors.NewValidation(
-				"an extending relationship definition must connect the same parent and child types as its base")
-		}
-		id := in.Extends.ID()
-		extendsID = &id
+	extendsID, err := in.extendsID()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	d := &Definition{
@@ -217,6 +146,108 @@ func NewDefinition(in NewDefinitionInput, now time.Time) (*Definition, []events.
 		ChildTypeID:              d.childTypeID,
 		OccurredAt:               now,
 	}}, nil
+}
+
+// prepare fills the defaults of a new definition and validates its shape.
+func (in *NewDefinitionInput) prepare() error {
+	if in.TenantID.IsZero() {
+		in.TenantID = valueobjects.DefaultTenant
+	}
+	if err := in.validateEndpoints(); err != nil {
+		return err
+	}
+	if in.Kind == "" {
+		in.Kind = KindDirected
+	}
+	if !in.Kind.valid() {
+		return domainerrors.NewValidation("relationship kind must be directed or symmetric")
+	}
+	if in.ParentVersionPolicy == "" {
+		in.ParentVersionPolicy = PolicyLatest
+	}
+	if in.ChildVersionPolicy == "" {
+		in.ChildVersionPolicy = PolicyLatest
+	}
+	if !in.ParentVersionPolicy.valid() || !in.ChildVersionPolicy.valid() {
+		return domainerrors.NewValidation("version policies must be latest or pinned")
+	}
+	if in.Kind == KindSymmetric {
+		return in.validateSymmetric()
+	}
+	return nil
+}
+
+// validateEndpoints checks the names and the three types of a new
+// definition.
+func (in *NewDefinitionInput) validateEndpoints() error {
+	if !internalNamePattern.MatchString(in.InternalName) {
+		return domainerrors.NewValidation(
+			"internal name must be snake_case, start with a letter and be 2-63 characters",
+			"internal_name", in.InternalName,
+		)
+	}
+	if in.DisplayName == "" {
+		return domainerrors.NewValidation("display name is required")
+	}
+	if in.ParentType == nil || in.ChildType == nil {
+		return domainerrors.NewValidation("parent and child types are required")
+	}
+	if in.ParentType.Kind() != typedef.KindEntity || in.ChildType.Kind() != typedef.KindEntity {
+		return domainerrors.NewValidation("relationship endpoints must be entity types")
+	}
+	if in.ParentType.IsArchived() || in.ChildType.IsArchived() {
+		return domainerrors.NewValidation("relationship endpoints must not be archived")
+	}
+	if in.AttributeSet == nil || in.AttributeSet.Kind() != typedef.KindRelationshipAttributes {
+		return domainerrors.NewValidation("a relationship definition requires its attribute-set type")
+	}
+	return nil
+}
+
+// validateSymmetric checks the settings that a symmetric definition cannot
+// take.
+func (in *NewDefinitionInput) validateSymmetric() error {
+	// Pinning is inherently directional and roles are undefined on an
+	// unordered pair.
+	if in.ParentVersionPolicy == PolicyPinned || in.ChildVersionPolicy == PolicyPinned {
+		return domainerrors.NewValidation("symmetric relationships cannot pin versions")
+	}
+	if in.ParentLabel != "" || in.ChildLabel != "" {
+		return domainerrors.NewValidation("symmetric relationships do not take side labels")
+	}
+	// A symmetric link has no parent side, so a parents bound could never
+	// be enforced: enforceCardinality and RelationshipRequirements read the
+	// CHILDREN bounds for a symmetric kind. Storing one made a declared cap
+	// invisible — a symmetric spouse_of with max_parents 1 accepted a-b, a-c
+	// and a-d — so it is refused rather than ignored.
+	if in.MinParents != nil || in.MaxParents != nil {
+		return domainerrors.NewValidation(
+			"symmetric relationships take min_children/max_children only: the pair is unordered, so a " +
+				"parents bound is never enforced. Express the limit with min_children/max_children")
+	}
+	return nil
+}
+
+// extendsID validates the base definition, if any, and returns its id.
+// Inheritance: the extending definition must connect the same endpoint
+// types; its attribute set layers on top of the base's.
+func (in *NewDefinitionInput) extendsID() (*valueobjects.RelationshipDefinitionID, error) {
+	if in.Extends == nil {
+		return nil, nil //nolint:nilnil // No base: the definition extends nothing.
+	}
+	if in.Extends.IsArchived() {
+		return nil, domainerrors.NewValidation("cannot extend an archived relationship definition")
+	}
+	if in.Extends.Kind() != in.Kind {
+		return nil, domainerrors.NewValidation(
+			"an extending relationship definition must have the same kind as its base")
+	}
+	if !in.Extends.ParentTypeID().Equals(in.ParentType.ID()) || !in.Extends.ChildTypeID().Equals(in.ChildType.ID()) {
+		return nil, domainerrors.NewValidation(
+			"an extending relationship definition must connect the same parent and child types as its base")
+	}
+	id := in.Extends.ID()
+	return &id, nil
 }
 
 // UpdateDefinitionInput carries the mutable fields of a Definition.

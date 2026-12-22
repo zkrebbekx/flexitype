@@ -49,64 +49,6 @@ func NewInteractor(u uow.UnitOfWork, typeDefs domaintypedef.Repository, attrs do
 	return &Interactor{uow: u, typeDefs: typeDefs, attrs: attrs, values: values, deps: deps, units: units, now: uow.UTCNow}
 }
 
-// normalizeQuantityOperands rebases every quantity operand a rule carries: the
-// conditions against the SOURCE attribute's unit family, and the effect's
-// allowed values and nested min/max constraints against the TARGET's.
-//
-// Attribute constraints and static defaults were rebased; the identical
-// operands inside a dependency were not, and ParseValue stores whatever base
-// the caller supplied. So "if weight > 5 kg then require hazard_class",
-// written through the API without computing a base, stored a bound whose base
-// was 0 — and stored values ARE rebased at write time, so the rule fired for
-// every weight. With a wrong base it never fired. Conditional validation on
-// quantities was silently wrong in both directions, with no error at
-// definition time or at evaluation time.
-func (i *Interactor) normalizeQuantityOperands(
-	ctx context.Context,
-	source, target *domainattribute.Definition,
-	conditions []domaindependency.Condition,
-	effect *domaindependency.Effect,
-) error {
-	rebaseWith := func(def *domainattribute.Definition) (func(valueobjects.Value) (valueobjects.Value, error), error) {
-		if def.DataType() != valueobjects.DataTypeQuantity {
-			// Nothing to rebase against; a quantity operand on a
-			// non-quantity attribute is already a type error downstream.
-			return func(v valueobjects.Value) (valueobjects.Value, error) { return v, nil }, nil
-		}
-		if i.units == nil {
-			return nil, domainerrors.NewValidation("unit families are not configured in this deployment")
-		}
-		if def.UnitFamilyID() == "" {
-			return nil, domainerrors.NewValidation(
-				"quantity attribute in a dependency requires a unit family", "attribute", def.InternalName())
-		}
-		famID, err := ulid.Parse(def.UnitFamilyID())
-		if err != nil {
-			return nil, domainerrors.NewValidation(err.Error())
-		}
-		family, err := i.units.Get(ctx, uow.TenantFromContext(ctx), famID)
-		if err != nil {
-			return nil, err
-		}
-		return func(v valueobjects.Value) (valueobjects.Value, error) {
-			return appunit.Rebase(family, v)
-		}, nil
-	}
-
-	rebaseSource, err := rebaseWith(source)
-	if err != nil {
-		return err
-	}
-	if effect == nil {
-		return RebaseRuleOperands(conditions, nil, rebaseSource, nil)
-	}
-	rebaseTarget, err := rebaseWith(target)
-	if err != nil {
-		return err
-	}
-	return RebaseRuleOperands(conditions, effect, rebaseSource, rebaseTarget)
-}
-
 // RebaseRuleOperands applies rebaseSource to every condition operand (value,
 // min, max and the members of an "in" condition) and rebaseTarget to every
 // effect operand (allowed values and the members of min_value, max_value and
@@ -122,67 +64,54 @@ func RebaseRuleOperands(
 	rebaseSource, rebaseTarget func(valueobjects.Value) (valueobjects.Value, error),
 ) error {
 	for idx := range conditions {
-		c := &conditions[idx]
-		for _, ref := range []**valueobjects.Value{&c.Value, &c.Min, &c.Max} {
-			if *ref == nil {
-				continue
-			}
-			nv, err := rebaseSource(**ref)
-			if err != nil {
-				return err
-			}
-			*ref = &nv
-		}
-		for j, v := range c.Values {
-			nv, err := rebaseSource(v)
-			if err != nil {
-				return err
-			}
-			c.Values[j] = nv
+		if err := rebaseCondition(&conditions[idx], rebaseSource); err != nil {
+			return err
 		}
 	}
-
 	if effect == nil {
 		return nil
 	}
-	for j, v := range effect.AllowedValues {
-		nv, err := rebaseTarget(v)
+	if err := rebaseEach(effect.AllowedValues, rebaseTarget); err != nil {
+		return err
+	}
+	// The attribute-level normaliser rebases a one_of's members; the effect
+	// loop once had no arm for it, so an effect naming an allowed quantity
+	// compared a caller's base magnitude against an unconverted member and
+	// refused the EXACT allowed value — blaming the writer for a rule the
+	// schema author wrote. Both now share domainattribute.RebaseConstraint.
+	for idx, c := range effect.Constraints {
+		rebased, err := domainattribute.RebaseConstraint(c, rebaseTarget)
 		if err != nil {
 			return err
 		}
-		effect.AllowedValues[j] = nv
+		effect.Constraints[idx] = rebased
 	}
-	for idx, c := range effect.Constraints {
-		switch cc := c.(type) {
-		case domainattribute.MinValue:
-			nv, err := rebaseTarget(cc.Min)
-			if err != nil {
-				return err
-			}
-			effect.Constraints[idx] = domainattribute.MinValue{Min: nv}
-		case domainattribute.MaxValue:
-			nv, err := rebaseTarget(cc.Max)
-			if err != nil {
-				return err
-			}
-			effect.Constraints[idx] = domainattribute.MaxValue{Max: nv}
-		case domainattribute.OneOf:
-			// The attribute-level normaliser rebases a one_of's members; the
-			// effect loop had no arm for it, so an effect naming an allowed
-			// quantity compared a caller's base magnitude against an
-			// unconverted member and refused the EXACT allowed value —
-			// blaming the writer for a rule the schema author wrote.
-			members := make([]valueobjects.Value, len(cc.Values))
-			for k, v := range cc.Values {
-				nv, verr := rebaseTarget(v)
-				if verr != nil {
-					return verr
-				}
-				members[k] = nv
-			}
-			effect.Constraints[idx] = domainattribute.OneOf{Values: members}
+	return nil
+}
 
+// rebaseCondition rebases every operand of one condition.
+func rebaseCondition(c *domaindependency.Condition, rebase func(valueobjects.Value) (valueobjects.Value, error)) error {
+	for _, ref := range []**valueobjects.Value{&c.Value, &c.Min, &c.Max} {
+		if *ref == nil {
+			continue
 		}
+		nv, err := rebase(**ref)
+		if err != nil {
+			return err
+		}
+		*ref = &nv
+	}
+	return rebaseEach(c.Values, rebase)
+}
+
+// rebaseEach rebases every value of vals in place.
+func rebaseEach(vals []valueobjects.Value, rebase func(valueobjects.Value) (valueobjects.Value, error)) error {
+	for j, v := range vals {
+		nv, err := rebase(v)
+		if err != nil {
+			return err
+		}
+		vals[j] = nv
 	}
 	return nil
 }
@@ -214,34 +143,23 @@ func (i *Interactor) Create(ctx context.Context, in CreateInput) (*domaindepende
 	}
 
 	var snap domaindependency.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		attrs := i.attrs.WithTx(tx)
 		deps := i.deps.WithTx(tx)
 
-		source, err := attrs.Get(ctx, sourceID)
+		source, target, err := newRuleEndpoints(ctx, attrs, sourceID, targetID, in)
 		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, source.TenantID(), "attribute_definition", in.SourceAttributeID); err != nil {
-			return err
-		}
-		target, err := attrs.GetForUpdate(ctx, targetID)
-		if err != nil {
-			return err
-		}
-		if err := uow.EnsureTenant(ctx, target.TenantID(), "attribute_definition", in.TargetAttributeID); err != nil {
-			return err
-		}
-		if err := assertRuleAccess(ctx, source, target); err != nil {
 			return err
 		}
 
 		// Both attributes must live on one hierarchy chain so every entity
 		// holding the target also holds (or inherits) the source.
-		if err := i.checkSameChain(ctx, tx, source, target); err != nil {
+		err = i.checkSameChain(ctx, tx, source, target)
+		if err != nil {
 			return err
 		}
-		if err := i.normalizeQuantityOperands(ctx, source, target, conditions, &effect); err != nil {
+		err = i.normalizeQuantityOperands(ctx, source, target, conditions, &effect)
+		if err != nil {
 			return err
 		}
 
@@ -307,7 +225,7 @@ func (i *Interactor) Update(ctx context.Context, in UpdateInput) (*domaindepende
 	}
 
 	var snap domaindependency.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		attrs := i.attrs.WithTx(tx)
 		deps := i.deps.WithTx(tx)
 
@@ -315,42 +233,22 @@ func (i *Interactor) Update(ctx context.Context, in UpdateInput) (*domaindepende
 		if err != nil {
 			return err
 		}
-		if err := uow.EnsureTenant(ctx, d.TenantID(), domaindependency.AggregateType, in.ID); err != nil {
+		err = uow.EnsureTenant(ctx, d.TenantID(), domaindependency.AggregateType, in.ID)
+		if err != nil {
 			return err
 		}
 		before := d.Snapshot()
 
-		// COMPARE-AND-SWAP against the version the caller read, before every
-		// other rule. A conflict means the rule being replaced is not the rule
-		// the caller loaded, so the checks below would judge the wrong
-		// baseline — and a dependency governs what values are accepted, so a
-		// lost update here silently changes validation for every later write.
-		if in.Version != nil && *in.Version != before.Version {
-			return domainerrors.NewConflict(
-				"the dependency was modified by someone else; reload it and retry",
-				"dependency_id", in.ID,
-				"expected_version", *in.Version,
-				"actual_version", before.Version)
+		if verr := checkRuleVersion(in, before); verr != nil {
+			return verr
 		}
-
-		source, err := attrs.Get(ctx, d.SourceAttributeID())
+		source, target, err := existingRuleEndpoints(ctx, attrs, d)
 		if err != nil {
 			return err
 		}
-		// Lock the target definition the way Create does. The value write
-		// path serializes on this row (lockDefinition), so without the lock
-		// a value write could load the old rule while an Update commits a
-		// tighter effect, then commit a now-forbidden value — permanently,
-		// since nothing revalidates stored values.
-		target, err := attrs.GetForUpdate(ctx, d.TargetAttributeID())
-		if err != nil {
-			return err
-		}
-		if err := assertRuleAccess(ctx, source, target); err != nil {
-			return err
-		}
 
-		if err := i.normalizeQuantityOperands(ctx, source, target, conditions, &effect); err != nil {
+		err = i.normalizeQuantityOperands(ctx, source, target, conditions, &effect)
+		if err != nil {
 			return err
 		}
 
@@ -391,14 +289,15 @@ func (i *Interactor) Archive(ctx context.Context, rawID string) (*domaindependen
 	}
 
 	var snap domaindependency.Snapshot
-	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
+	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) (err error) {
 		deps := i.deps.WithTx(tx)
 
 		d, err := deps.GetForUpdate(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := uow.EnsureTenant(ctx, d.TenantID(), domaindependency.AggregateType, rawID); err != nil {
+		err = uow.EnsureTenant(ctx, d.TenantID(), domaindependency.AggregateType, rawID)
+		if err != nil {
 			return err
 		}
 		// Archiving a rule changes what the TARGET attribute accepts, so it
@@ -550,7 +449,8 @@ func (i *Interactor) EffectiveSchema(ctx context.Context, rawAttrID, rawEntityID
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, def.TenantID(), "attribute_definition", rawAttrID); err != nil {
+	err = uow.EnsureTenant(ctx, def.TenantID(), "attribute_definition", rawAttrID)
+	if err != nil {
 		return nil, err
 	}
 	// A target the caller may not read is reported as not found, exactly as
@@ -572,9 +472,9 @@ func (i *Interactor) EffectiveSchema(ctx context.Context, rawAttrID, rawEntityID
 		// for every subtype entity — the cascading-picklist case it exists to
 		// serve. ListByEntities keys on (tenant, entity) with no type filter,
 		// which is what GraphQL already used.
-		entityValues, err := i.values.ListByEntities(ctx, def.TenantID(), []valueobjects.EntityID{entityID})
-		if err != nil {
-			return nil, err
+		entityValues, eerr := i.values.ListByEntities(ctx, def.TenantID(), []valueobjects.EntityID{entityID})
+		if eerr != nil {
+			return nil, eerr
 		}
 		// Resolve against the caller's READABLE values only. This endpoint
 		// used to read the raw repository, so the one bit it returns was a
@@ -583,9 +483,9 @@ func (i *Interactor) EffectiveSchema(ctx context.Context, rawAttrID, rawEntityID
 		// that source (~20 requests per exact value). A rule whose source the
 		// caller cannot see now simply does not fire, which matches what the
 		// same caller is told the entity holds.
-		entityValues, err = i.readableOnly(ctx, entityValues)
-		if err != nil {
-			return nil, err
+		entityValues, eerr = i.readableOnly(ctx, entityValues)
+		if eerr != nil {
+			return nil, eerr
 		}
 		for _, av := range entityValues {
 			sourceValues[av.AttributeDefinitionID()] = append(sourceValues[av.AttributeDefinitionID()], av.Value())
@@ -606,6 +506,64 @@ func (i *Interactor) EffectiveSchema(ctx context.Context, rawAttrID, rawEntityID
 		AllowedValues:         schema.AllowedValues,
 		RequiredEnforcement:   string(schema.RequiredEnforcement.Or(domaindependency.DefaultEnforcement)),
 	}, nil
+}
+
+// normalizeQuantityOperands rebases every quantity operand a rule carries: the
+// conditions against the SOURCE attribute's unit family, and the effect's
+// allowed values and nested min/max constraints against the TARGET's.
+//
+// Attribute constraints and static defaults were rebased; the identical
+// operands inside a dependency were not, and ParseValue stores whatever base
+// the caller supplied. So "if weight > 5 kg then require hazard_class",
+// written through the API without computing a base, stored a bound whose base
+// was 0 — and stored values ARE rebased at write time, so the rule fired for
+// every weight. With a wrong base it never fired. Conditional validation on
+// quantities was silently wrong in both directions, with no error at
+// definition time or at evaluation time.
+func (i *Interactor) normalizeQuantityOperands(
+	ctx context.Context,
+	source, target *domainattribute.Definition,
+	conditions []domaindependency.Condition,
+	effect *domaindependency.Effect,
+) error {
+	rebaseWith := func(def *domainattribute.Definition) (func(valueobjects.Value) (valueobjects.Value, error), error) {
+		if def.DataType() != valueobjects.DataTypeQuantity {
+			// Nothing to rebase against; a quantity operand on a
+			// non-quantity attribute is already a type error downstream.
+			return func(v valueobjects.Value) (valueobjects.Value, error) { return v, nil }, nil
+		}
+		if i.units == nil {
+			return nil, domainerrors.NewValidation("unit families are not configured in this deployment")
+		}
+		if def.UnitFamilyID() == "" {
+			return nil, domainerrors.NewValidation(
+				"quantity attribute in a dependency requires a unit family", "attribute", def.InternalName())
+		}
+		famID, err := ulid.Parse(def.UnitFamilyID())
+		if err != nil {
+			return nil, domainerrors.NewValidation(err.Error())
+		}
+		family, err := i.units.Get(ctx, uow.TenantFromContext(ctx), famID)
+		if err != nil {
+			return nil, err
+		}
+		return func(v valueobjects.Value) (valueobjects.Value, error) {
+			return appunit.Rebase(family, v)
+		}, nil
+	}
+
+	rebaseSource, err := rebaseWith(source)
+	if err != nil {
+		return err
+	}
+	if effect == nil {
+		return RebaseRuleOperands(conditions, nil, rebaseSource, nil)
+	}
+	rebaseTarget, err := rebaseWith(target)
+	if err != nil {
+		return err
+	}
+	return RebaseRuleOperands(conditions, effect, rebaseSource, rebaseTarget)
 }
 
 // readableOnly drops the values of attributes the principal may not read,
@@ -706,4 +664,70 @@ func decodeRule(rawConditions, rawEffect json.RawMessage) ([]domaindependency.Co
 		}
 	}
 	return conditions, effect, nil
+}
+
+// newRuleEndpoints loads a new rule's source and locks its target. Both must
+// be in the caller's tenant, and the caller must be able to read both.
+func newRuleEndpoints(ctx context.Context, attrs domainattribute.Repository, sourceID, targetID valueobjects.AttributeDefinitionID, in CreateInput) (source, target *domainattribute.Definition, err error) {
+	source, err = attrs.Get(ctx, sourceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	err = uow.EnsureTenant(ctx, source.TenantID(), "attribute_definition", in.SourceAttributeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	target, err = attrs.GetForUpdate(ctx, targetID)
+	if err != nil {
+		return nil, nil, err
+	}
+	err = uow.EnsureTenant(ctx, target.TenantID(), "attribute_definition", in.TargetAttributeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	err = assertRuleAccess(ctx, source, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	return source, target, nil
+}
+
+// existingRuleEndpoints loads an existing rule's source and locks its
+// target.
+//
+// Lock the target definition the way Create does. The value write path
+// serializes on this row (lockDefinition), so without the lock a value write
+// could load the old rule while an Update commits a tighter effect, then
+// commit a now-forbidden value — permanently, since nothing revalidates
+// stored values.
+func existingRuleEndpoints(ctx context.Context, attrs domainattribute.Repository, d *domaindependency.Dependency) (source, target *domainattribute.Definition, err error) {
+	source, err = attrs.Get(ctx, d.SourceAttributeID())
+	if err != nil {
+		return nil, nil, err
+	}
+	target, err = attrs.GetForUpdate(ctx, d.TargetAttributeID())
+	if err != nil {
+		return nil, nil, err
+	}
+	err = assertRuleAccess(ctx, source, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	return source, target, nil
+}
+
+// checkRuleVersion is the COMPARE-AND-SWAP against the version the caller
+// read, before every other rule. A conflict means the rule being replaced is
+// not the rule the caller loaded, so the checks after it would judge the
+// wrong baseline — and a dependency governs what values are accepted, so a
+// lost update here silently changes validation for every later write.
+func checkRuleVersion(in UpdateInput, before domaindependency.Snapshot) error {
+	if in.Version == nil || *in.Version == before.Version {
+		return nil
+	}
+	return domainerrors.NewConflict(
+		"the dependency was modified by someone else; reload it and retry",
+		"dependency_id", in.ID,
+		"expected_version", *in.Version,
+		"actual_version", before.Version)
 }

@@ -33,7 +33,7 @@ func writeEnvelopes(ctx context.Context, tx db.Transactor, store outbox.Store, n
 	ids := make([]string, n)
 	envs := make([]events.Envelope, n)
 	now := time.Now().UTC()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		id := ulid.New().String()
 		ids[i] = id
 		envs[i] = events.Envelope{
@@ -81,6 +81,8 @@ func TestOutboxLeaseIntegration(t *testing.T) {
 		dispatcher.RegisterFunc("counter", func(_ context.Context, e events.Envelope) error {
 			// Simulate handler latency: if this ran under the sequencer
 			// lock, the second relay could never make progress.
+			// The sleep is the handler's simulated latency, not a wait.
+			// ast-grep-ignore: no-sleep-in-tests
 			time.Sleep(2 * time.Millisecond)
 			mu.Lock()
 			delivered[e.ID]++
@@ -94,8 +96,7 @@ func TestOutboxLeaseIntegration(t *testing.T) {
 		Convey("When both drain concurrently", func() {
 			var wg sync.WaitGroup
 			for _, r := range []*outbox.Relay{relayA, relayB} {
-				wg.Add(1)
-				go func(rel *outbox.Relay) { defer wg.Done(); rel.DrainOnce(ctx) }(r)
+				wg.Go(func() { r.DrainOnce(ctx) })
 			}
 			wg.Wait()
 			// A late pass mops up anything a relay released mid-run.
@@ -141,8 +142,13 @@ func TestOutboxLeaseIntegration(t *testing.T) {
 				So(err, ShouldBeNil)
 				So(again, ShouldBeEmpty)
 
-				Convey("But once the lease expires they are reclaimed and can be finalized", func() {
-					time.Sleep(1200 * time.Millisecond)
+				Convey("Then once the lease expires they are reclaimed and can be finalized", func() {
+					// Age the lease past its TTL rather than wait it out: the
+					// claim compares claimed_at with the database clock.
+					_, err := pool.ExecContext(ctx, `UPDATE flexitype_event_outbox
+					   SET claimed_at = claimed_at - interval '2 seconds'
+					 WHERE claimed_by = 'dead-relay'`)
+					So(err, ShouldBeNil)
 					reclaimed, err := store.Claim(ctx, "live-relay", 5, time.Second)
 					So(err, ShouldBeNil)
 					So(reclaimed, ShouldHaveLength, 5)

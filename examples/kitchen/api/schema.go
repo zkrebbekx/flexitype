@@ -7,6 +7,22 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
+// The internal names of attributes that the API reads by name.
+const (
+	attrName      = "name"
+	attrQuantity  = "quantity"
+	attrPackPrice = "pack_price"
+	attrFoodCost  = "food_cost"
+	attrLineCount = "line_count"
+)
+
+// The data types the kitchen schema uses, by their wire names.
+const (
+	dataTypeDecimal  = "decimal"
+	dataTypeQuantity = "quantity"
+	dataTypeString   = "string"
+)
+
 // The model this example runs on.
 //
 //	ingredient      what a supplier sells, priced per pack
@@ -38,10 +54,14 @@ const (
 // channels a dish is priced for. A price is SCOPED by channel: the same dish
 // costs one thing at a table and another through a delivery app, and both are
 // the same dish.
-var channels = []string{"dine_in", "delivery", "catering"}
+func channels() []string {
+	return []string{"dine_in", "delivery", "catering"}
+}
 
 // locales a dish is named and described in, besides the base value.
-var locales = []string{"en", "fr"}
+func locales() []string {
+	return []string{"en", "fr"}
+}
 
 // ensureSchema creates the model if it is not there. It is idempotent: every
 // step tolerates the conflict of already existing, so a restart re-runs it and
@@ -71,8 +91,9 @@ func ensureSchema(ctx context.Context, c *client.Client, log Logger) error {
 		return err
 	}
 
-	for _, attr := range schemaAttributes(types, massFamily) {
-		if err := ensureAttribute(ctx, c, attr); err != nil {
+	attrs := schemaAttributes(types, massFamily)
+	for i := range attrs {
+		if err := ensureAttribute(ctx, c, attrs[i]); err != nil {
 			return err
 		}
 	}
@@ -88,62 +109,72 @@ func ensureSchema(ctx context.Context, c *client.Client, log Logger) error {
 // dependencies between them: a formula may reference an attribute that does
 // not exist yet, but a ROLLUP's target must already be there.
 func schemaAttributes(types map[string]string, massFamily string) []client.CreateAttributeInput {
-	decimal2 := func(name, display, typeID string, sort int) client.CreateAttributeInput {
-		return client.CreateAttributeInput{
-			TypeDefinitionID: typeID, InternalName: name, DisplayName: display,
-			DataType: "decimal", SortOrder: sort,
-		}
-	}
+	attrs := ingredientAttributes(types, massFamily)
+	attrs = append(attrs, recipeLineAttributes(types, massFamily)...)
+	return append(attrs, dishAttributes(types)...)
+}
 
+// ingredientAttributes is the attributes of an ingredient.
+func ingredientAttributes(types map[string]string, massFamily string) []client.CreateAttributeInput {
 	return []client.CreateAttributeInput{
-		// --- ingredient ---
 		{
-			TypeDefinitionID: types[typeIngredient], InternalName: "name", DisplayName: "Name",
-			DataType: "string", Required: true, SortOrder: 10,
+			TypeDefinitionID: types[typeIngredient], InternalName: attrName, DisplayName: "Name",
+			DataType: dataTypeString, Required: true, SortOrder: 10,
 		},
 		{
 			TypeDefinitionID: types[typeIngredient], InternalName: "supplier", DisplayName: "Supplier",
-			DataType: "string", SortOrder: 20,
+			DataType: dataTypeString, SortOrder: 20,
 		},
 		{
 			TypeDefinitionID: types[typeIngredient], InternalName: "pack_size", DisplayName: "Pack size",
-			DataType: "quantity", UnitFamilyID: massFamily, DisplayUnit: "kg", SortOrder: 30,
+			DataType: dataTypeQuantity, UnitFamilyID: massFamily, DisplayUnit: "kg", SortOrder: 30,
 			HelpText: "What one pack weighs. Enter it in whatever unit the invoice uses; the service converts.",
 		},
-		decimal2("pack_price", "Pack price", types[typeIngredient], 40),
+		{
+			TypeDefinitionID: types[typeIngredient], InternalName: attrPackPrice, DisplayName: "Pack price",
+			DataType: dataTypeDecimal, SortOrder: 40,
+		},
 		{
 			TypeDefinitionID: types[typeIngredient], InternalName: "cost_per_kg", DisplayName: "Cost per kg",
-			DataType: "decimal", SortOrder: 50,
+			DataType: dataTypeDecimal, SortOrder: 50,
 			// A quantity evaluates as its BASE unit, so a pack entered in
 			// pounds and one entered in grams both divide into a cost per kg.
 			Computed: json.RawMessage(`{"kind":"formula","formula":"pack_price / pack_size"}`),
 			HelpText: "Derived. The unit family's base unit is the kilogram, so this is per kg whatever the invoice said.",
 		},
+	}
+}
 
-		// --- recipe line ---
+// recipeLineAttributes is the attributes of a recipe line.
+func recipeLineAttributes(types map[string]string, massFamily string) []client.CreateAttributeInput {
+	return []client.CreateAttributeInput{
 		{
-			TypeDefinitionID: types[typeRecipeLine], InternalName: "quantity", DisplayName: "Quantity",
-			DataType: "quantity", UnitFamilyID: massFamily, DisplayUnit: "g", Required: true, SortOrder: 10,
+			TypeDefinitionID: types[typeRecipeLine], InternalName: attrQuantity, DisplayName: "Quantity",
+			DataType: dataTypeQuantity, UnitFamilyID: massFamily, DisplayUnit: "g", Required: true, SortOrder: 10,
 			HelpText: "How much of the ingredient this dish uses. Grams by default; the cost is per kg either way.",
 		},
 		{
 			TypeDefinitionID: types[typeRecipeLine], InternalName: "ingredient_cost",
-			DisplayName: "Ingredient cost per kg", DataType: "decimal", SortOrder: 20,
+			DisplayName: "Ingredient cost per kg", DataType: dataTypeDecimal, SortOrder: 20,
 			Computed: json.RawMessage(`{"kind":"rollup","rollup":{"relationship":"` + relOfIngredient +
 				`","direction":"parent","aggregate":"sum","target":"cost_per_kg"}}`),
 			HelpText: "Derived from the ingredient this line points at.",
 		},
 		{
 			TypeDefinitionID: types[typeRecipeLine], InternalName: "line_cost", DisplayName: "Line cost",
-			DataType: "decimal", SortOrder: 30,
+			DataType: dataTypeDecimal, SortOrder: 30,
 			Computed: json.RawMessage(`{"kind":"formula","formula":"quantity * ingredient_cost"}`),
 			HelpText: "Derived: the quantity in kilograms times the ingredient's cost per kg.",
 		},
+	}
+}
 
-		// --- dish ---
+// dishAttributes is the attributes of a dish.
+func dishAttributes(types map[string]string) []client.CreateAttributeInput {
+	return []client.CreateAttributeInput{
 		{
-			TypeDefinitionID: types[typeDish], InternalName: "name", DisplayName: "Name",
-			DataType: "string", Required: true, Localizable: true, SortOrder: 10,
+			TypeDefinitionID: types[typeDish], InternalName: attrName, DisplayName: "Name",
+			DataType: dataTypeString, Required: true, Localizable: true, SortOrder: 10,
 			HelpText: "One name per locale. The base value is the one a menu falls back to.",
 		},
 		{
@@ -167,7 +198,7 @@ func schemaAttributes(types map[string]string, massFamily string) []client.Creat
 		},
 		{
 			TypeDefinitionID: types[typeDish], InternalName: "price", DisplayName: "Price",
-			DataType: "decimal", Scopable: true, SortOrder: 50,
+			DataType: dataTypeDecimal, Scopable: true, SortOrder: 50,
 			HelpText: "One price per channel: a table, a delivery app and a catering order are the same dish at different prices.",
 		},
 		{
@@ -176,7 +207,7 @@ func schemaAttributes(types map[string]string, massFamily string) []client.Creat
 		},
 		{
 			TypeDefinitionID: types[typeDish], InternalName: "allergens", DisplayName: "Allergens",
-			DataType: "string", MultiValued: true, SortOrder: 70,
+			DataType: dataTypeString, MultiValued: true, SortOrder: 70,
 			HelpText: "Required once the dish is marked as containing allergens. The dish can be saved without them; it cannot reach the menu.",
 		},
 		{
@@ -185,14 +216,14 @@ func schemaAttributes(types map[string]string, massFamily string) []client.Creat
 			Constraints: json.RawMessage(`[{"kind":"media","mime":["image/png","image/jpeg","image/webp"],"max_size":5242880}]`),
 		},
 		{
-			TypeDefinitionID: types[typeDish], InternalName: "food_cost", DisplayName: "Food cost",
-			DataType: "decimal", SortOrder: 90,
+			TypeDefinitionID: types[typeDish], InternalName: attrFoodCost, DisplayName: "Food cost",
+			DataType: dataTypeDecimal, SortOrder: 90,
 			Computed: json.RawMessage(`{"kind":"rollup","rollup":{"relationship":"` + relHasLine +
 				`","direction":"child","aggregate":"sum","target":"line_cost"}}`),
 			HelpText: "Derived: the total of this dish's lines. Nothing in the application adds it up.",
 		},
 		{
-			TypeDefinitionID: types[typeDish], InternalName: "line_count", DisplayName: "Lines",
+			TypeDefinitionID: types[typeDish], InternalName: attrLineCount, DisplayName: "Lines",
 			DataType: "integer", SortOrder: 100,
 			Computed: json.RawMessage(`{"kind":"rollup","rollup":{"relationship":"` + relHasLine +
 				`","direction":"child","aggregate":"count"}}`),

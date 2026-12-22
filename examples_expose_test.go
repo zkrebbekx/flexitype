@@ -38,7 +38,7 @@ func TestExamplesPublishOnLoopbackOnly(t *testing.T) {
 				body, rerr := os.ReadFile(file)
 				So(rerr, ShouldBeNil)
 				inPorts := false
-				for _, line := range strings.Split(string(body), "\n") {
+				for line := range strings.SplitSeq(string(body), "\n") {
 					trimmed := strings.TrimSpace(line)
 					if trimmed == "ports:" {
 						inPorts = true

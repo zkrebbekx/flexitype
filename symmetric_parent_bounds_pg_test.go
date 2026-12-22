@@ -151,7 +151,7 @@ func TestSymmetricParentBoundsFoldedPostgres(t *testing.T) {
 				ParentTypeID: person.ID.String(), ChildTypeID: person.ID.String(),
 			})
 			So(cerr, ShouldBeNil)
-			_, uerr := pool.Exec(`UPDATE flexitype_relationship_definition
+			_, uerr := pool.ExecContext(context.Background(), `UPDATE flexitype_relationship_definition
 				   SET min_children = $2, max_children = $3, min_parents = $4, max_parents = $5
 				 WHERE internal_name = $1`,
 				name, minChildren, maxChildren, minParents, maxParents)
@@ -166,17 +166,17 @@ func TestSymmetricParentBoundsFoldedPostgres(t *testing.T) {
 		// after it ran — are exactly the pre-upgrade state it repairs.
 		body, rerr := os.ReadFile("infrastructure/postgres/migrations/000035_symmetric_parent_bounds.up.sql")
 		So(rerr, ShouldBeNil)
-		_, err = pool.Exec(string(body))
+		_, err = pool.ExecContext(context.Background(), string(body))
 		So(err, ShouldBeNil)
 		// Applying it twice must not move a bound again.
-		_, err = pool.Exec(string(body))
+		_, err = pool.ExecContext(context.Background(), string(body))
 		So(err, ShouldBeNil)
 
 		read := func(name string) (minC, maxC, minP, maxP *int) {
-			row := pool.QueryRow(`SELECT min_children, max_children, min_parents, max_parents
+			row := pool.QueryRowContext(context.Background(), `SELECT min_children, max_children, min_parents, max_parents
 				 FROM flexitype_relationship_definition WHERE internal_name = $1`, name)
 			So(row.Scan(&minC, &maxC, &minP, &maxP), ShouldBeNil)
-			return
+			return minC, maxC, minP, maxP
 		}
 
 		Convey("Then a definition with no children bound takes the parents bound", func() {

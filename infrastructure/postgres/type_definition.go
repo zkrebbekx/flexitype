@@ -4,8 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,11 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errTypeDefinitionRepositoryGetForUpdateRequires = errors.New("type definition repository: GetForUpdate requires a transaction")
 )
 
 const typeDefColumns = `id, tenant_id, kind, internal_name, display_name, description, extends_id, version, created_at, updated_at, archived_at`
@@ -75,19 +81,22 @@ type typeDefListFilter struct {
 	Cursor               string   `json:"cursor,omitempty"`
 }
 
-func (f typeDefListFilter) key() string {
-	sort.Strings(f.InternalNames)
-	b, _ := json.Marshal(f)
-	return string(b)
+func (f typeDefListFilter) key() (string, error) {
+	slices.Sort(f.InternalNames)
+	b, err := json.Marshal(f)
+	if err != nil {
+		return "", fmt.Errorf("encode list filter: %w", err)
+	}
+	return string(b), nil
 }
 
 // where builds the filter predicates and args shared by the list arm and the
 // count query.
-func (f typeDefListFilter) where() ([]string, []any) {
-	where := []string{"tenant_id = ?"}
+func (f typeDefListFilter) where() (clauses []string, clauseArgs []any) {
+	where := []string{tenantFilter}
 	args := []any{f.Tenant}
 	if !f.IncludeArchived {
-		where = append(where, "archived_at IS NULL")
+		where = append(where, notArchived)
 	}
 	if !f.IncludeAttributeSets {
 		where = append(where, "kind = 'entity'")
@@ -102,16 +111,16 @@ func (f typeDefListFilter) where() ([]string, []any) {
 // arm renders this filter as one keyset UNION ALL arm with ? placeholders; the
 // loader key rides along as a column so rows demultiplex after one round trip.
 // It over-fetches one row so the caller can detect a next page.
-func (f typeDefListFilter) arm(key string) (string, []any, error) {
+func (f typeDefListFilter) arm(key string) (query string, queryArgs []any, err error) {
 	where, filterArgs := f.where()
 	args := append([]any{key}, filterArgs...)
-	where, args, err := keysetWhere(where, args, idKeyset, f.Cursor)
+	where, args, err = keysetWhere(where, args, idKeyset(), f.Cursor)
 	if err != nil {
 		return "", nil, err
 	}
 	args = append(args, f.Limit+1)
 
-	query := `(SELECT ?::text AS loader_key, ` + typeDefColumns + `
+	query = `(SELECT ?::text AS loader_key, ` + typeDefColumns + `
 	 FROM flexitype_type_definition
 	 WHERE ` + strings.Join(where, " AND ") + `
 	 ORDER BY id
@@ -120,7 +129,7 @@ func (f typeDefListFilter) arm(key string) (string, []any, error) {
 }
 
 // countQuery counts the full filtered set, ignoring the keyset cursor.
-func (f typeDefListFilter) countQuery() (string, []any) {
+func (f typeDefListFilter) countQuery() (query string, queryArgs []any) {
 	where, args := f.where()
 	return `SELECT count(*) FROM flexitype_type_definition WHERE ` + strings.Join(where, " AND "), args
 }
@@ -151,90 +160,6 @@ func (r *typeDefinitionRepository) WithTx(tx db.Tx) domaintypedef.Repository {
 	return &typeDefinitionRepository{q: txExecer(tx), inTx: true}
 }
 
-func (r *typeDefinitionRepository) batchByID(ctx context.Context, ids []string) (map[string]domaintypedef.Snapshot, error) {
-	var rows []typeDefRow
-	query := bind(`SELECT ` + typeDefColumns + ` FROM flexitype_type_definition WHERE id = ANY(?)`)
-	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
-		return nil, fmt.Errorf("batch type definitions by id: %w", err)
-	}
-	out := make(map[string]domaintypedef.Snapshot, len(rows))
-	for _, row := range rows {
-		out[row.ID.String()] = row.snapshot()
-	}
-	return out, nil
-}
-
-func (r *typeDefinitionRepository) batchByName(ctx context.Context, keys []nameKey) (map[nameKey]domaintypedef.Snapshot, error) {
-	tuples := make([]string, 0, len(keys))
-	args := make([]any, 0, len(keys)*2)
-	for _, k := range keys {
-		tuples = append(tuples, "(?, ?)")
-		args = append(args, k.Scope, k.Name)
-	}
-	query := bind(`SELECT ` + typeDefColumns + ` FROM flexitype_type_definition
-	 WHERE archived_at IS NULL AND (tenant_id, internal_name) IN (` + strings.Join(tuples, ", ") + `)`)
-
-	var rows []typeDefRow
-	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
-		return nil, fmt.Errorf("batch type definitions by name: %w", err)
-	}
-	out := make(map[nameKey]domaintypedef.Snapshot, len(rows))
-	for _, row := range rows {
-		out[nameKey{Scope: row.TenantID, Name: row.InternalName}] = row.snapshot()
-	}
-	return out, nil
-}
-
-// batchList runs every unique filter key as one UNION ALL statement.
-func (r *typeDefinitionRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domaintypedef.Snapshot], error) {
-	arms := make([]string, 0, len(keys))
-	var args []any
-	for _, key := range keys {
-		var f typeDefListFilter
-		if err := json.Unmarshal([]byte(key), &f); err != nil {
-			return nil, fmt.Errorf("decode list key: %w", err)
-		}
-		arm, armArgs, err := f.arm(key)
-		if err != nil {
-			return nil, err
-		}
-		arms = append(arms, arm)
-		args = append(args, armArgs...)
-	}
-
-	var rows []struct {
-		LoaderKey string `db:"loader_key"`
-		typeDefRow
-	}
-	if err := r.q.SelectContext(ctx, &rows, bind(strings.Join(arms, "\nUNION ALL\n")), args...); err != nil {
-		return nil, fmt.Errorf("batch list type definitions: %w", err)
-	}
-
-	out := make(map[string]pagedResult[domaintypedef.Snapshot], len(keys))
-	for _, row := range rows {
-		pr := out[row.LoaderKey]
-		pr.Items = append(pr.Items, row.snapshot())
-		out[row.LoaderKey] = pr
-	}
-	return out, nil
-}
-
-// batchChildren collapses direct-subtype loads into one ANY() query.
-func (r *typeDefinitionRepository) batchChildren(ctx context.Context, parents []string) (map[string][]domaintypedef.Snapshot, error) {
-	var rows []typeDefRow
-	query := bind(`SELECT ` + typeDefColumns + ` FROM flexitype_type_definition
-	 WHERE extends_id = ANY(?) AND archived_at IS NULL
-	 ORDER BY internal_name`)
-	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(parents)); err != nil {
-		return nil, fmt.Errorf("batch type definition children: %w", err)
-	}
-	out := make(map[string][]domaintypedef.Snapshot, len(parents))
-	for _, row := range rows {
-		out[row.ExtendsID.String()] = append(out[row.ExtendsID.String()], row.snapshot())
-	}
-	return out, nil
-}
-
 // ListChildren loads the direct subtypes of a type.
 func (r *typeDefinitionRepository) ListChildren(ctx context.Context, parentID valueobjects.TypeDefinitionID) ([]*domaintypedef.TypeDefinition, error) {
 	var snaps []domaintypedef.Snapshot
@@ -253,15 +178,16 @@ func (r *typeDefinitionRepository) ListChildren(ctx context.Context, parentID va
 	}
 
 	out := make([]*domaintypedef.TypeDefinition, 0, len(snaps))
-	for _, snap := range snaps {
-		out = append(out, domaintypedef.Rehydrate(snap))
+	for i := range snaps {
+		snap := &snaps[i]
+		out = append(out, domaintypedef.Rehydrate(*snap))
 	}
 	return out, nil
 }
 
 func (r *typeDefinitionRepository) Get(ctx context.Context, id valueobjects.TypeDefinitionID) (*domaintypedef.TypeDefinition, error) {
 	if r.inTx {
-		return r.getDirect(ctx, id, false)
+		return r.getDirect(ctx, id, noLock)
 	}
 	snap, err := load(ctx, r.byID, id.String())
 	if err != nil {
@@ -275,24 +201,9 @@ func (r *typeDefinitionRepository) Get(ctx context.Context, id valueobjects.Type
 
 func (r *typeDefinitionRepository) GetForUpdate(ctx context.Context, id valueobjects.TypeDefinitionID) (*domaintypedef.TypeDefinition, error) {
 	if !r.inTx {
-		return nil, fmt.Errorf("type definition repository: GetForUpdate requires a transaction")
+		return nil, errTypeDefinitionRepositoryGetForUpdateRequires
 	}
-	return r.getDirect(ctx, id, true)
-}
-
-func (r *typeDefinitionRepository) getDirect(ctx context.Context, id valueobjects.TypeDefinitionID, forUpdate bool) (*domaintypedef.TypeDefinition, error) {
-	query := `SELECT ` + typeDefColumns + ` FROM flexitype_type_definition WHERE id = ?`
-	if forUpdate {
-		query += " FOR UPDATE"
-	}
-	var row typeDefRow
-	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
-		if isNoRows(err) {
-			return nil, domainerrors.NewNotFound(domaintypedef.AggregateType, id.String())
-		}
-		return nil, fmt.Errorf("get type definition: %w", err)
-	}
-	return domaintypedef.Rehydrate(row.snapshot()), nil
+	return r.getDirect(ctx, id, lockForUpdate)
 }
 
 func (r *typeDefinitionRepository) GetByInternalName(ctx context.Context, tenant valueobjects.TenantID, internalName string) (*domaintypedef.TypeDefinition, error) {
@@ -328,32 +239,17 @@ func (r *typeDefinitionRepository) List(ctx context.Context, filter domaintypede
 		Limit:                page.Limit,
 		Cursor:               page.Cursor,
 	}
-	key := f.key()
-
-	var result pagedResult[domaintypedef.Snapshot]
-	var err error
-	if r.inTx {
-		fetched, ferr := r.batchList(ctx, []string{key})
-		if ferr != nil {
-			return nil, 0, ferr
-		}
-		result = fetched[key]
-	} else {
-		result, err = load(ctx, r.byList, key)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-
-	out := make([]*domaintypedef.TypeDefinition, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domaintypedef.Rehydrate(snap))
-	}
-	total, err := countIf(ctx, r.q, page.WantTotal, f.countQuery)
+	key, err := f.key()
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, total, nil
+
+	result, err := pageFor(ctx, r.inTx, r.batchList, r.byList, key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return rehydratedPage(ctx, r.q, page, result, domaintypedef.Rehydrate, f.countQuery)
 }
 
 // extendsParam maps an optional parent pointer to its driver argument.
@@ -392,4 +288,94 @@ func (r *typeDefinitionRepository) Save(ctx context.Context, t *domaintypedef.Ty
 		return fmt.Errorf("save type definition: %w", err)
 	}
 	return nil
+}
+
+func (r *typeDefinitionRepository) batchByID(ctx context.Context, ids []string) (map[string]domaintypedef.Snapshot, error) {
+	var rows []typeDefRow
+	query := bind(`SELECT ` + typeDefColumns + ` FROM flexitype_type_definition WHERE id = ANY(?)`)
+	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
+		return nil, fmt.Errorf("batch type definitions by id: %w", err)
+	}
+	out := make(map[string]domaintypedef.Snapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		out[row.ID.String()] = row.snapshot()
+	}
+	return out, nil
+}
+
+func (r *typeDefinitionRepository) batchByName(ctx context.Context, keys []nameKey) (map[nameKey]domaintypedef.Snapshot, error) {
+	tuples := make([]string, 0, len(keys))
+	args := make([]any, 0, len(keys)*2)
+	for _, k := range keys {
+		tuples = append(tuples, "(?, ?)")
+		args = append(args, k.Scope, k.Name)
+	}
+	query := bind(`SELECT ` + typeDefColumns + ` FROM flexitype_type_definition
+	 WHERE archived_at IS NULL AND (tenant_id, internal_name) IN (` + strings.Join(tuples, ", ") + `)`)
+
+	var rows []typeDefRow
+	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, fmt.Errorf("batch type definitions by name: %w", err)
+	}
+	out := make(map[nameKey]domaintypedef.Snapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		out[nameKey{Scope: row.TenantID, Name: row.InternalName}] = row.snapshot()
+	}
+	return out, nil
+}
+
+// batchList runs every unique filter key as one UNION ALL statement.
+func (r *typeDefinitionRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domaintypedef.Snapshot], error) {
+	query, args, err := unionOfArms[typeDefListFilter](keys)
+	if err != nil {
+		return nil, err
+	}
+	var rows []typeDefRowKeyed
+	if err := r.q.SelectContext(ctx, &rows, bind(query), args...); err != nil {
+		return nil, fmt.Errorf("batch list type definitions: %w", err)
+	}
+	return groupByLoaderKey[typeDefRowKeyed, domaintypedef.Snapshot](rows, len(keys))
+}
+
+// typeDefRowKeyed is one row of a batched list, tagged with the loader key it answers.
+type typeDefRowKeyed struct {
+	typeDefRow
+
+	LoaderKey string `db:"loader_key"`
+}
+
+func (r *typeDefRowKeyed) loaderKey() string { return r.LoaderKey }
+
+func (r *typeDefRowKeyed) loaded() (domaintypedef.Snapshot, error) { return r.snapshot(), nil }
+
+// batchChildren collapses direct-subtype loads into one ANY() query.
+func (r *typeDefinitionRepository) batchChildren(ctx context.Context, parents []string) (map[string][]domaintypedef.Snapshot, error) {
+	var rows []typeDefRow
+	query := bind(`SELECT ` + typeDefColumns + ` FROM flexitype_type_definition
+	 WHERE extends_id = ANY(?) AND archived_at IS NULL
+	 ORDER BY internal_name`)
+	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(parents)); err != nil {
+		return nil, fmt.Errorf("batch type definition children: %w", err)
+	}
+	out := make(map[string][]domaintypedef.Snapshot, len(parents))
+	for i := range rows {
+		row := &rows[i]
+		out[row.ExtendsID.String()] = append(out[row.ExtendsID.String()], row.snapshot())
+	}
+	return out, nil
+}
+
+func (r *typeDefinitionRepository) getDirect(ctx context.Context, id valueobjects.TypeDefinitionID, lock rowLock) (*domaintypedef.TypeDefinition, error) {
+	query := `SELECT ` + typeDefColumns + ` FROM flexitype_type_definition WHERE id = ?`
+	query += string(lock)
+	var row typeDefRow
+	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
+		if isNoRows(err) {
+			return nil, domainerrors.NewNotFound(domaintypedef.AggregateType, id.String())
+		}
+		return nil, fmt.Errorf("get type definition: %w", err)
+	}
+	return domaintypedef.Rehydrate(row.snapshot()), nil
 }

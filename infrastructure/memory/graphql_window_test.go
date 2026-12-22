@@ -2,7 +2,6 @@ package memory_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -46,7 +45,7 @@ func TestGraphQLWindowedRelationshipConnections(t *testing.T) {
 		supName := mkAttr(supplier.ID.String(), "name")
 
 		set := func(typeID, entity, attrID, val string) {
-			raw, _ := json.Marshal(val)
+			raw := mustJSON(val)
 			_, e := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: entity, TypeDefinitionID: typeID, Value: raw,
 			})
@@ -109,21 +108,21 @@ func TestGraphQLWindowedRelationshipConnections(t *testing.T) {
 			return eng.Execute(application.WithInteractors(ctx, svc.Interactors(ctx)), query, nil)
 		}
 		// productsByID indexes the top-level connection's product nodes by id.
-		productsByID := func(res *gql.Result) map[string]map[string]interface{} {
+		productsByID := func(res *gql.Result) map[string]map[string]any {
 			So(res.Errors, ShouldBeEmpty)
-			conn := gqlData(res.Data)["product"].(map[string]interface{})
-			out := map[string]map[string]interface{}{}
-			for _, e := range conn["edges"].([]interface{}) {
-				node := e.(map[string]interface{})["node"].(map[string]interface{})
-				out[node["entityId"].(string)] = node
+			conn := as[map[string]any](gqlData(res.Data)["product"])
+			out := map[string]map[string]any{}
+			for _, e := range as[[]any](conn["edges"]) {
+				node := as[map[string]any](as[map[string]any](e)["node"])
+				out[as[string](node["entityId"])] = node
 			}
 			return out
 		}
-		childIDs := func(node map[string]interface{}, field string) []string {
-			conn := node[field].(map[string]interface{})
+		childIDs := func(node map[string]any, field string) []string {
+			conn := as[map[string]any](node[field])
 			var ids []string
-			for _, e := range conn["edges"].([]interface{}) {
-				ids = append(ids, e.(map[string]interface{})["node"].(map[string]interface{})["entityId"].(string))
+			for _, e := range as[[]any](conn["edges"]) {
+				ids = append(ids, as[string](as[map[string]any](as[map[string]any](e)["node"])["entityId"]))
 			}
 			return ids
 		}
@@ -141,29 +140,29 @@ func TestGraphQLWindowedRelationshipConnections(t *testing.T) {
 				byID := productsByID(res)
 
 				// p1: five suppliers -> first two by id, more remains, total 5.
-				p1sup := byID["p1"]["suppliers"].(map[string]interface{})
+				p1sup := as[map[string]any](byID["p1"]["suppliers"])
 				So(p1sup["totalCount"], ShouldEqual, 5)
-				So(p1sup["pageInfo"].(map[string]interface{})["hasNextPage"], ShouldBeTrue)
+				So(as[map[string]any](p1sup["pageInfo"])["hasNextPage"], ShouldBeTrue)
 				So(childIDs(byID["p1"], "suppliers"), ShouldResemble, []string{"s1", "s2"})
 
 				// The auditors field is filtered to its OWN definition: only s5,
 				// and the suppliers field never leaked it.
-				p1aud := byID["p1"]["auditors"].(map[string]interface{})
+				p1aud := as[map[string]any](byID["p1"]["auditors"])
 				So(p1aud["totalCount"], ShouldEqual, 1)
-				So(p1aud["pageInfo"].(map[string]interface{})["hasNextPage"], ShouldBeFalse)
+				So(as[map[string]any](p1aud["pageInfo"])["hasNextPage"], ShouldBeFalse)
 				So(childIDs(byID["p1"], "auditors"), ShouldResemble, []string{"s5"})
 
 				// p2: exactly two suppliers -> the whole set, no next page.
-				p2sup := byID["p2"]["suppliers"].(map[string]interface{})
+				p2sup := as[map[string]any](byID["p2"]["suppliers"])
 				So(p2sup["totalCount"], ShouldEqual, 2)
-				So(p2sup["pageInfo"].(map[string]interface{})["hasNextPage"], ShouldBeFalse)
+				So(as[map[string]any](p2sup["pageInfo"])["hasNextPage"], ShouldBeFalse)
 				So(childIDs(byID["p2"], "suppliers"), ShouldResemble, []string{"s2", "s4"})
 
 				// p3: no links at all -> an empty, zero-total connection.
-				p3sup := byID["p3"]["suppliers"].(map[string]interface{})
+				p3sup := as[map[string]any](byID["p3"]["suppliers"])
 				So(p3sup["totalCount"], ShouldEqual, 0)
-				So(p3sup["pageInfo"].(map[string]interface{})["hasNextPage"], ShouldBeFalse)
-				So(len(p3sup["edges"].([]interface{})), ShouldEqual, 0)
+				So(as[map[string]any](p3sup["pageInfo"])["hasNextPage"], ShouldBeFalse)
+				So(len(as[[]any](p3sup["edges"])), ShouldEqual, 0)
 			})
 		})
 
@@ -176,7 +175,7 @@ func TestGraphQLWindowedRelationshipConnections(t *testing.T) {
 				byID := productsByID(res)
 				So(childIDs(byID["p1"], "similar"), ShouldResemble, []string{"p2"})
 				So(childIDs(byID["p2"], "similar"), ShouldResemble, []string{"p1", "p3"})
-				So(byID["p2"]["similar"].(map[string]interface{})["totalCount"], ShouldEqual, 2)
+				So(as[map[string]any](byID["p2"]["similar"])["totalCount"], ShouldEqual, 2)
 				So(childIDs(byID["p3"], "similar"), ShouldResemble, []string{"p2"})
 			})
 		})
@@ -185,7 +184,7 @@ func TestGraphQLWindowedRelationshipConnections(t *testing.T) {
 			first := exec(`{ product {
 				edges { node { entityId suppliers(first: 2) { pageInfo { endCursor } edges { node { entityId } } } } }
 			} }`)
-			cursor := productsByID(first)["p1"]["suppliers"].(map[string]interface{})["pageInfo"].(map[string]interface{})["endCursor"].(string)
+			cursor := as[string](as[map[string]any](as[map[string]any](productsByID(first)["p1"]["suppliers"])["pageInfo"])["endCursor"])
 			So(cursor, ShouldNotBeEmpty)
 
 			res := exec(`{ product {
@@ -195,7 +194,7 @@ func TestGraphQLWindowedRelationshipConnections(t *testing.T) {
 			Convey("Then the next window continues after the cursor with no gaps or repeats", func() {
 				p1 := productsByID(res)["p1"]
 				So(childIDs(p1, "suppliers"), ShouldResemble, []string{"s3", "s4"})
-				So(p1["suppliers"].(map[string]interface{})["pageInfo"].(map[string]interface{})["hasNextPage"], ShouldBeTrue)
+				So(as[map[string]any](as[map[string]any](p1["suppliers"])["pageInfo"])["hasNextPage"], ShouldBeTrue)
 			})
 		})
 	})

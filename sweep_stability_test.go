@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -46,7 +45,7 @@ func TestSweepSkipsNothingUnderConcurrentWrites(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		write := func(entity, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: sku.ID.String(), EntityID: entity,
 				TypeDefinitionID: product.ID.String(), Value: raw,
@@ -55,7 +54,7 @@ func TestSweepSkipsNothingUnderConcurrentWrites(t *testing.T) {
 		}
 
 		const total = 25
-		for i := 0; i < total; i++ {
+		for i := range total {
 			write(fmt.Sprintf("p%02d", i), fmt.Sprintf("SKU-%02d", i))
 		}
 
@@ -99,7 +98,7 @@ func TestSweepSkipsNothingUnderConcurrentWrites(t *testing.T) {
 
 			Convey("Then every entity is visited exactly once", func() {
 				So(len(seen), ShouldEqual, total)
-				for i := 0; i < total; i++ {
+				for i := range total {
 					So(seen[fmt.Sprintf("p%02d", i)], ShouldBeTrue)
 				}
 			})

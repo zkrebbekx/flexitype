@@ -59,8 +59,8 @@ func TestSignedMediaURLs(t *testing.T) {
 		So(objectKey, ShouldNotBeEmpty)
 
 		Convey("When an authenticated caller mints a link", func() {
-			status, body := callMedia(handler, http.MethodGet,
-				"/api/v1/media/"+objectKey+"/signed-url?ttl_seconds=600", "")
+			status, body := callMedia(handler,
+				"/api/v1/media/"+objectKey+"/signed-url?ttl_seconds=600")
 
 			Convey("Then it is issued with an expiry", func() {
 				So(status, ShouldEqual, http.StatusOK)
@@ -70,7 +70,7 @@ func TestSignedMediaURLs(t *testing.T) {
 
 			Convey("Then anyone holding it fetches the bytes with NO credential", func() {
 				link, _ := body["url"].(string)
-				req := httptest.NewRequest(http.MethodGet, link, nil)
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, link, http.NoBody)
 				rec := httptest.NewRecorder()
 				handler.ServeHTTP(rec, req)
 
@@ -82,7 +82,7 @@ func TestSignedMediaURLs(t *testing.T) {
 				// They are tenant-supplied and this route is public.
 				link, _ := body["url"].(string)
 				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, link, nil))
+				handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, link, http.NoBody))
 
 				So(rec.Header().Get("X-Content-Type-Options"), ShouldEqual, "nosniff")
 				So(rec.Header().Get("Content-Security-Policy"), ShouldContainSubstring, "sandbox")
@@ -95,25 +95,25 @@ func TestSignedMediaURLs(t *testing.T) {
 		})
 
 		Convey("When a link is tampered with", func() {
-			status, body := callMedia(handler, http.MethodGet, "/api/v1/media/"+objectKey+"/signed-url", "")
+			status, body := callMedia(handler, "/api/v1/media/"+objectKey+"/signed-url")
 			So(status, ShouldEqual, http.StatusOK)
 			link, _ := body["url"].(string)
 
 			Convey("Then a changed signature is a 404, not a hint", func() {
 				forged := link[:len(link)-4] + "dead"
 				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, forged, nil))
+				handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, forged, http.NoBody))
 				So(rec.Code, ShouldEqual, http.StatusNotFound)
 			})
 
-			Convey("And a token from another deployment's key is refused", func() {
+			Convey("Then a token from another deployment's key is refused", func() {
 				other, oerr := mediaurl.NewSigner(strings.Repeat("z", mediaurl.MinSecretLength))
 				So(oerr, ShouldBeNil)
 				token, _, terr := other.Sign(valueobjects.DefaultTenant.String(), objectKey, time.Minute, time.Now())
 				So(terr, ShouldBeNil)
 
 				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/signed/"+token, nil))
+				handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/media/signed/"+token, http.NoBody))
 				So(rec.Code, ShouldEqual, http.StatusNotFound)
 			})
 		})
@@ -127,7 +127,7 @@ func TestSignedMediaURLs(t *testing.T) {
 			So(terr, ShouldBeNil)
 
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/signed/"+token, nil))
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/media/signed/"+token, http.NoBody))
 
 			Convey("Then it is a 404, the same answer a forged link gets", func() {
 				// Distinguishing expired from forged tells a probing holder
@@ -137,8 +137,8 @@ func TestSignedMediaURLs(t *testing.T) {
 		})
 
 		Convey("When a link is minted for an object that does not exist", func() {
-			status, _ := callMedia(handler, http.MethodGet,
-				"/api/v1/media/01JBQ8Z0000000000000000000/signed-url", "")
+			status, _ := callMedia(handler,
+				"/api/v1/media/01JBQ8Z0000000000000000000/signed-url")
 
 			Convey("Then it is a 404: a caller cannot mint a link to a key it cannot read", func() {
 				So(status, ShouldEqual, http.StatusNotFound)
@@ -146,23 +146,23 @@ func TestSignedMediaURLs(t *testing.T) {
 		})
 
 		Convey("When no lifetime is asked for", func() {
-			status, body := callMedia(handler, http.MethodGet, "/api/v1/media/"+objectKey+"/signed-url", "")
+			status, body := callMedia(handler, "/api/v1/media/"+objectKey+"/signed-url")
 			So(status, ShouldEqual, http.StatusOK)
 
 			Convey("Then the link is short-lived rather than unbounded", func() {
-				expires, perr := time.Parse(time.RFC3339, body["expires_at"].(string))
+				expires, perr := time.Parse(time.RFC3339, as[string](body["expires_at"]))
 				So(perr, ShouldBeNil)
 				So(expires.Sub(time.Now().UTC()), ShouldBeLessThanOrEqualTo, mediaurl.DefaultTTL)
 			})
 		})
 
 		Convey("When a year-long link is asked for", func() {
-			status, body := callMedia(handler, http.MethodGet,
-				"/api/v1/media/"+objectKey+"/signed-url?ttl_seconds=31536000", "")
+			status, body := callMedia(handler,
+				"/api/v1/media/"+objectKey+"/signed-url?ttl_seconds=31536000")
 			So(status, ShouldEqual, http.StatusOK)
 
 			Convey("Then it is capped at the maximum rather than granted", func() {
-				expires, perr := time.Parse(time.RFC3339, body["expires_at"].(string))
+				expires, perr := time.Parse(time.RFC3339, as[string](body["expires_at"]))
 				So(perr, ShouldBeNil)
 				So(expires.Sub(time.Now().UTC()), ShouldBeLessThanOrEqualTo, mediaurl.MaxTTL)
 			})
@@ -174,22 +174,22 @@ func TestSignedMediaURLs(t *testing.T) {
 		handler := svc.APIHandler(flexitype.APIConfig{AllowAnonymous: true})
 
 		Convey("When a link is asked for", func() {
-			status, body := callMedia(handler, http.MethodGet,
-				"/api/v1/media/01JBQ8Z0000000000000000000/signed-url", "")
+			status, body := callMedia(handler,
+				"/api/v1/media/01JBQ8Z0000000000000000000/signed-url")
 
 			Convey("Then the capability is reported as disabled, not as a bad request", func() {
 				// A retry cannot make this deployment able to answer, so a 422
 				// would send a client into a retry loop against a structural
 				// gap.
 				So(status, ShouldEqual, http.StatusNotImplemented)
-				raw, _ := json.Marshal(body)
+				raw := mustJSON(body)
 				So(string(raw), ShouldContainSubstring, "FLEXITYPE_MEDIA_URL_SECRET")
 			})
 		})
 
 		Convey("When a signed path is fetched anyway", func() {
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/signed/anything", nil))
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/media/signed/anything", http.NoBody))
 
 			Convey("Then it is a 404: no link can be valid here", func() {
 				So(rec.Code, ShouldEqual, http.StatusNotFound)
@@ -216,26 +216,19 @@ func TestSignedMediaURLRejectsAWeakSecret(t *testing.T) {
 	})
 }
 
-// call drives the API and decodes the JSON body.
-func callMedia(handler http.Handler, method, path, body string) (int, map[string]any) {
-	var req *http.Request
-	if body == "" {
-		req = httptest.NewRequest(method, path, nil)
-	} else {
-		req = httptest.NewRequest(method, path, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-	}
+// callMedia sends a GET to the API and decodes the JSON body.
+func callMedia(handler http.Handler, path string) (status int, decoded map[string]any) {
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	var decoded map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
 	return rec.Code, decoded
 }
 
 // callMediaRaw returns the status and the raw body, for a route that serves
 // bytes rather than JSON.
-func callMediaRaw(handler http.Handler, path string) (int, string) {
-	req := httptest.NewRequest(http.MethodGet, path, nil)
+func callMediaRaw(handler http.Handler, path string) (status int, body string) {
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec.Code, rec.Body.String()
@@ -256,16 +249,14 @@ func uploadPhoto(handler http.Handler, typeID, entityID, attributeID, content st
 		return ""
 	}
 
-	req := httptest.NewRequest(http.MethodPost,
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost,
 		"/api/v1/entities/"+typeID+"/"+entityID+"/attributes/"+attributeID+"/media", &buf)
 	req.Header.Set("Content-Type", form.FormDataContentType())
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
 	var body struct {
-		Value struct {
-			ObjectKey string `json:"object_key"`
-		} `json:"value"`
+		Value mediaValueBody `json:"value"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
 	return body.Value.ObjectKey
@@ -372,7 +363,7 @@ func TestSignedMediaIsPubliclyCacheable(t *testing.T) {
 		So(terr, ShouldBeNil)
 
 		Convey("When it is redeemed", func() {
-			req := httptest.NewRequest(http.MethodGet, "/media/signed/"+token, nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/media/signed/"+token, http.NoBody)
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			cache := rec.Header().Get("Cache-Control")
@@ -420,8 +411,7 @@ func TestSignedMediaIsPubliclyCacheable(t *testing.T) {
 		})
 
 		Convey("When the AUTHENTICATED route serves the same object", func() {
-			req := httptest.NewRequest(http.MethodGet,
-				"/api/v1/media/"+objectKey, nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v1/media/"+objectKey, http.NoBody)
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 
@@ -430,4 +420,9 @@ func TestSignedMediaIsPubliclyCacheable(t *testing.T) {
 			})
 		})
 	})
+}
+
+// mediaValueBody is the value object of a media value response.
+type mediaValueBody struct {
+	ObjectKey string `json:"object_key"`
 }

@@ -282,15 +282,98 @@ func (i *Interactor) Publish(ctx context.Context, rawID string) (*ChangeSet, err
 	if err != nil {
 		return nil, err
 	}
-	if err := i.publish(ctx, &cs); err != nil {
+	if err := i.publishLoaded(ctx, &cs); err != nil {
 		return nil, err
 	}
 	return &cs, nil
 }
 
-// publish applies the mutations and persists the published state. The caller
+// Get returns one change-set.
+func (i *Interactor) Get(ctx context.Context, rawID string) (*ChangeSet, error) {
+	id, err := ulid.Parse(rawID)
+	if err != nil {
+		return nil, domainerrors.NewValidation(err.Error())
+	}
+	cs, err := i.store.Get(ctx, uow.TenantFromContext(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := i.redact(ctx, &cs); err != nil {
+		return nil, err
+	}
+	return &cs, nil
+}
+
+// List returns the tenant's change-sets, newest first, with the field ACL
+// applied to every mutation.
+func (i *Interactor) List(ctx context.Context) ([]ChangeSet, error) {
+	sets, err := i.store.List(ctx, uow.TenantFromContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	for idx := range sets {
+		if err := i.redact(ctx, &sets[idx]); err != nil {
+			return nil, err
+		}
+	}
+	return sets, nil
+}
+
+// PublishDue publishes every approved change-set whose publish_at has
+// arrived. It is the scheduler's tick; each set publishes in its own tenant
+// context so events and activity attribute correctly. Returns how many
+// published.
+func (i *Interactor) PublishDue(ctx context.Context) (int, error) {
+	now := i.now()
+	due, err := i.store.DueForPublish(ctx, now)
+	if err != nil {
+		return 0, err
+	}
+	// Reclaim sets stranded by a publish that never finished. Without this,
+	// the only exit from publishing was a manual UPDATE against the table.
+	if r, ok := i.store.(ClaimReclaimer); ok {
+		stale, serr := r.StalePublishing(ctx, now.Add(-PublishClaimTTL))
+		if serr != nil {
+			return 0, serr
+		}
+		due = append(due, stale...)
+	}
+	published := 0
+	for idx := range due {
+		cs := due[idx]
+		tctx := uow.WithTenant(ctx, cs.TenantID)
+		if err := i.publishLoaded(tctx, &cs); err != nil {
+			// A failed set stays approved for the next tick, so it retries —
+			// but the failure has to be visible. This used to be a bare
+			// `continue`: a set that could never publish retried for ever
+			// with no log line, no metric and no observer callback, and the
+			// only symptom was a scheduled change that never arrived.
+			i.reportPublishFailure(cs, err)
+			continue
+		}
+		published++
+	}
+	return published, nil
+}
+
+// ErrStaleVersion is the conflict a store returns when a change-set was
+// modified between the caller's read and its write. The caller re-reads and
+// re-applies; nothing is written from a stale view.
+func ErrStaleVersion(id string, version int) error {
+	return domainerrors.NewConflict(
+		"the change-set was modified by someone else; re-read it and retry",
+		"change_set", id, "version", version)
+}
+
+// OnPublishFailure registers the observer for a scheduled publish failure.
+// Wire it during composition.
+func (i *Interactor) OnPublishFailure(fn func(cs ChangeSet, err error)) {
+	i.onPublishFailure = fn
+}
+
+// publishLoaded applies the mutations and persists the published state. The caller
 // supplies a change-set already loaded under the right tenant context.
-func (i *Interactor) publish(ctx context.Context, cs *ChangeSet) error {
+func (i *Interactor) publishLoaded(ctx context.Context, cs *ChangeSet) error {
 	switch cs.State {
 	case StateApproved:
 	case StateDraft, StateInReview:
@@ -365,37 +448,6 @@ func (i *Interactor) publish(ctx context.Context, cs *ChangeSet) error {
 	return nil
 }
 
-// Get returns one change-set.
-func (i *Interactor) Get(ctx context.Context, rawID string) (*ChangeSet, error) {
-	id, err := ulid.Parse(rawID)
-	if err != nil {
-		return nil, domainerrors.NewValidation(err.Error())
-	}
-	cs, err := i.store.Get(ctx, uow.TenantFromContext(ctx), id)
-	if err != nil {
-		return nil, err
-	}
-	if err := i.redact(ctx, &cs); err != nil {
-		return nil, err
-	}
-	return &cs, nil
-}
-
-// List returns the tenant's change-sets, newest first, with the field ACL
-// applied to every mutation.
-func (i *Interactor) List(ctx context.Context) ([]ChangeSet, error) {
-	sets, err := i.store.List(ctx, uow.TenantFromContext(ctx))
-	if err != nil {
-		return nil, err
-	}
-	for idx := range sets {
-		if err := i.redact(ctx, &sets[idx]); err != nil {
-			return nil, err
-		}
-	}
-	return sets, nil
-}
-
 // redact masks the value of every mutation the caller may not read.
 //
 // The skeleton survives — kind, attribute, entity, scope — so a reviewer sees
@@ -409,7 +461,8 @@ func (i *Interactor) redact(ctx context.Context, cs *ChangeSet) error {
 		return nil
 	}
 	ids := make([]valueobjects.AttributeDefinitionID, 0, len(cs.Mutations))
-	for _, m := range cs.Mutations {
+	for i := range cs.Mutations {
+		m := &cs.Mutations[i]
 		id, err := valueobjects.ParseAttributeDefinitionID(m.AttributeDefinitionID)
 		if err != nil {
 			continue
@@ -447,43 +500,6 @@ func (i *Interactor) assertWritable(ctx context.Context, m appvalue.Mutation) er
 	return nil
 }
 
-// PublishDue publishes every approved change-set whose publish_at has
-// arrived. It is the scheduler's tick; each set publishes in its own tenant
-// context so events and activity attribute correctly. Returns how many
-// published.
-func (i *Interactor) PublishDue(ctx context.Context) (int, error) {
-	now := i.now()
-	due, err := i.store.DueForPublish(ctx, now)
-	if err != nil {
-		return 0, err
-	}
-	// Reclaim sets stranded by a publish that never finished. Without this,
-	// the only exit from publishing was a manual UPDATE against the table.
-	if r, ok := i.store.(ClaimReclaimer); ok {
-		stale, serr := r.StalePublishing(ctx, now.Add(-PublishClaimTTL))
-		if serr != nil {
-			return 0, serr
-		}
-		due = append(due, stale...)
-	}
-	published := 0
-	for idx := range due {
-		cs := due[idx]
-		tctx := uow.WithTenant(ctx, cs.TenantID)
-		if err := i.publish(tctx, &cs); err != nil {
-			// A failed set stays approved for the next tick, so it retries —
-			// but the failure has to be visible. This used to be a bare
-			// `continue`: a set that could never publish retried for ever
-			// with no log line, no metric and no observer callback, and the
-			// only symptom was a scheduled change that never arrived.
-			i.reportPublishFailure(cs, err)
-			continue
-		}
-		published++
-	}
-	return published, nil
-}
-
 // mutate loads, applies fn, and persists a change-set under the tenant.
 func (i *Interactor) mutate(ctx context.Context, rawID string, fn func(*ChangeSet) error) (*ChangeSet, error) {
 	id, err := ulid.Parse(rawID)
@@ -503,21 +519,6 @@ func (i *Interactor) mutate(ctx context.Context, rawID string, fn func(*ChangeSe
 	}
 	cs.Version++
 	return &cs, nil
-}
-
-// ErrStaleVersion is the conflict a store returns when a change-set was
-// modified between the caller's read and its write. The caller re-reads and
-// re-applies; nothing is written from a stale view.
-func ErrStaleVersion(id string, version int) error {
-	return domainerrors.NewConflict(
-		"the change-set was modified by someone else; re-read it and retry",
-		"change_set", id, "version", version)
-}
-
-// OnPublishFailure registers the observer for a scheduled publish failure.
-// Wire it during composition.
-func (i *Interactor) OnPublishFailure(fn func(cs ChangeSet, err error)) {
-	i.onPublishFailure = fn
 }
 
 // reportPublishFailure surfaces one set's failure without stopping the tick:

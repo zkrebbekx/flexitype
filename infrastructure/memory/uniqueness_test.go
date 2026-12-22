@@ -32,14 +32,14 @@ func TestMemoryEnforcesTheSameUniquenessAsPostgres(t *testing.T) {
 
 		product, _, err := domaintypedef.New(domaintypedef.NewInput{
 			TenantID: tenantA, InternalName: "product", DisplayName: "Product",
-		}, fixedTime)
+		}, fixedTime())
 		So(err, ShouldBeNil)
 		So(repos.TypeDefinitions.Save(ctx, product), ShouldBeNil)
 
 		Convey("When a second type reuses the internal name", func() {
 			twin, _, terr := domaintypedef.New(domaintypedef.NewInput{
 				TenantID: tenantA, InternalName: "product", DisplayName: "Other",
-			}, fixedTime)
+			}, fixedTime())
 			So(terr, ShouldBeNil)
 			err := repos.TypeDefinitions.Save(ctx, twin)
 
@@ -61,7 +61,7 @@ func TestMemoryEnforcesTheSameUniquenessAsPostgres(t *testing.T) {
 		Convey("When a second type reuses the name in ANOTHER tenant", func() {
 			other, _, terr := domaintypedef.New(domaintypedef.NewInput{
 				TenantID: tenantB, InternalName: "product", DisplayName: "Product",
-			}, fixedTime)
+			}, fixedTime())
 			So(terr, ShouldBeNil)
 			err := repos.TypeDefinitions.Save(ctx, other)
 
@@ -74,14 +74,14 @@ func TestMemoryEnforcesTheSameUniquenessAsPostgres(t *testing.T) {
 			first, _, aerr := domainattribute.New(domainattribute.NewInput{
 				TenantID: tenantA, TypeDefinitionID: product.ID(),
 				InternalName: "sku", DisplayName: "SKU", DataType: "string",
-			}, fixedTime)
+			}, fixedTime())
 			So(aerr, ShouldBeNil)
 			So(repos.Attributes.Save(ctx, first), ShouldBeNil)
 
 			second, _, aerr := domainattribute.New(domainattribute.NewInput{
 				TenantID: tenantA, TypeDefinitionID: product.ID(),
 				InternalName: "sku", DisplayName: "Stock code", DataType: "string",
-			}, fixedTime)
+			}, fixedTime())
 			So(aerr, ShouldBeNil)
 			err := repos.Attributes.Save(ctx, second)
 
@@ -92,13 +92,13 @@ func TestMemoryEnforcesTheSameUniquenessAsPostgres(t *testing.T) {
 		})
 
 		Convey("When two relationship definitions share an internal name", func() {
-			set, _, serr := domaintypedef.NewAttributeSet(tenantA, "related_attrs", "Attrs", fixedTime)
+			set, _, serr := domaintypedef.NewAttributeSet(tenantA, "related_attrs", "Attrs", fixedTime())
 			So(serr, ShouldBeNil)
 			newDefinition := func() *domainrelationship.Definition {
 				def, _, derr := domainrelationship.NewDefinition(domainrelationship.NewDefinitionInput{
 					TenantID: tenantA, InternalName: "related", DisplayName: "Related",
 					ParentType: product, ChildType: product, AttributeSet: set,
-				}, fixedTime)
+				}, fixedTime())
 				So(derr, ShouldBeNil)
 				return def
 			}
@@ -112,18 +112,18 @@ func TestMemoryEnforcesTheSameUniquenessAsPostgres(t *testing.T) {
 		})
 
 		Convey("When the same two entities are linked twice", func() {
-			set, _, serr := domaintypedef.NewAttributeSet(tenantA, "pair_attrs", "Attrs", fixedTime)
+			set, _, serr := domaintypedef.NewAttributeSet(tenantA, "pair_attrs", "Attrs", fixedTime())
 			So(serr, ShouldBeNil)
 			def, _, derr := domainrelationship.NewDefinition(domainrelationship.NewDefinitionInput{
 				TenantID: tenantA, InternalName: "bundled", DisplayName: "Bundled",
 				ParentType: product, ChildType: product, AttributeSet: set,
-			}, fixedTime)
+			}, fixedTime())
 			So(derr, ShouldBeNil)
 
 			link := func() *domainrelationship.Relationship {
 				rel, _, lerr := domainrelationship.Link(domainrelationship.LinkInput{
 					Definition: def, ParentEntity: "a", ChildEntity: "b",
-				}, fixedTime)
+				}, fixedTime())
 				So(lerr, ShouldBeNil)
 				return rel
 			}

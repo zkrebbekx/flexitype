@@ -7,6 +7,11 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 )
 
+// Errors that this file's tests inject.
+var (
+	errBlobStoreUnreachable = errors.New("blob store unreachable")
+)
+
 // TestObserveCleanup covers the report a swallowed media-GC failure makes.
 //
 // Blob deletion is best effort on purpose: a storage hiccup must not fail the
@@ -20,7 +25,7 @@ func TestObserveCleanup(t *testing.T) {
 		i := &Interactor{}
 
 		Convey("Then reporting a failure is a no-op rather than a panic", func() {
-			So(func() { i.observeCleanup(errors.New("blob store unreachable")) }, ShouldNotPanic)
+			So(func() { i.observeCleanup(errBlobStoreUnreachable) }, ShouldNotPanic)
 		})
 	})
 
@@ -29,7 +34,7 @@ func TestObserveCleanup(t *testing.T) {
 		i := &Interactor{onCleanupError: func(err error) { seen = append(seen, err) }}
 
 		Convey("When a cleanup fails", func() {
-			boom := errors.New("blob store unreachable")
+			boom := errBlobStoreUnreachable
 			i.observeCleanup(boom)
 
 			Convey("Then the observer sees the cause", func() {

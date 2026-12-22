@@ -1,9 +1,10 @@
 package memory
 
 import (
+	"cmp"
 	"context"
-	"fmt"
-	"sort"
+	"errors"
+	"slices"
 
 	domaindependency "github.com/zkrebbekx/flexitype/domain/dependency"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
@@ -11,6 +12,11 @@ import (
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errMemoryLockMediaKeyRequiresTransaction = errors.New("memory: LockMediaKey requires a transaction")
 )
 
 // --- attribute values -----------------------------------------------------
@@ -62,7 +68,7 @@ func (r *valueRepo) ListByDefinition(_ context.Context, defID valueobjects.Attri
 	}
 	r.s.mu.RUnlock()
 	sortByID(out, func(v *domainvalue.AttributeValue) string { return v.ID().String() })
-	pageItems, total, err := paginate(out, page, idKeyset, func(v *domainvalue.AttributeValue) []string { return idKey(v.ID().String()) })
+	pageItems, total, err := paginate(out, page, idKeyset(), func(v *domainvalue.AttributeValue) []string { return idKey(v.ID().String()) })
 	if err != nil {
 		return nil, 0, err
 	}
@@ -136,7 +142,7 @@ func (r *valueRepo) List(_ context.Context, filter domainvalue.Filter, page db.P
 	}
 	r.s.mu.RUnlock()
 	sortByID(out, func(v *domainvalue.AttributeValue) string { return v.ID().String() })
-	pageItems, total, err := paginate(out, page, idKeyset, func(v *domainvalue.AttributeValue) []string { return idKey(v.ID().String()) })
+	pageItems, total, err := paginate(out, page, idKeyset(), func(v *domainvalue.AttributeValue) []string { return idKey(v.ID().String()) })
 	if err != nil {
 		return nil, 0, err
 	}
@@ -179,10 +185,10 @@ func (r *valueRepo) ListEntities(_ context.Context, tenant valueobjects.TenantID
 	// implementation: last_updated_at changes on every write, so an entity
 	// written mid-sweep jumps ahead of a newest-first cursor and is skipped.
 	if page.Stable {
-		sort.Slice(out, func(i, j int) bool {
-			return out[i].EntityID.String() < out[j].EntityID.String()
+		slices.SortFunc(out, func(a, b domainvalue.EntitySummary) int {
+			return cmp.Compare(a.EntityID.String(), b.EntityID.String())
 		})
-		pageItems, total, err := paginate(out, page, entityIDKeyset,
+		pageItems, total, err := paginate(out, page, entityIDKeyset(),
 			func(e domainvalue.EntitySummary) []string { return []string{e.EntityID.String()} })
 		if err != nil {
 			return nil, 0, err
@@ -191,13 +197,10 @@ func (r *valueRepo) ListEntities(_ context.Context, tenant valueobjects.TenantID
 	}
 
 	// Most recently changed first, matching the SQL implementation.
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].LastUpdatedAt.Equal(out[j].LastUpdatedAt) {
-			return out[i].LastUpdatedAt.After(out[j].LastUpdatedAt)
-		}
-		return out[i].EntityID.String() < out[j].EntityID.String()
+	slices.SortFunc(out, func(a, b domainvalue.EntitySummary) int {
+		return cmp.Or(b.LastUpdatedAt.Compare(a.LastUpdatedAt), cmp.Compare(a.EntityID.String(), b.EntityID.String()))
 	})
-	pageItems, total, err := paginate(out, page, entityKeyset, func(e domainvalue.EntitySummary) []string { return entityKey(e.LastUpdatedAt, e.EntityID.String()) })
+	pageItems, total, err := paginate(out, page, entityKeyset(), func(e domainvalue.EntitySummary) []string { return entityKey(e.LastUpdatedAt, e.EntityID.String()) })
 	if err != nil {
 		return nil, 0, err
 	}
@@ -320,7 +323,7 @@ func (r *valueRepo) MediaKeyRefCounts(_ context.Context, objectKeys []string) (m
 // at commit or rollback.
 func (r *valueRepo) LockMediaKey(ctx context.Context, objectKey string) error {
 	if r.j == nil {
-		return fmt.Errorf("memory: LockMediaKey requires a transaction")
+		return errMemoryLockMediaKeyRequiresTransaction
 	}
 	if r.j.holdsMediaKey(objectKey) {
 		return nil
@@ -348,7 +351,9 @@ func (r *valueRepo) MediaKeyAttributes(_ context.Context, tenant valueobjects.Te
 			out = append(out, id)
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].String() < out[b].String() })
+	slices.SortFunc(out, func(x, y valueobjects.AttributeDefinitionID) int {
+		return cmp.Compare(x.String(), y.String())
+	})
 	return out, nil
 }
 
@@ -404,11 +409,11 @@ func (r *valueRepo) AttributeDataShape(_ context.Context, tenant valueobjects.Te
 	return out, nil
 }
 
-func (r *valueRepo) PurgeEntity(_ context.Context, key domainvalue.EntityKey) ([]string, int, error) {
+func (r *valueRepo) PurgeEntity(_ context.Context, key domainvalue.EntityKey) (purgedMediaKeys []string, count int, err error) {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
 	var mediaKeys []string
-	count := 0
+	count = 0
 	// Erase every row of the entity, archived rows included (no archived_at
 	// guard), collecting media object keys so the interactor can GC the blobs.
 	for id, snap := range r.s.values {
@@ -427,11 +432,11 @@ func (r *valueRepo) PurgeEntity(_ context.Context, key domainvalue.EntityKey) ([
 	return mediaKeys, count, nil
 }
 
-func (r *valueRepo) PurgeTenant(_ context.Context, tenant valueobjects.TenantID) ([]string, int, error) {
+func (r *valueRepo) PurgeTenant(_ context.Context, tenant valueobjects.TenantID) (purgedMediaKeys []string, count int, err error) {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
 	var mediaKeys []string
-	count := 0
+	count = 0
 	for id, snap := range r.s.values {
 		if snap.TenantID != tenant {
 			continue
@@ -488,19 +493,6 @@ func (r *depRepo) ListBySource(_ context.Context, sourceID valueobjects.Attribut
 	return r.listBy(func(s domaindependency.Snapshot) bool { return s.SourceAttributeID.Equals(sourceID) })
 }
 
-func (r *depRepo) listBy(match func(domaindependency.Snapshot) bool) ([]*domaindependency.Dependency, error) {
-	r.s.mu.RLock()
-	defer r.s.mu.RUnlock()
-	var out []*domaindependency.Dependency
-	for _, snap := range r.s.deps {
-		if snap.ArchivedAt == nil && match(snap) {
-			out = append(out, domaindependency.Rehydrate(snap))
-		}
-	}
-	sortByID(out, func(d *domaindependency.Dependency) string { return d.ID().String() })
-	return out, nil
-}
-
 func (r *depRepo) List(_ context.Context, filter domaindependency.Filter, page db.Page) ([]*domaindependency.Dependency, int, error) {
 	r.s.mu.RLock()
 	var out []*domaindependency.Dependency
@@ -521,7 +513,7 @@ func (r *depRepo) List(_ context.Context, filter domaindependency.Filter, page d
 	}
 	r.s.mu.RUnlock()
 	sortByID(out, func(d *domaindependency.Dependency) string { return d.ID().String() })
-	pageItems, total, err := paginate(out, page, idKeyset, func(d *domaindependency.Dependency) []string { return idKey(d.ID().String()) })
+	pageItems, total, err := paginate(out, page, idKeyset(), func(d *domaindependency.Dependency) []string { return idKey(d.ID().String()) })
 	if err != nil {
 		return nil, 0, err
 	}
@@ -538,6 +530,19 @@ func (r *depRepo) Save(_ context.Context, d *domaindependency.Dependency) error 
 }
 
 // --- relationship definitions -------------------------------------------------
+
+func (r *depRepo) listBy(match func(domaindependency.Snapshot) bool) ([]*domaindependency.Dependency, error) {
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	var out []*domaindependency.Dependency
+	for _, snap := range r.s.deps {
+		if snap.ArchivedAt == nil && match(snap) {
+			out = append(out, domaindependency.Rehydrate(snap))
+		}
+	}
+	sortByID(out, func(d *domaindependency.Dependency) string { return d.ID().String() })
+	return out, nil
+}
 
 type relDefRepo struct {
 	s *Store
@@ -595,7 +600,7 @@ func (r *relDefRepo) List(_ context.Context, filter domainrelationship.Definitio
 	}
 	r.s.mu.RUnlock()
 	sortByID(out, func(d *domainrelationship.Definition) string { return d.ID().String() })
-	pageItems, total, err := paginate(out, page, idKeyset, func(d *domainrelationship.Definition) []string { return idKey(d.ID().String()) })
+	pageItems, total, err := paginate(out, page, idKeyset(), func(d *domainrelationship.Definition) []string { return idKey(d.ID().String()) })
 	if err != nil {
 		return nil, 0, err
 	}
@@ -609,26 +614,14 @@ func (r *relDefRepo) List(_ context.Context, filter domainrelationship.Definitio
 // Postgres refuses outright. Archived rows are skipped, because every one of
 // those indexes is partial on archived_at IS NULL, and a row never collides
 // with itself.
+//
+// A relationship change adds or removes a connection field, so a save bumps
+// the schema version.
 func (r *relDefRepo) Save(_ context.Context, d *domainrelationship.Definition) error {
-	r.s.mu.Lock()
-	defer r.s.mu.Unlock()
-	snap := d.Snapshot()
-	if snap.ArchivedAt == nil {
-		for _, other := range r.s.relDefs {
-			if other.ID.Equals(snap.ID) || other.ArchivedAt != nil {
-				continue
-			}
-			if other.TenantID == snap.TenantID && other.InternalName == snap.InternalName {
-				return domainerrors.NewConflict(
-					"a relationship with this internal name already exists",
-					"internal_name", snap.InternalName)
-			}
-		}
-	}
-	captureMap(r.j, collRelDefs, r.s.relDefs, snap.ID.String())
-	r.s.relDefs[snap.ID.String()] = snap
-	r.s.bumpSchemaVersion(snap.TenantID.String()) // a relationship change adds/removes a connection field
-	return nil
+	return saveDefinition(r.s, r.j, collRelDefs, r.s.relDefs, d.Snapshot(), "relationship",
+		func(o domainrelationship.DefinitionSnapshot) liveName {
+			return liveName{o.ID.String(), o.TenantID, o.InternalName, o.ArchivedAt == nil}
+		})
 }
 
 // --- relationships ----------------------------------------------------------
@@ -664,13 +657,12 @@ func (r *relRepo) FindLive(_ context.Context, defID valueobjects.RelationshipDef
 			return domainrelationship.Rehydrate(snap), nil
 		}
 	}
-	return nil, nil
+	return nil, nil //nolint:nilnil // Repository.FindLive contract: nil means no live link.
 }
 
-func (r *relRepo) CountLiveLinks(_ context.Context, defID valueobjects.RelationshipDefinitionID, entity valueobjects.EntityID) (int, int, error) {
+func (r *relRepo) CountLiveLinks(_ context.Context, defID valueobjects.RelationshipDefinitionID, entity valueobjects.EntityID) (asParent, asChild int, err error) {
 	r.s.mu.RLock()
 	defer r.s.mu.RUnlock()
-	var asParent, asChild int
 	for _, snap := range r.s.rels {
 		if !snap.DefinitionID.Equals(defID) || snap.ArchivedAt != nil {
 			continue
@@ -712,11 +704,6 @@ func (r *relRepo) WindowedLinks(_ context.Context, w domainrelationship.LinkWind
 	if len(selves) == 0 {
 		return out, nil
 	}
-	want := make(map[valueobjects.EntityID]bool, len(selves))
-	for _, s := range selves {
-		want[s] = true
-	}
-
 	// The nested-connection cursor is a single-value keyset of the opposite
 	// entity id. A cursor that carries any other number of values cannot
 	// address a link, so this rejects it as a validation error — the same
@@ -724,89 +711,15 @@ func (r *relRepo) WindowedLinks(_ context.Context, w domainrelationship.LinkWind
 	// db.KeysetPredicate.
 	afterID := ""
 	if w.Page.Cursor != "" {
-		vals, err := db.ValidateKeyset(idKeyset, w.Page.Cursor)
+		vals, err := db.ValidateKeyset(idKeyset(), w.Page.Cursor)
 		if err != nil {
 			return nil, err
 		}
 		afterID = vals[0]
 	}
 
-	r.s.mu.RLock()
-	others := make(map[valueobjects.EntityID][]valueobjects.EntityID, len(selves))
-	// A relationship can outlive its counterpart: removing an entity's last
-	// value makes it invisible at the root, but the link stays live. FQL
-	// traversal has skipped such value-less "ghost" counterparts since #475;
-	// this window did not, so a GraphQL nested connection listed nodes with an
-	// id and null fields and counted them in totalCount. Two APIs over one
-	// link table disagreed about what a counterpart is.
-	live := func(entity valueobjects.EntityID) bool {
-		for _, snap := range r.s.values {
-			if snap.TenantID == w.TenantID && snap.EntityID == entity && snap.ArchivedAt == nil {
-				return true
-			}
-		}
-		return false
-	}
-	add := func(self, other valueobjects.EntityID) {
-		if want[self] && live(other) {
-			others[self] = append(others[self], other)
-		}
-	}
-	for _, snap := range r.s.rels {
-		if snap.TenantID != w.TenantID || snap.ArchivedAt != nil || !snap.DefinitionID.Equals(w.DefinitionID) {
-			continue
-		}
-		p, c := snap.ParentEntityID, snap.ChildEntityID
-		switch w.Side {
-		case domainrelationship.ChildSide:
-			add(c, p)
-		case domainrelationship.EitherSide:
-			add(p, c)
-			if p != c { // a self-loop is emitted once (by the parent arm above)
-				add(c, p)
-			}
-		default: // ParentSide
-			add(p, c)
-		}
-	}
-	r.s.mu.RUnlock()
-
-	for self, os := range others {
-		sort.Slice(os, func(i, j int) bool { return os[i] < os[j] })
-		// One row per COUNTERPART, matching the SQL window's DISTINCT. A
-		// symmetric relationship holding both A->B and B->A adds B twice, and
-		// so do two links between one pair on any side. The cursor is the
-		// opposite id alone, so a repeat both duplicated the counterpart
-		// inside a page and, across a page boundary, let the `> cursor`
-		// predicate skip it entirely.
-		deduped := os[:0]
-		for i, other := range os {
-			if i == 0 || other != os[i-1] {
-				deduped = append(deduped, other)
-			}
-		}
-		os = deduped
-		var total *int
-		if w.Page.WantTotal { // the full fan-out, independent of the cursor
-			t := len(os)
-			total = &t
-		}
-		start := 0
-		if afterID != "" {
-			for start < len(os) && string(os[start]) <= afterID {
-				start++
-			}
-		}
-		window := os[start:]
-		hasMore := len(window) > w.Page.Limit
-		if hasMore {
-			window = window[:w.Page.Limit]
-		}
-		out[self] = domainrelationship.LinkPage{
-			Others:  append([]valueobjects.EntityID(nil), window...),
-			HasMore: hasMore,
-			Total:   total,
-		}
+	for self, others := range r.counterparts(w, selves) {
+		out[self] = linkPage(others, afterID, w.Page)
 	}
 	// Selves with no matching links still answer a totalCount selection.
 	for _, self := range selves {
@@ -820,6 +733,50 @@ func (r *relRepo) WindowedLinks(_ context.Context, w domainrelationship.LinkWind
 		}
 	}
 	return out, nil
+}
+
+// hasLiveValue reports whether the entity holds any live value. Callers hold
+// the read lock.
+func (s *Store) hasLiveValue(tenant valueobjects.TenantID, entity valueobjects.EntityID) bool {
+	for _, snap := range s.values {
+		if snap.TenantID == tenant && snap.EntityID == entity && snap.ArchivedAt == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// linkPage is one self's page of counterparts after afterID.
+func linkPage(others []valueobjects.EntityID, afterID string, page db.Page) domainrelationship.LinkPage {
+	slices.Sort(others)
+	// One row per COUNTERPART, matching the SQL window's DISTINCT. A
+	// symmetric relationship holding both A->B and B->A adds B twice, and so
+	// do two links between one pair on any side. The cursor is the opposite
+	// id alone, so a repeat both duplicated the counterpart inside a page
+	// and, across a page boundary, let the `> cursor` predicate skip it
+	// entirely.
+	others = slices.Compact(others)
+	var total *int
+	if page.WantTotal { // the full fan-out, independent of the cursor
+		t := len(others)
+		total = &t
+	}
+	start := 0
+	if afterID != "" {
+		for start < len(others) && string(others[start]) <= afterID {
+			start++
+		}
+	}
+	window := others[start:]
+	hasMore := len(window) > page.Limit
+	if hasMore {
+		window = window[:page.Limit]
+	}
+	return domainrelationship.LinkPage{
+		Others:  append([]valueobjects.EntityID(nil), window...),
+		HasMore: hasMore,
+		Total:   total,
+	}
 }
 
 func (r *relRepo) List(_ context.Context, filter domainrelationship.Filter, page db.Page) ([]*domainrelationship.Relationship, int, error) {
@@ -845,7 +802,7 @@ func (r *relRepo) List(_ context.Context, filter domainrelationship.Filter, page
 	}
 	r.s.mu.RUnlock()
 	sortByID(out, func(rel *domainrelationship.Relationship) string { return rel.ID().String() })
-	pageItems, total, err := paginate(out, page, idKeyset, func(rel *domainrelationship.Relationship) []string { return idKey(rel.ID().String()) })
+	pageItems, total, err := paginate(out, page, idKeyset(), func(rel *domainrelationship.Relationship) []string { return idKey(rel.ID().String()) })
 	if err != nil {
 		return nil, 0, err
 	}
@@ -904,4 +861,45 @@ func (r *relRepo) PurgeTenant(_ context.Context, tenant valueobjects.TenantID) (
 		}
 	}
 	return count, nil
+}
+
+// counterparts maps each of selves to the live entities at the other end of
+// its links in the window.
+func (r *relRepo) counterparts(w domainrelationship.LinkWindow, selves []valueobjects.EntityID) map[valueobjects.EntityID][]valueobjects.EntityID {
+	want := make(map[valueobjects.EntityID]bool, len(selves))
+	for _, s := range selves {
+		want[s] = true
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	others := make(map[valueobjects.EntityID][]valueobjects.EntityID, len(selves))
+	// A relationship can outlive its counterpart: removing an entity's last
+	// value makes it invisible at the root, but the link stays live. FQL
+	// traversal has skipped such value-less "ghost" counterparts since #475;
+	// this window did not, so a GraphQL nested connection listed nodes with an
+	// id and null fields and counted them in totalCount. Two APIs over one
+	// link table disagreed about what a counterpart is.
+	add := func(self, other valueobjects.EntityID) {
+		if want[self] && r.s.hasLiveValue(w.TenantID, other) {
+			others[self] = append(others[self], other)
+		}
+	}
+	for _, snap := range r.s.rels {
+		if snap.TenantID != w.TenantID || snap.ArchivedAt != nil || !snap.DefinitionID.Equals(w.DefinitionID) {
+			continue
+		}
+		p, c := snap.ParentEntityID, snap.ChildEntityID
+		switch w.Side {
+		case domainrelationship.ChildSide:
+			add(c, p)
+		case domainrelationship.EitherSide:
+			add(p, c)
+			if p != c { // a self-loop is emitted once (by the parent arm above)
+				add(c, p)
+			}
+		default: // ParentSide
+			add(p, c)
+		}
+	}
+	return others
 }

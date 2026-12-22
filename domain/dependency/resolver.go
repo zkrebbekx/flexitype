@@ -1,6 +1,7 @@
 package dependency
 
 import (
+	"slices"
 	"time"
 
 	"github.com/zkrebbekx/flexitype/domain/attribute"
@@ -57,20 +58,11 @@ func ResolveEffectiveWithContext(
 	ctxValues map[string]valueobjects.Value,
 	now time.Time,
 ) (EffectiveSchema, error) {
-	schema := EffectiveSchema{
+	acc := effectAccumulator{schema: EffectiveSchema{
 		Required:            target.Required(),
 		Constraints:         target.Constraints(),
 		RequiredEnforcement: DefaultEnforcement,
-	}
-	// Tracked across the loop so conflicting overrides resolve by rule rather
-	// than by whichever dependency the store happened to return last.
-	overridden, requiredByAny := false, false
-	// enforceOnWrite stays false until a matched rule that DEMANDS the value
-	// asks for it. A rule that relaxes the requirement has no enforcement to
-	// contribute, and one that only reports must not drag another into
-	// blocking writes.
-	enforceOnWrite := false
-
+	}}
 	for _, d := range deps {
 		if d.IsArchived() || !d.TargetAttributeID().Equals(target.ID()) {
 			continue
@@ -79,53 +71,77 @@ func ResolveEffectiveWithContext(
 		if err != nil {
 			return EffectiveSchema{}, err
 		}
-		if !matched {
-			continue
-		}
-
-		effect := d.Effect()
-		if len(effect.AllowedValues) > 0 {
-			if schema.Restricted {
-				schema.AllowedValues = intersect(schema.AllowedValues, effect.AllowedValues)
-			} else {
-				schema.AllowedValues = effect.AllowedValues
-				schema.Restricted = true
-			}
-		}
-		schema.Constraints = append(schema.Constraints, effect.Constraints...)
-		if effect.Required != nil {
-			overridden = true
-			requiredByAny = requiredByAny || *effect.Required
-			if effect.DemandsValue() && effect.Enforcement() == EnforceOnWrite {
-				enforceOnWrite = true
-			}
+		if matched {
+			acc.add(d.Effect())
 		}
 	}
-	// A matched override replaces the attribute's own required flag, so a
-	// dependency can still relax a required attribute. Two matched overrides
-	// that DISAGREE resolve to required.
-	//
-	// Last-writer-wins resolved by repository return order, so the outcome
-	// depended on dependency creation order: the in-memory and SQL backends
-	// could disagree for identical schemas, and editing one rule silently
-	// changed the behaviour of a rule its author never touched. The direction
-	// follows from the asymmetry — resolving to "optional" when a matched rule
-	// demanded the field lets incomplete records through a gate that was
-	// configured to stop them, and that is the failure that costs something.
-	// It also matches how AllowedValues already resolves conflicts, by
-	// intersection rather than by order.
-	if overridden {
-		schema.Required = requiredByAny
-		schema.RequiredByDependency = requiredByAny
+	return acc.result(), nil
+}
+
+// effectAccumulator merges the effects of the matched dependencies into one
+// effective schema.
+type effectAccumulator struct {
+	schema EffectiveSchema
+	// Tracked across the effects so conflicting overrides resolve by rule
+	// rather than by whichever dependency the store happened to return last.
+	overridden, requiredByAny bool
+	// enforceOnWrite stays false until a matched rule that DEMANDS the value
+	// asks for it. A rule that relaxes the requirement has no enforcement to
+	// contribute, and one that only reports must not drag another into
+	// blocking writes.
+	enforceOnWrite bool
+}
+
+// add merges one matched effect.
+func (a *effectAccumulator) add(effect Effect) {
+	if len(effect.AllowedValues) > 0 {
+		if a.schema.Restricted {
+			a.schema.AllowedValues = intersect(a.schema.AllowedValues, effect.AllowedValues)
+		} else {
+			a.schema.AllowedValues = effect.AllowedValues
+			a.schema.Restricted = true
+		}
+	}
+	a.schema.Constraints = append(a.schema.Constraints, effect.Constraints...)
+	if effect.Required != nil {
+		a.overridden = true
+		a.requiredByAny = a.requiredByAny || *effect.Required
+		if effect.DemandsValue() && effect.Enforcement() == EnforceOnWrite {
+			a.enforceOnWrite = true
+		}
+	}
+}
+
+// result returns the merged schema.
+//
+// A matched override replaces the attribute's own required flag, so a
+// dependency can still relax a required attribute. Two matched overrides
+// that DISAGREE resolve to required.
+//
+// Last-writer-wins resolved by repository return order, so the outcome
+// depended on dependency creation order: the in-memory and SQL backends
+// could disagree for identical schemas, and editing one rule silently
+// changed the behaviour of a rule its author never touched. The direction
+// follows from the asymmetry — resolving to "optional" when a matched rule
+// demanded the field lets incomplete records through a gate that was
+// configured to stop them, and that is the failure that costs something.
+// It also matches how AllowedValues already resolves conflicts, by
+// intersection rather than by order.
+func (a *effectAccumulator) result() EffectiveSchema {
+	schema := a.schema
+	if a.overridden {
+		schema.Required = a.requiredByAny
+		schema.RequiredByDependency = a.requiredByAny
 		// Two matched rules demanding the same value, one blocking and one
 		// reporting, resolve to blocking — the same direction the required
-		// conflict itself resolves in, and for the same reason: the permissive
-		// answer lets a record through a gate that was configured to stop it.
-		if requiredByAny && enforceOnWrite {
+		// conflict itself resolves in, and for the same reason: the
+		// permissive answer lets a record through a gate that was
+		// configured to stop it.
+		if a.requiredByAny && a.enforceOnWrite {
 			schema.RequiredEnforcement = EnforceOnWrite
 		}
 	}
-	return schema, nil
+	return schema
 }
 
 // Check validates a candidate value against the effective schema. The
@@ -144,13 +160,7 @@ func (s EffectiveSchema) Check(v valueobjects.Value) error {
 		return nil
 	}
 	if s.Restricted {
-		allowed := false
-		for _, a := range s.AllowedValues {
-			if v.Equal(a) {
-				allowed = true
-				break
-			}
-		}
+		allowed := slices.ContainsFunc(s.AllowedValues, v.Equal)
 		if !allowed {
 			return domainerrors.NewDependencyViolation(
 				"value is not allowed by the entity's attribute dependencies",
@@ -170,11 +180,8 @@ func (s EffectiveSchema) Check(v valueobjects.Value) error {
 func intersect(current, next []valueobjects.Value) []valueobjects.Value {
 	var out []valueobjects.Value
 	for _, v := range current {
-		for _, n := range next {
-			if v.Equal(n) {
-				out = append(out, v)
-				break
-			}
+		if slices.ContainsFunc(next, v.Equal) {
+			out = append(out, v)
 		}
 	}
 	return out

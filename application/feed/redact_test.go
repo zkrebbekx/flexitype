@@ -20,15 +20,6 @@ import (
 // resolver; the rest of the repository port is unreachable from here.
 type stubAttrs struct{ byID map[string]string }
 
-func (s *stubAttrs) def(id valueobjects.AttributeDefinitionID) *domainattribute.Definition {
-	return domainattribute.Rehydrate(domainattribute.Snapshot{
-		ID:           id,
-		TenantID:     valueobjects.DefaultTenant,
-		InternalName: s.byID[id.String()],
-		DataType:     valueobjects.DataTypeString,
-	})
-}
-
 func (s *stubAttrs) Get(_ context.Context, id valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	if _, ok := s.byID[id.String()]; !ok {
 		return nil, domainerrors.NewNotFound("attribute_definition", id.String())
@@ -47,23 +38,37 @@ func (s *stubAttrs) GetMany(_ context.Context, ids []valueobjects.AttributeDefin
 }
 
 func (s *stubAttrs) WithTx(db.Tx) domainattribute.Repository { panic("unused") }
+
 func (s *stubAttrs) GetForUpdate(context.Context, valueobjects.AttributeDefinitionID) (*domainattribute.Definition, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) GetByInternalName(context.Context, valueobjects.TypeDefinitionID, string) (*domainattribute.Definition, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) ListByTypeDefinition(context.Context, valueobjects.TypeDefinitionID, db.Page) ([]*domainattribute.Definition, int, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) List(context.Context, domainattribute.Filter, db.Page) ([]*domainattribute.Definition, int, error) {
 	panic("unused")
 }
+
 func (s *stubAttrs) Save(context.Context, *domainattribute.Definition) error { panic("unused") }
+
+func (s *stubAttrs) def(id valueobjects.AttributeDefinitionID) *domainattribute.Definition {
+	return domainattribute.Rehydrate(domainattribute.Snapshot{
+		ID:           id,
+		TenantID:     valueobjects.DefaultTenant,
+		InternalName: s.byID[id.String()],
+		DataType:     valueobjects.DataTypeString,
+	})
+}
 
 // valueEvent builds a feed entry shaped like a value.updated envelope.
 func valueEvent(seq int64, attrID valueobjects.AttributeDefinitionID, oldV, newV string) Event {
-	payload, _ := json.Marshal(map[string]any{
+	payload := mustJSON(map[string]any{
 		"attribute_definition_id": attrID.String(),
 		"entity_id":               "p1",
 		"old_value":               oldV,

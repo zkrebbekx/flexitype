@@ -161,7 +161,7 @@ func TestValueListing(t *testing.T) {
 				So(out, ShouldHaveLength, 3)
 			})
 
-			Convey("And a malformed entity ID fails the whole batch", func() {
+			Convey("Then a malformed entity ID fails the whole batch", func() {
 				_, err := f.it.Values().ListByEntities(f.ctx, []string{"p1", ""})
 				So(domainerrors.IsValidation(err), ShouldBeTrue)
 			})
@@ -356,8 +356,10 @@ func TestValueBatchMutations(t *testing.T) {
 			raw, err := json.Marshal("20.00")
 			So(err, ShouldBeNil)
 			err = f.it.Values().ApplyMutations(f.ctx, []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
-					EntityID: "p1", TypeDefinitionID: f.typeID, Value: raw},
+				{
+					Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
+					EntityID: "p1", TypeDefinitionID: f.typeID, Value: raw,
+				},
 				{Kind: appvalue.MutationRemove, AttributeDefinitionID: f.sku, EntityID: "p1"},
 			})
 
@@ -394,8 +396,10 @@ func TestValueBatchMutations(t *testing.T) {
 			raw, err := json.Marshal("20.00")
 			So(err, ShouldBeNil)
 			err = f.it.Values().ApplyMutations(f.ctx, []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
-					EntityID: "p1", TypeDefinitionID: f.typeID, Value: raw},
+				{
+					Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
+					EntityID: "p1", TypeDefinitionID: f.typeID, Value: raw,
+				},
 				{Kind: appvalue.MutationRemove, AttributeDefinitionID: "nope", EntityID: "p1"},
 			})
 
@@ -410,8 +414,10 @@ func TestValueBatchMutations(t *testing.T) {
 
 		Convey("When a remove mutation names an unknown attribute", func() {
 			err := f.it.Values().ApplyMutations(f.ctx, []appvalue.Mutation{
-				{Kind: appvalue.MutationRemove, EntityID: "p1",
-					AttributeDefinitionID: valueobjects.NewAttributeDefinitionID().String()},
+				{
+					Kind: appvalue.MutationRemove, EntityID: "p1",
+					AttributeDefinitionID: valueobjects.NewAttributeDefinitionID().String(),
+				},
 			})
 
 			Convey("Then the batch reports a not-found", func() {
@@ -447,8 +453,10 @@ func TestValueBatchMutations(t *testing.T) {
 
 		Convey("When a remove mutation targets a scope that holds no value", func() {
 			err := f.it.Values().ApplyMutations(f.ctx, []appvalue.Mutation{
-				{Kind: appvalue.MutationRemove, AttributeDefinitionID: f.sku,
-					EntityID: "p1", Locale: "de_DE"},
+				{
+					Kind: appvalue.MutationRemove, AttributeDefinitionID: f.sku,
+					EntityID: "p1", Locale: "de_DE",
+				},
 			})
 
 			Convey("Then it is a no-op and the base value survives", func() {
@@ -471,8 +479,10 @@ func TestValuePreview(t *testing.T) {
 			raw, err := json.Marshal("99.00")
 			So(err, ShouldBeNil)
 			out, err := f.it.Values().Preview(f.ctx, f.typeID, "p1", []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
-					EntityID: "p1", Value: raw},
+				{
+					Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
+					EntityID: "p1", Value: raw,
+				},
 				{Kind: appvalue.MutationRemove, AttributeDefinitionID: f.sku, EntityID: "p1"},
 			})
 
@@ -492,8 +502,10 @@ func TestValuePreview(t *testing.T) {
 			raw, err := json.Marshal("new note")
 			So(err, ShouldBeNil)
 			out, err := f.it.Values().Preview(f.ctx, f.typeID, "p1", []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, AttributeDefinitionID: f.note,
-					EntityID: "p1", Locale: "en_AU", Value: raw},
+				{
+					Kind: appvalue.MutationSet, AttributeDefinitionID: f.note,
+					EntityID: "p1", Locale: "en_AU", Value: raw,
+				},
 			})
 
 			Convey("Then it is appended with its scope", func() {
@@ -508,8 +520,10 @@ func TestValuePreview(t *testing.T) {
 			raw, err := json.Marshal("99.00")
 			So(err, ShouldBeNil)
 			out, err := f.it.Values().Preview(f.ctx, f.typeID, "p1", []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
-					EntityID: "p2", Value: raw},
+				{
+					Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
+					EntityID: "p2", Value: raw,
+				},
 			})
 
 			Convey("Then it is ignored", func() {
@@ -527,18 +541,24 @@ func TestValuePreview(t *testing.T) {
 			raw, err := json.Marshal("99.00")
 			So(err, ShouldBeNil)
 			_, attrErr := f.it.Values().Preview(f.ctx, f.typeID, "p1", []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, AttributeDefinitionID: "nope",
-					EntityID: "p1", Value: raw},
+				{
+					Kind: appvalue.MutationSet, AttributeDefinitionID: "nope",
+					EntityID: "p1", Value: raw,
+				},
 			})
 			_, missingErr := f.it.Values().Preview(f.ctx, f.typeID, "p1", []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, EntityID: "p1", Value: raw,
-					AttributeDefinitionID: valueobjects.NewAttributeDefinitionID().String()},
+				{
+					Kind: appvalue.MutationSet, EntityID: "p1", Value: raw,
+					AttributeDefinitionID: valueobjects.NewAttributeDefinitionID().String(),
+				},
 			})
 			badValue, err := json.Marshal("not-a-decimal")
 			So(err, ShouldBeNil)
 			_, valueErr := f.it.Values().Preview(f.ctx, f.typeID, "p1", []appvalue.Mutation{
-				{Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
-					EntityID: "p1", Value: badValue},
+				{
+					Kind: appvalue.MutationSet, AttributeDefinitionID: f.price,
+					EntityID: "p1", Value: badValue,
+				},
 			})
 
 			Convey("Then each failure surfaces with its own error code", func() {

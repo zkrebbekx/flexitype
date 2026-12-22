@@ -1,0 +1,26 @@
+id: test-uses-convey
+language: go
+severity: error
+message: Write the test as Given/When/Then Convey blocks.
+note: Every test function holds a goconvey Convey tree. TestMain is exempt.
+files:
+  - "**/*_test.go"
+ignores:
+  # The client module is a stdlib-only SDK, so its tests use t.Run, not goconvey.
+  - "client/**"
+  # The stress harnesses (build tag stress) measure load and log timings;
+  # they assert no behavior, so they are plain testing.T by design.
+  - "stress*_test.go"
+rule:
+  kind: function_declaration
+  has:
+    field: name
+    regex: ^Test
+  not:
+    any:
+      - has:
+          field: name
+          regex: ^TestMain$
+      - has:
+          stopBy: end
+          pattern: Convey($$$)

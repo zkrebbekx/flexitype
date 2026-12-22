@@ -138,7 +138,7 @@ func TestTenantIsolationPostgres(t *testing.T) {
 			})
 			notFound(err)
 
-			Convey("And tenant A's data is untouched", func() {
+			Convey("Then tenant A's data is untouched", func() {
 				got, err := a.TypeDefinitions().Get(ctxA, typeA.ID.String())
 				So(err, ShouldBeNil)
 				So(got.DisplayName, ShouldEqual, "Product")

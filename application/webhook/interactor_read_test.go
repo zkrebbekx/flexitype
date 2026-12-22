@@ -16,11 +16,17 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
+// Errors that this file's tests inject.
+var (
+	errBoom = errors.New("boom")
+)
+
 // deliveryLog is a DeliveryStore that actually holds rows, so the read-side
 // usecases (ListDeliveries, Redeliver) can be observed. The delivery-mechanics
 // fake in webhook_test.go deliberately stubs these out.
 type deliveryLog struct {
 	fakeDeliveryStore
+
 	rows []Delivery
 	// lastFilter/lastPage capture what the interactor pushed down, so the
 	// tests can assert the filter is translated rather than dropped.
@@ -33,7 +39,8 @@ type deliveryLog struct {
 func (s *deliveryLog) List(_ context.Context, filter DeliveryFilter, page db.Page) ([]Delivery, int, error) {
 	s.lastFilter, s.lastPage = filter, page
 	var out []Delivery
-	for _, d := range s.rows {
+	for i := range s.rows {
+		d := &s.rows[i]
 		if d.TenantID != filter.TenantID.String() {
 			continue
 		}
@@ -43,7 +50,7 @@ func (s *deliveryLog) List(_ context.Context, filter DeliveryFilter, page db.Pag
 		if !filter.SubscriptionID.IsZero() && filter.SubscriptionID.String() != d.SubscriptionID.String() {
 			continue
 		}
-		out = append(out, d)
+		out = append(out, *d)
 	}
 	total := len(out)
 	if page.Limit > 0 && len(out) > page.FetchLimit() {
@@ -75,7 +82,8 @@ func (s *deliveryLog) Redeliver(_ context.Context, tenant valueobjects.TenantID,
 	if s.redeliverErr != nil {
 		return s.redeliverErr
 	}
-	for _, d := range s.rows {
+	for i := range s.rows {
+		d := &s.rows[i]
 		if d.ID.String() == id.String() && d.TenantID == tenant.String() {
 			s.redelivered = append(s.redelivered, id)
 			return nil
@@ -84,7 +92,7 @@ func (s *deliveryLog) Redeliver(_ context.Context, tenant valueobjects.TenantID,
 	return domainerrors.NewNotFound("webhook_delivery", id.String())
 }
 
-func delivery(sub ulid.ID, status string, tenant string) Delivery {
+func delivery(sub ulid.ID, status, tenant string) Delivery {
 	return Delivery{
 		ID:             ulid.New(),
 		SubscriptionID: sub,
@@ -381,7 +389,7 @@ func TestRedeliver(t *testing.T) {
 		})
 
 		Convey("When the store fails", func() {
-			deliveries.redeliverErr = errors.New("boom")
+			deliveries.redeliverErr = errBoom
 			err := i.Redeliver(ctx, dead.ID.String())
 
 			Convey("Then the failure is surfaced", func() {

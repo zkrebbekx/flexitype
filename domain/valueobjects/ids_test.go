@@ -263,7 +263,7 @@ func TestDataTypeClassification(t *testing.T) {
 				}
 			})
 
-			Convey("And an unknown type belongs to no partition", func() {
+			Convey("Then an unknown type belongs to no partition", func() {
 				unknown := DataType("colour")
 				So(unknown.IsTextual(), ShouldBeFalse)
 				So(unknown.IsOrdered(), ShouldBeFalse)

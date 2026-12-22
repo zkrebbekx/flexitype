@@ -1,7 +1,8 @@
 package dedup
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ func naiveTrigramPairs(rule Rule, entities, values []string, dismissed map[strin
 	for idx, v := range values {
 		grams[idx] = trigrams(v)
 	}
-	for x := 0; x < len(values); x++ {
+	for x := range values {
 		for y := x + 1; y < len(values); y++ {
 			if score := jaccard(grams[x], grams[y]); score >= rule.Threshold {
 				add(x, y, score)
@@ -40,11 +41,11 @@ func naiveTrigramPairs(rule Rule, entities, values []string, dismissed map[strin
 }
 
 func sortCandidates(c []Candidate) {
-	sort.SliceStable(c, func(a, b int) bool {
-		if c[a].EntityA != c[b].EntityA {
-			return c[a].EntityA < c[b].EntityA
-		}
-		return c[a].EntityB < c[b].EntityB
+	slices.SortStableFunc(c, func(x, y Candidate) int {
+		return cmp.Or(
+			cmp.Compare(x.EntityA, y.EntityA),
+			cmp.Compare(x.EntityB, y.EntityB),
+		)
 	})
 }
 

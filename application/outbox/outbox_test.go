@@ -3,7 +3,6 @@ package outbox
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +11,14 @@ import (
 
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/events"
+)
+
+// Errors that this file's tests inject.
+var (
+	errBrokerDown     = errors.New("broker down")
+	errClaimFailed    = errors.New("claim failed")
+	errFinalizeFailed = errors.New("finalize failed")
+	errSubscriberDown = errors.New("subscriber down")
 )
 
 // fakeStore is an in-memory outbox honouring the claim/finalize contract:
@@ -39,7 +46,8 @@ func (s *fakeStore) Claim(_ context.Context, _ string, limit int, _ time.Duratio
 		s.leased = map[string]bool{}
 	}
 	claimed := make([]events.Envelope, 0, limit)
-	for _, env := range s.pending {
+	for i := range s.pending {
+		env := &s.pending[i]
 		if len(claimed) == limit {
 			break
 		}
@@ -47,7 +55,7 @@ func (s *fakeStore) Claim(_ context.Context, _ string, limit int, _ time.Duratio
 			continue
 		}
 		s.leased[env.ID] = true
-		claimed = append(claimed, env)
+		claimed = append(claimed, *env)
 	}
 	return claimed, nil
 }
@@ -62,7 +70,8 @@ func (s *fakeStore) Finalize(_ context.Context, results []Result) error {
 		delete(s.leased, res.EnvelopeID)
 		if res.Err == nil {
 			s.done = append(s.done, res.EnvelopeID)
-			for i, env := range s.pending {
+			for i := range s.pending {
+				env := &s.pending[i]
 				if env.ID == res.EnvelopeID {
 					s.pending = append(s.pending[:i], s.pending[i+1:]...)
 					break
@@ -150,7 +159,7 @@ func TestRelay(t *testing.T) {
 		Convey("When a handler fails for one envelope", func() {
 			dispatcher.RegisterFunc("flaky", func(_ context.Context, e events.Envelope) error {
 				if e.ID == "e2" {
-					return fmt.Errorf("broker down")
+					return errBrokerDown
 				}
 				return nil
 			})
@@ -282,7 +291,7 @@ func TestRelayErrorObserver(t *testing.T) {
 		observer := WithErrorObserver(func(err error) { observed = append(observed, err) })
 
 		Convey("When claiming a batch fails", func() {
-			store.claimErr = errors.New("claim failed")
+			store.claimErr = errClaimFailed
 			relay := NewRelay(store, dispatcher, observer, WithRelayID("r1"))
 			relay.DrainOnce(context.Background())
 
@@ -296,7 +305,7 @@ func TestRelayErrorObserver(t *testing.T) {
 
 		Convey("When finalizing a dispatched batch fails", func() {
 			store.batches = [][]events.Envelope{{env("e1")}}
-			store.finalizeErr = errors.New("finalize failed")
+			store.finalizeErr = errFinalizeFailed
 			relay := NewRelay(store, dispatcher, observer, WithBatchSize(1))
 			relay.DrainOnce(context.Background())
 
@@ -309,7 +318,7 @@ func TestRelayErrorObserver(t *testing.T) {
 		})
 
 		Convey("When a handler fails for an envelope", func() {
-			handlerErr := errors.New("subscriber down")
+			handlerErr := errSubscriberDown
 			dispatcher.RegisterFunc("flaky", func(context.Context, events.Envelope) error { return handlerErr })
 			store.batches = [][]events.Envelope{{env("e1")}}
 			relay := NewRelay(store, dispatcher, observer, WithBatchSize(1))
@@ -324,7 +333,7 @@ func TestRelayErrorObserver(t *testing.T) {
 		})
 
 		Convey("When no observer is configured and claiming fails", func() {
-			store.claimErr = errors.New("claim failed")
+			store.claimErr = errClaimFailed
 			relay := NewRelay(store, dispatcher)
 
 			Convey("Then the drain returns quietly without panicking", func() {

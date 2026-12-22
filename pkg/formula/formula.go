@@ -17,11 +17,29 @@
 package formula
 
 import (
-	"fmt"
+	"errors"
 	"math/big"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errAggregateSyntax    = errors.New("an aggregate expects one attribute name in parentheses")
+	errNestedAggregate    = errors.New("an aggregate cannot aggregate another aggregate")
+	errUnexpected         = errors.New("unexpected")
+	errExpectedAfter      = errors.New("expected ')' after")
+	errUnexpectedOperator = errors.New("unexpected operator")
+	errInvalidNumber      = errors.New("invalid number")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errEmptyFormula = errors.New("empty formula")
+	errExpected     = errors.New("expected ')'")
 )
 
 // Expr is a parsed, ready-to-evaluate formula.
@@ -162,11 +180,15 @@ const (
 	AggMax   Aggregate = "max"
 )
 
-// aggregates is the lookup the parser uses; a name outside it is an ordinary
-// identifier, so an attribute called "total" is unaffected.
-var aggregates = map[string]Aggregate{
-	string(AggSum): AggSum, string(AggCount): AggCount, string(AggAvg): AggAvg,
-	string(AggMin): AggMin, string(AggMax): AggMax,
+// aggregateNamed is the lookup the parser uses; a name that is not an
+// aggregate is an ordinary identifier, so an attribute called "total" is
+// unaffected.
+func aggregateNamed(name string) (Aggregate, bool) {
+	switch a := Aggregate(name); a {
+	case AggSum, AggCount, AggAvg, AggMin, AggMax:
+		return a, true
+	}
+	return "", false
 }
 
 // aggNode folds every value a name holds.
@@ -217,6 +239,7 @@ func (a aggNode) eval(vars Inputs, members Members) (float64, bool) {
 			}
 		}
 		return best, true
+	case AggCount:
 	}
 	return 0, false
 }
@@ -252,6 +275,7 @@ func (a aggNode) evalRat(vars RatInputs, members Members) (*big.Rat, bool) {
 			}
 		}
 		return best, true
+	case AggCount:
 	}
 	return nil, false
 }
@@ -337,10 +361,10 @@ func Parse(src string) (*Expr, error) {
 		return nil, err
 	}
 	if p.tok.kind != tokEOF {
-		return nil, fmt.Errorf("unexpected %q in formula", p.tok.text)
+		return nil, xerr.New(errUnexpected, "unexpected %q in formula", p.tok.text)
 	}
 	if root == nil {
-		return nil, fmt.Errorf("empty formula")
+		return nil, errEmptyFormula
 	}
 	return &Expr{root: root, refs: p.refs, scalarRefs: p.scalarRefs, numericRefs: p.numericRefs}, nil
 }
@@ -434,17 +458,17 @@ func (p *parser) next() {
 func (p *parser) parseCall(fn Aggregate) (node, error) {
 	p.next()
 	if p.tok.kind != tokLParen {
-		return nil, fmt.Errorf("%s expects '(' followed by an attribute name", fn)
+		return nil, xerr.New(errAggregateSyntax, "%s expects '(' followed by an attribute name", fn)
 	}
 	p.next()
 	if p.tok.kind != tokIdent {
-		return nil, fmt.Errorf("%s expects a single attribute name", fn)
+		return nil, xerr.New(errAggregateSyntax, "%s expects a single attribute name", fn)
 	}
 	name := p.tok.text
-	if _, isAgg := aggregates[name]; isAgg && p.peekIsLParen() {
-		return nil, fmt.Errorf("%s cannot aggregate another aggregate", fn)
+	if _, isAgg := aggregateNamed(name); isAgg && p.peekIsLParen() {
+		return nil, xerr.New(errNestedAggregate, "%s cannot aggregate another aggregate", fn)
 	}
-	p.recordRef(name, false)
+	p.recordRef(name)
 	if fn != AggCount {
 		// sum, avg, min and max fold NUMBERS, so their source has to be a
 		// numeric attribute. count folds members, so it accepts any type.
@@ -452,7 +476,7 @@ func (p *parser) parseCall(fn Aggregate) (node, error) {
 	}
 	p.next()
 	if p.tok.kind != tokRParen {
-		return nil, fmt.Errorf("expected ')' after %s(%s", fn, name)
+		return nil, xerr.New(errExpectedAfter, "expected ')' after %s(%s", fn, name)
 	}
 	p.next()
 	return aggNode{fn: fn, name: name}, nil
@@ -473,7 +497,7 @@ func (p *parser) peekIsLParen() bool {
 
 // recordRef notes a referenced name, and whether it was read BARE — which is
 // what decides whether the attribute may be multi-valued.
-func (p *parser) recordRef(name string, bare bool) {
+func (p *parser) recordRef(name string) {
 	if p.seen == nil {
 		p.seen = map[string]bool{}
 	}
@@ -481,9 +505,11 @@ func (p *parser) recordRef(name string, bare bool) {
 		p.seen[name] = true
 		p.refs = append(p.refs, name)
 	}
-	if !bare {
-		return
-	}
+}
+
+// recordBareRef records a reference that is read as one scalar value.
+func (p *parser) recordBareRef(name string) {
+	p.recordRef(name)
 	if p.seenScalar == nil {
 		p.seenScalar = map[string]bool{}
 	}
@@ -538,11 +564,11 @@ func (p *parser) parseFactor() (node, error) {
 			}
 			return negNode{inner: inner}, nil
 		}
-		return nil, fmt.Errorf("unexpected operator %q", p.tok.text)
+		return nil, xerr.New(errUnexpectedOperator, "unexpected operator %q", p.tok.text)
 	case tokNum:
 		f, err := strconv.ParseFloat(p.tok.text, 64)
 		if err != nil {
-			return nil, fmt.Errorf("invalid number %q", p.tok.text)
+			return nil, xerr.New(errInvalidNumber, "invalid number %q", p.tok.text)
 		}
 		text := p.tok.text
 		p.next()
@@ -555,10 +581,10 @@ func (p *parser) parseFactor() (node, error) {
 		// stopped parsing, the materializer skipped it silently, and the
 		// validation sweep then failed writes to unrelated attributes in the
 		// same hierarchy.
-		if fn, isAgg := aggregates[name]; isAgg && p.peekIsLParen() {
+		if fn, isAgg := aggregateNamed(name); isAgg && p.peekIsLParen() {
 			return p.parseCall(fn)
 		}
-		p.recordRef(name, true)
+		p.recordBareRef(name)
 		p.recordNumericRef(name)
 		p.next()
 		return refNode(name), nil
@@ -569,11 +595,11 @@ func (p *parser) parseFactor() (node, error) {
 			return nil, err
 		}
 		if p.tok.kind != tokRParen {
-			return nil, fmt.Errorf("expected ')'")
+			return nil, errExpected
 		}
 		p.next()
 		return inner, nil
 	default:
-		return nil, fmt.Errorf("unexpected %q in formula", p.tok.text)
+		return nil, xerr.New(errUnexpected, "unexpected %q in formula", p.tok.text)
 	}
 }

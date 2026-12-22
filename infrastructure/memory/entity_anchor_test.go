@@ -2,7 +2,6 @@ package memory_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -54,7 +53,7 @@ func TestEntityAnchorInvariant(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(attrID, typeID, v string) error {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: "e1",
 				TypeDefinitionID: typeID, Value: raw,
@@ -92,7 +91,7 @@ func TestEntityAnchorInvariant(t *testing.T) {
 			So(set(sku.ID.String(), child.ID.String(), "ABC"), ShouldBeNil)
 
 			Convey("Then it is rejected instead of splitting the entity", func() {
-				raw, _ := json.Marshal("Widget")
+				raw := mustJSON("Widget")
 				_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 					AttributeDefinitionID: name.ID.String(), EntityID: "e1",
 					TypeDefinitionID: other.ID.String(), Value: raw,

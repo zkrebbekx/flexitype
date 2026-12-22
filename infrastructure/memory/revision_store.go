@@ -1,8 +1,9 @@
 package memory
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -44,6 +45,7 @@ func (s *revisionStore) WithTx(tx db.Tx) revision.Store {
 // atomicity the SQL DELETE has inside its transaction.
 type txRevisionStore struct {
 	*revisionStore
+
 	tx db.Transactor
 }
 
@@ -106,18 +108,6 @@ func (s *revisionStore) Get(_ context.Context, tenant valueobjects.TenantID, id 
 		return revision.Revision{}, domainerrors.NewNotFound("entity_revision", id.String())
 	}
 	return r, nil
-}
-
-// forEntity returns an entity's revisions sorted newest first (highest seq).
-func (s *revisionStore) forEntity(tenant valueobjects.TenantID, entityID string) []revision.Revision {
-	var out []revision.Revision
-	for _, r := range s.revs {
-		if r.TenantID == tenant && r.EntityID == entityID {
-			out = append(out, r)
-		}
-	}
-	sort.Slice(out, func(a, b int) bool { return out[a].Seq > out[b].Seq })
-	return out
 }
 
 func (s *revisionStore) List(_ context.Context, tenant valueobjects.TenantID, entityID string) ([]revision.Revision, error) {
@@ -183,4 +173,18 @@ func (s *revisionStore) LastSeq(_ context.Context, tenant valueobjects.TenantID,
 		return 0, nil
 	}
 	return revs[0].Seq, nil // newest-first, so [0] is the highest seq
+}
+
+// forEntity returns an entity's revisions sorted newest first (highest seq).
+func (s *revisionStore) forEntity(tenant valueobjects.TenantID, entityID string) []revision.Revision {
+	var out []revision.Revision
+	for _, r := range s.revs {
+		if r.TenantID == tenant && r.EntityID == entityID {
+			out = append(out, r)
+		}
+	}
+	slices.SortFunc(out, func(x, y revision.Revision) int {
+		return cmp.Compare(y.Seq, x.Seq)
+	})
+	return out
 }

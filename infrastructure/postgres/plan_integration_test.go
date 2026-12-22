@@ -67,7 +67,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 		pool.MustExec(`SET enable_seqscan = off`)
 		defer pool.MustExec(`SET enable_seqscan = on`)
 
-		Convey("The FQL candidate enumeration reaches the entity-summary ordering index", func() {
+		Convey("When the FQL candidate enumeration reaches the entity-summary ordering index", func() {
 			// A single root type must compile to an equality. With `= ANY` the
 			// index cannot supply the ordering, so the tenant's whole entity
 			// population is scanned and sorted before the LIMIT applies.
@@ -80,7 +80,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 			So(plan, ShouldContainSubstring, "idx_flexitype_entity_summary_order")
 			So(plan, ShouldNotContainSubstring, "Sort Method")
 
-			Convey("And the `= ANY` form it replaced could not", func() {
+			Convey("Then the `= ANY` form it replaced could not", func() {
 				old := explain(`SELECT tenant_id, type_definition_id, entity_id, value_count, last_updated_at
 				   FROM flexitype_entity_summary
 				  WHERE tenant_id = $1 AND type_definition_id = ANY($2)
@@ -90,7 +90,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 			})
 		})
 
-		Convey("Substring matching is served by a trigram index", func() {
+		Convey("When substring matching is served by a trigram index", func() {
 			if !f.trigram {
 				t.Skip("pg_trgm unavailable; contains/icontains stay unindexed by design")
 			}
@@ -103,7 +103,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 				So(plan, ShouldContainSubstring, "~~*")
 			})
 
-			Convey("And the strpos form it replaced could only ever be a filter", func() {
+			Convey("Then the strpos form it replaced could only ever be a filter", func() {
 				old := explain(`SELECT 1 FROM flexitype_attribute_value v
 				  WHERE strpos(lower(v.value_text), $1) > 0`, "needle")
 				// It may still touch the trigram index for that index's own
@@ -114,7 +114,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 			})
 		})
 
-		Convey("The FQL value scope selects on attribute, in the index", func() {
+		Convey("Then the FQL value scope selects on attribute, in the index", func() {
 			// Without an index carrying the attribute, the probe fetched the
 			// candidate entity's whole value set and filtered it by attribute,
 			// on every candidate entity — visible as "Rows Removed by Filter"
@@ -146,7 +146,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 			So(cond, ShouldContainSubstring, "entity_id")
 		})
 
-		Convey("Archived-inclusive entity lookups reach a non-partial index", func() {
+		Convey("Then Archived-inclusive entity lookups reach a non-partial index", func() {
 			// PurgeEntity and media download both include archived rows by
 			// design, and every other entity-leading index is partial on
 			// archived_at IS NULL, so both sequentially scanned the value table.
@@ -156,7 +156,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 			So(plan, ShouldContainSubstring, "idx_flexitype_attribute_value_entity_all")
 		})
 
-		Convey("Media download authorization reaches the object-key index", func() {
+		Convey("Then media download authorization reaches the object-key index", func() {
 			plan := explain(`SELECT DISTINCT attribute_definition_id
 			   FROM flexitype_attribute_value
 			  WHERE tenant_id = $1 AND data_type = 'media' AND value_json->>'object_key' = $2`,
@@ -164,7 +164,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 			So(plan, ShouldContainSubstring, "idx_flexitype_attribute_value_media_key")
 		})
 
-		Convey("Cardinality counting reaches the endpoint index for each side", func() {
+		Convey("When cardinality counting reaches the endpoint index for each side", func() {
 			// The entity must be in the WHERE clause of each count. Left in an
 			// aggregate FILTER over a definition-wide WHERE, both counts read
 			// every live link of the definition.
@@ -178,7 +178,7 @@ func TestQueryPlansIntegration(t *testing.T) {
 			So(plan, ShouldContainSubstring, "idx_flexitype_relationship_child")
 			So(plan, ShouldContainSubstring, "parent_entity_id")
 
-			Convey("And the aggregate-FILTER form it replaced read the whole definition", func() {
+			Convey("Then the aggregate-FILTER form it replaced read the whole definition", func() {
 				old := explain(`SELECT
 				   count(*) FILTER (WHERE parent_entity_id = $2) AS as_parent,
 				   count(*) FILTER (WHERE child_entity_id = $2)  AS as_child
@@ -193,14 +193,14 @@ func TestQueryPlansIntegration(t *testing.T) {
 			})
 		})
 
-		Convey("Outbox expansion reaches the active-subscription index", func() {
+		Convey("Then outbox expansion reaches the active-subscription index", func() {
 			plan := explain(`SELECT id, tenant_id, event_types
 			   FROM flexitype_webhook_subscription
 			  WHERE active AND tenant_id = ANY($1)`, pq.Array([]string{"default"}))
 			So(plan, ShouldContainSubstring, "idx_flexitype_webhook_subscription_active")
 		})
 
-		Convey("The delivery cascade and the retention pruner reach the envelope index", func() {
+		Convey("Then the delivery cascade and the retention pruner reach the envelope index", func() {
 			plan := explain(`SELECT 1 FROM flexitype_webhook_delivery WHERE envelope_id = $1`,
 				f.envelopeID)
 			So(plan, ShouldContainSubstring, "idx_flexitype_webhook_delivery_envelope")
@@ -312,8 +312,9 @@ func seedPlanFixture(t *testing.T, pool *sqlx.DB) planFixture {
 	pool.MustExec(`ANALYZE flexitype_attribute_value, flexitype_entity_summary,
 		flexitype_relationship, flexitype_webhook_subscription, flexitype_webhook_delivery`)
 
-	if err := pool.Get(&f.trigram,
-		`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')`); err != nil {
+	err := pool.Get(&f.trigram,
+		`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')`)
+	if err != nil {
 		t.Fatalf("probe pg_trgm: %v", err)
 	}
 	return f

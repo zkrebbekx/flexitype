@@ -4,8 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,12 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errRelationshipDefinitionRepositoryGetForUpdateRequires  = errors.New("relationship definition repository: GetForUpdate requires a transaction")
+	errRelationshipRepositoryGetForUpdateRequiresTransaction = errors.New("relationship repository: GetForUpdate requires a transaction")
 )
 
 // --- relationship definitions -------------------------------------------------
@@ -93,17 +100,20 @@ type relDefListFilter struct {
 	Cursor          string   `json:"cursor,omitempty"`
 }
 
-func (f relDefListFilter) key() string {
-	sort.Strings(f.TypeIDs)
-	b, _ := json.Marshal(f)
-	return string(b)
+func (f relDefListFilter) key() (string, error) {
+	slices.Sort(f.TypeIDs)
+	b, err := json.Marshal(f)
+	if err != nil {
+		return "", fmt.Errorf("encode list filter: %w", err)
+	}
+	return string(b), nil
 }
 
-func (f relDefListFilter) where() ([]string, []any) {
-	where := []string{"tenant_id = ?"}
+func (f relDefListFilter) where() (clauses []string, clauseArgs []any) {
+	where := []string{tenantFilter}
 	args := []any{f.Tenant}
 	if !f.IncludeArchived {
-		where = append(where, "archived_at IS NULL")
+		where = append(where, notArchived)
 	}
 	if len(f.TypeIDs) > 0 {
 		where = append(where, "(parent_type_id = ANY(?) OR child_type_id = ANY(?))")
@@ -112,16 +122,16 @@ func (f relDefListFilter) where() ([]string, []any) {
 	return where, args
 }
 
-func (f relDefListFilter) arm(key string) (string, []any, error) {
+func (f relDefListFilter) arm(key string) (query string, queryArgs []any, err error) {
 	where, filterArgs := f.where()
 	args := append([]any{key}, filterArgs...)
-	where, args, err := keysetWhere(where, args, idKeyset, f.Cursor)
+	where, args, err = keysetWhere(where, args, idKeyset(), f.Cursor)
 	if err != nil {
 		return "", nil, err
 	}
 	args = append(args, f.Limit+1)
 
-	query := `(SELECT ?::text AS loader_key, ` + relDefColumns + `
+	query = `(SELECT ?::text AS loader_key, ` + relDefColumns + `
 	 FROM flexitype_relationship_definition
 	 WHERE ` + strings.Join(where, " AND ") + `
 	 ORDER BY id
@@ -129,7 +139,7 @@ func (f relDefListFilter) arm(key string) (string, []any, error) {
 	return query, args, nil
 }
 
-func (f relDefListFilter) countQuery() (string, []any) {
+func (f relDefListFilter) countQuery() (query string, queryArgs []any) {
 	where, args := f.where()
 	return `SELECT count(*) FROM flexitype_relationship_definition WHERE ` + strings.Join(where, " AND "), args
 }
@@ -155,55 +165,9 @@ func (r *relationshipDefinitionRepository) WithTx(tx db.Tx) domainrelationship.D
 	return &relationshipDefinitionRepository{q: txExecer(tx), inTx: true}
 }
 
-func (r *relationshipDefinitionRepository) batchByID(ctx context.Context, ids []string) (map[string]domainrelationship.DefinitionSnapshot, error) {
-	var rows []relDefRow
-	query := bind(`SELECT ` + relDefColumns + ` FROM flexitype_relationship_definition WHERE id = ANY(?)`)
-	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
-		return nil, fmt.Errorf("batch relationship definitions by id: %w", err)
-	}
-	out := make(map[string]domainrelationship.DefinitionSnapshot, len(rows))
-	for _, row := range rows {
-		out[row.ID.String()] = row.snapshot()
-	}
-	return out, nil
-}
-
-func (r *relationshipDefinitionRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainrelationship.DefinitionSnapshot], error) {
-	arms := make([]string, 0, len(keys))
-	var args []any
-	for _, key := range keys {
-		var f relDefListFilter
-		if err := json.Unmarshal([]byte(key), &f); err != nil {
-			return nil, fmt.Errorf("decode list key: %w", err)
-		}
-		arm, armArgs, err := f.arm(key)
-		if err != nil {
-			return nil, err
-		}
-		arms = append(arms, arm)
-		args = append(args, armArgs...)
-	}
-
-	var rows []struct {
-		LoaderKey string `db:"loader_key"`
-		relDefRow
-	}
-	if err := r.q.SelectContext(ctx, &rows, bind(strings.Join(arms, "\nUNION ALL\n")), args...); err != nil {
-		return nil, fmt.Errorf("batch list relationship definitions: %w", err)
-	}
-
-	out := make(map[string]pagedResult[domainrelationship.DefinitionSnapshot], len(keys))
-	for _, row := range rows {
-		pr := out[row.LoaderKey]
-		pr.Items = append(pr.Items, row.snapshot())
-		out[row.LoaderKey] = pr
-	}
-	return out, nil
-}
-
 func (r *relationshipDefinitionRepository) Get(ctx context.Context, id valueobjects.RelationshipDefinitionID) (*domainrelationship.Definition, error) {
 	if r.inTx {
-		return r.getDirect(ctx, id, false)
+		return r.getDirect(ctx, id, noLock)
 	}
 	snap, err := load(ctx, r.byID, id.String())
 	if err != nil {
@@ -217,24 +181,9 @@ func (r *relationshipDefinitionRepository) Get(ctx context.Context, id valueobje
 
 func (r *relationshipDefinitionRepository) GetForUpdate(ctx context.Context, id valueobjects.RelationshipDefinitionID) (*domainrelationship.Definition, error) {
 	if !r.inTx {
-		return nil, fmt.Errorf("relationship definition repository: GetForUpdate requires a transaction")
+		return nil, errRelationshipDefinitionRepositoryGetForUpdateRequires
 	}
-	return r.getDirect(ctx, id, true)
-}
-
-func (r *relationshipDefinitionRepository) getDirect(ctx context.Context, id valueobjects.RelationshipDefinitionID, forUpdate bool) (*domainrelationship.Definition, error) {
-	query := `SELECT ` + relDefColumns + ` FROM flexitype_relationship_definition WHERE id = ?`
-	if forUpdate {
-		query += " FOR UPDATE"
-	}
-	var row relDefRow
-	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
-		if isNoRows(err) {
-			return nil, domainerrors.NewNotFound(domainrelationship.DefinitionAggregateType, id.String())
-		}
-		return nil, fmt.Errorf("get relationship definition: %w", err)
-	}
-	return domainrelationship.RehydrateDefinition(row.snapshot()), nil
+	return r.getDirect(ctx, id, lockForUpdate)
 }
 
 func (r *relationshipDefinitionRepository) GetByInternalName(ctx context.Context, tenant valueobjects.TenantID, internalName string) (*domainrelationship.Definition, error) {
@@ -260,32 +209,17 @@ func (r *relationshipDefinitionRepository) List(ctx context.Context, filter doma
 	for _, id := range filter.TypeDefinitionIDs {
 		f.TypeIDs = append(f.TypeIDs, id.String())
 	}
-	key := f.key()
-
-	var result pagedResult[domainrelationship.DefinitionSnapshot]
-	var err error
-	if r.inTx {
-		fetched, ferr := r.batchList(ctx, []string{key})
-		if ferr != nil {
-			return nil, 0, ferr
-		}
-		result = fetched[key]
-	} else {
-		result, err = load(ctx, r.byList, key)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-
-	out := make([]*domainrelationship.Definition, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domainrelationship.RehydrateDefinition(snap))
-	}
-	total, err := countIf(ctx, r.q, page.WantTotal, f.countQuery)
+	key, err := f.key()
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, total, nil
+
+	result, err := pageFor(ctx, r.inTx, r.batchList, r.byList, key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return rehydratedPage(ctx, r.q, page, result, domainrelationship.RehydrateDefinition, f.countQuery)
 }
 
 func (r *relationshipDefinitionRepository) Save(ctx context.Context, d *domainrelationship.Definition) error {
@@ -334,6 +268,58 @@ func (r *relationshipDefinitionRepository) Save(ctx context.Context, d *domainre
 }
 
 // --- relationship instances ---------------------------------------------------
+
+func (r *relationshipDefinitionRepository) batchByID(ctx context.Context, ids []string) (map[string]domainrelationship.DefinitionSnapshot, error) {
+	var rows []relDefRow
+	query := bind(`SELECT ` + relDefColumns + ` FROM flexitype_relationship_definition WHERE id = ANY(?)`)
+	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
+		return nil, fmt.Errorf("batch relationship definitions by id: %w", err)
+	}
+	out := make(map[string]domainrelationship.DefinitionSnapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		out[row.ID.String()] = row.snapshot()
+	}
+	return out, nil
+}
+
+func (r *relationshipDefinitionRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainrelationship.DefinitionSnapshot], error) {
+	query, args, err := unionOfArms[relDefListFilter](keys)
+	if err != nil {
+		return nil, err
+	}
+	var rows []relDefRowKeyed
+	if err := r.q.SelectContext(ctx, &rows, bind(query), args...); err != nil {
+		return nil, fmt.Errorf("batch list relationship definitions: %w", err)
+	}
+	return groupByLoaderKey[relDefRowKeyed, domainrelationship.DefinitionSnapshot](rows, len(keys))
+}
+
+// relDefRowKeyed is one row of a batched list, tagged with the loader key it answers.
+type relDefRowKeyed struct {
+	relDefRow
+
+	LoaderKey string `db:"loader_key"`
+}
+
+func (r *relDefRowKeyed) loaderKey() string { return r.LoaderKey }
+
+func (r *relDefRowKeyed) loaded() (domainrelationship.DefinitionSnapshot, error) {
+	return r.snapshot(), nil
+}
+
+func (r *relationshipDefinitionRepository) getDirect(ctx context.Context, id valueobjects.RelationshipDefinitionID, lock rowLock) (*domainrelationship.Definition, error) {
+	query := `SELECT ` + relDefColumns + ` FROM flexitype_relationship_definition WHERE id = ?`
+	query += string(lock)
+	var row relDefRow
+	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
+		if isNoRows(err) {
+			return nil, domainerrors.NewNotFound(domainrelationship.DefinitionAggregateType, id.String())
+		}
+		return nil, fmt.Errorf("get relationship definition: %w", err)
+	}
+	return domainrelationship.RehydrateDefinition(row.snapshot()), nil
+}
 
 const relColumns = `id, tenant_id, relationship_definition_id, parent_entity_id, child_entity_id,
 	parent_type_version, child_type_version, created_at, updated_at, archived_at`
@@ -386,16 +372,19 @@ type relListFilter struct {
 	Cursor          string `json:"cursor,omitempty"`
 }
 
-func (f relListFilter) key() string {
-	b, _ := json.Marshal(f)
-	return string(b)
+func (f relListFilter) key() (string, error) {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return "", fmt.Errorf("encode list filter: %w", err)
+	}
+	return string(b), nil
 }
 
-func (f relListFilter) where() ([]string, []any) {
-	where := []string{"tenant_id = ?"}
+func (f relListFilter) where() (clauses []string, clauseArgs []any) {
+	where := []string{tenantFilter}
 	args := []any{f.Tenant}
 	if !f.IncludeArchived {
-		where = append(where, "archived_at IS NULL")
+		where = append(where, notArchived)
 	}
 	if f.DefinitionID != "" {
 		where = append(where, "relationship_definition_id = ?")
@@ -412,16 +401,16 @@ func (f relListFilter) where() ([]string, []any) {
 	return where, args
 }
 
-func (f relListFilter) arm(key string) (string, []any, error) {
+func (f relListFilter) arm(key string) (query string, queryArgs []any, err error) {
 	where, filterArgs := f.where()
 	args := append([]any{key}, filterArgs...)
-	where, args, err := keysetWhere(where, args, idKeyset, f.Cursor)
+	where, args, err = keysetWhere(where, args, idKeyset(), f.Cursor)
 	if err != nil {
 		return "", nil, err
 	}
 	args = append(args, f.Limit+1)
 
-	query := `(SELECT ?::text AS loader_key, ` + relColumns + `
+	query = `(SELECT ?::text AS loader_key, ` + relColumns + `
 	 FROM flexitype_relationship
 	 WHERE ` + strings.Join(where, " AND ") + `
 	 ORDER BY id
@@ -429,7 +418,7 @@ func (f relListFilter) arm(key string) (string, []any, error) {
 	return query, args, nil
 }
 
-func (f relListFilter) countQuery() (string, []any) {
+func (f relListFilter) countQuery() (query string, queryArgs []any) {
 	where, args := f.where()
 	return `SELECT count(*) FROM flexitype_relationship WHERE ` + strings.Join(where, " AND "), args
 }
@@ -465,94 +454,6 @@ func NewRelationshipRepository(q db.QueryExecer) domainrelationship.Repository {
 
 func (r *relationshipRepository) WithTx(tx db.Tx) domainrelationship.Repository {
 	return &relationshipRepository{q: txExecer(tx), inTx: true}
-}
-
-func (r *relationshipRepository) batchByID(ctx context.Context, ids []string) (map[string]domainrelationship.Snapshot, error) {
-	var rows []relRow
-	query := bind(`SELECT ` + relColumns + ` FROM flexitype_relationship WHERE id = ANY(?)`)
-	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
-		return nil, fmt.Errorf("batch relationships by id: %w", err)
-	}
-	out := make(map[string]domainrelationship.Snapshot, len(rows))
-	for _, row := range rows {
-		out[row.ID.String()] = row.snapshot()
-	}
-	return out, nil
-}
-
-// batchByEntity collapses per-entity link loads into one query covering
-// both sides.
-func (r *relationshipRepository) batchByEntity(ctx context.Context, keys []relEntityKey) (map[relEntityKey][]domainrelationship.Snapshot, error) {
-	tuples := make([]string, 0, len(keys))
-	args := make([]any, 0, len(keys)*2)
-	for _, k := range keys {
-		tuples = append(tuples, "(?, ?)")
-		args = append(args, k.Tenant, k.EntityID)
-	}
-	tupleList := strings.Join(tuples, ", ")
-	query := bind(`SELECT ` + relColumns + ` FROM flexitype_relationship
-	 WHERE archived_at IS NULL
-	   AND ((tenant_id, parent_entity_id) IN (` + tupleList + `)
-	     OR (tenant_id, child_entity_id) IN (` + tupleList + `))
-	 ORDER BY id`)
-	args = append(args, args...) // the tuple list appears twice
-
-	var rows []relRow
-	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
-		return nil, fmt.Errorf("batch relationships by entity: %w", err)
-	}
-
-	out := make(map[relEntityKey][]domainrelationship.Snapshot, len(keys))
-	wanted := make(map[relEntityKey]struct{}, len(keys))
-	for _, k := range keys {
-		wanted[k] = struct{}{}
-	}
-	for _, row := range rows {
-		snap := row.snapshot()
-		parentKey := relEntityKey{Tenant: row.TenantID, EntityID: row.ParentEntityID}
-		childKey := relEntityKey{Tenant: row.TenantID, EntityID: row.ChildEntityID}
-		if _, ok := wanted[parentKey]; ok {
-			out[parentKey] = append(out[parentKey], snap)
-		}
-		if _, ok := wanted[childKey]; ok && childKey != parentKey {
-			out[childKey] = append(out[childKey], snap)
-		}
-	}
-	return out, nil
-}
-
-// batchList runs every unique filter key as one UNION ALL statement.
-func (r *relationshipRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainrelationship.Snapshot], error) {
-	arms := make([]string, 0, len(keys))
-	var args []any
-	for _, key := range keys {
-		var f relListFilter
-		if err := json.Unmarshal([]byte(key), &f); err != nil {
-			return nil, fmt.Errorf("decode list key: %w", err)
-		}
-		arm, armArgs, err := f.arm(key)
-		if err != nil {
-			return nil, err
-		}
-		arms = append(arms, arm)
-		args = append(args, armArgs...)
-	}
-
-	var rows []struct {
-		LoaderKey string `db:"loader_key"`
-		relRow
-	}
-	if err := r.q.SelectContext(ctx, &rows, bind(strings.Join(arms, "\nUNION ALL\n")), args...); err != nil {
-		return nil, fmt.Errorf("batch list relationships: %w", err)
-	}
-
-	out := make(map[string]pagedResult[domainrelationship.Snapshot], len(keys))
-	for _, row := range rows {
-		pr := out[row.LoaderKey]
-		pr.Items = append(pr.Items, row.snapshot())
-		out[row.LoaderKey] = pr
-	}
-	return out, nil
 }
 
 // --- windowed relationship child pages (GraphQL nested connections) ----------
@@ -603,21 +504,19 @@ func relWindowGroups(keys []relWindowKey) map[relWindowGroup][]string {
 // self-related entity is not counted twice. withKeyset appends the per-arm
 // keyset predicate (opposite id > cursor) so the window numbers rows starting
 // after the cursor; the count arm omits it to total the full fan-out.
-func relWindowArms(g relWindowGroup, selves []string, withKeyset bool) (string, []any, error) {
+func relWindowArms(g relWindowGroup, selves []string, cursor string) (query string, queryArgs []any, err error) {
 	arm := func(selfCol, otherCol string, excludeLoops bool) (string, []any, error) {
-		where := []string{"tenant_id = ?", "relationship_definition_id = ?", "archived_at IS NULL", selfCol + " = ANY(?)"}
+		where := []string{tenantFilter, "relationship_definition_id = ?", notArchived, selfCol + " = ANY(?)"}
 		args := []any{g.Tenant, g.DefID, pq.Array(selves)}
 		if excludeLoops {
 			where = append(where, "parent_entity_id <> child_entity_id")
 		}
-		if withKeyset {
-			// The opposite endpoint is the cursor column, matching the ORDER BY
-			// the window (and the top-level connections) page on.
-			var err error
-			where, args, err = keysetWhere(where, args, []db.KeysetColumn{{Expr: otherCol}}, g.Cursor)
-			if err != nil {
-				return "", nil, err
-			}
+		// The opposite endpoint is the cursor column, matching the ORDER BY
+		// the window (and the top-level connections) page on. An empty
+		// cursor adds no predicate.
+		where, args, err := keysetWhere(where, args, []db.KeysetColumn{{Expr: otherCol}}, cursor)
+		if err != nil {
+			return "", nil, err
 		}
 		// The counterpart must still EXIST.
 		//
@@ -656,118 +555,6 @@ func relWindowArms(g relWindowGroup, selves []string, withKeyset bool) (string, 
 	default: // ParentSide
 		return arm("parent_entity_id", "child_entity_id", false)
 	}
-}
-
-// batchWindowLinks resolves every window key by running one windowed query per
-// (def, side, limit, cursor, wantTotal) group. Each group over-fetches one row
-// per self (row_number() OVER (PARTITION BY self ...) filtered to limit+1) so
-// the caller can report hasNextPage without loading a parent's whole fan-out.
-func (r *relationshipRepository) batchWindowLinks(ctx context.Context, keys []relWindowKey) (map[relWindowKey]domainrelationship.LinkPage, error) {
-	out := make(map[relWindowKey]domainrelationship.LinkPage, len(keys))
-	for g, selves := range relWindowGroups(keys) {
-		pages, err := r.windowGroup(ctx, g, selves)
-		if err != nil {
-			return nil, err
-		}
-		for _, self := range selves {
-			out[relWindowKey{Tenant: g.Tenant, DefID: g.DefID, Side: g.Side, Self: self, Limit: g.Limit, Cursor: g.Cursor, WantTotal: g.WantTotal}] = pages[self]
-		}
-	}
-	return out, nil
-}
-
-// windowGroup runs one group's windowed page (and, when requested, a grouped
-// count for totals) and returns each self's page.
-func (r *relationshipRepository) windowGroup(ctx context.Context, g relWindowGroup, selves []string) (map[string]domainrelationship.LinkPage, error) {
-	arms, args, err := relWindowArms(g, selves, true)
-	if err != nil {
-		return nil, err
-	}
-	// The keyset predicate is applied INSIDE the window subquery (in the arms)
-	// so row_number restarts at 1 at the first row after the cursor; taking
-	// rn <= limit+1 yields one page plus the sentinel that drives hasNextPage.
-	// DISTINCT on (self, other) before the window numbers the rows.
-	//
-	// A window returns COUNTERPART IDS, not links, and one pair can produce
-	// several rows: a symmetric relationship holding both A->B and B->A
-	// yields other=B from each arm, and two links between one pair do the
-	// same on any side. The cursor is the opposite id alone, so those rows
-	// broke paging in both directions at once — B appeared twice inside a
-	// page, and when the pair straddled a page boundary the `other > cursor`
-	// predicate skipped the second B entirely, dropping a counterpart that
-	// was never listed. Collapsing to one row per pair makes the id unique
-	// per self, which is what the single-column cursor already assumed.
-	query := bind(`SELECT self, other FROM (
-	   SELECT self, other,
-	          row_number() OVER (PARTITION BY self ORDER BY other) AS rn
-	   FROM (SELECT DISTINCT self, other FROM (` + arms + `) a) n
-	 ) w
-	 WHERE rn <= ?
-	 ORDER BY self, rn`)
-	args = append(args, g.Limit+1)
-
-	var rows []struct {
-		Self  string `db:"self"`
-		Other string `db:"other"`
-	}
-	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
-		return nil, fmt.Errorf("window relationship links: %w", err)
-	}
-
-	pages := make(map[string]domainrelationship.LinkPage, len(selves))
-	for _, row := range rows {
-		p := pages[row.Self]
-		p.Others = append(p.Others, valueobjects.EntityID(row.Other))
-		pages[row.Self] = p
-	}
-	// Trim the over-fetched sentinel row and flag hasMore per self.
-	for self, p := range pages {
-		if len(p.Others) > g.Limit {
-			p.Others = p.Others[:g.Limit]
-			p.HasMore = true
-			pages[self] = p
-		}
-	}
-
-	if g.WantTotal {
-		if err := r.windowTotals(ctx, g, selves, pages); err != nil {
-			return nil, err
-		}
-	}
-	return pages, nil
-}
-
-// windowTotals fills each self's full fan-out count (ignoring the cursor) with
-// one grouped count query — run only when the caller selected totalCount.
-func (r *relationshipRepository) windowTotals(ctx context.Context, g relWindowGroup, selves []string, pages map[string]domainrelationship.LinkPage) error {
-	arms, args, err := relWindowArms(g, selves, false)
-	if err != nil {
-		return err
-	}
-	// count(DISTINCT other), matching the page: the window lists each
-	// counterpart once, so a total that counted the underlying links reported
-	// more than the pages can ever return.
-	query := bind(`SELECT self, count(DISTINCT other) AS total FROM (` + arms + `) n GROUP BY self`)
-	var rows []struct {
-		Self  string `db:"self"`
-		Total int    `db:"total"`
-	}
-	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
-		return fmt.Errorf("count relationship links: %w", err)
-	}
-	counted := make(map[string]int, len(rows))
-	for _, row := range rows {
-		counted[row.Self] = row.Total
-	}
-	// Every requested self carries a total (0 when it has no matching links),
-	// so a totalCount selection is always answered.
-	for _, self := range selves {
-		p := pages[self]
-		total := counted[self]
-		p.Total = &total
-		pages[self] = p
-	}
-	return nil
 }
 
 // WindowedLinks resolves a keyset page of opposite endpoints for each self
@@ -813,7 +600,7 @@ func (r *relationshipRepository) WindowedLinks(ctx context.Context, w domainrela
 
 func (r *relationshipRepository) Get(ctx context.Context, id valueobjects.RelationshipID) (*domainrelationship.Relationship, error) {
 	if r.inTx {
-		return r.getDirect(ctx, id, false)
+		return r.getDirect(ctx, id, noLock)
 	}
 	snap, err := load(ctx, r.byID, id.String())
 	if err != nil {
@@ -827,24 +614,9 @@ func (r *relationshipRepository) Get(ctx context.Context, id valueobjects.Relati
 
 func (r *relationshipRepository) GetForUpdate(ctx context.Context, id valueobjects.RelationshipID) (*domainrelationship.Relationship, error) {
 	if !r.inTx {
-		return nil, fmt.Errorf("relationship repository: GetForUpdate requires a transaction")
+		return nil, errRelationshipRepositoryGetForUpdateRequiresTransaction
 	}
-	return r.getDirect(ctx, id, true)
-}
-
-func (r *relationshipRepository) getDirect(ctx context.Context, id valueobjects.RelationshipID, forUpdate bool) (*domainrelationship.Relationship, error) {
-	query := `SELECT ` + relColumns + ` FROM flexitype_relationship WHERE id = ?`
-	if forUpdate {
-		query += " FOR UPDATE"
-	}
-	var row relRow
-	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
-		if isNoRows(err) {
-			return nil, domainerrors.NewNotFound(domainrelationship.AggregateType, id.String())
-		}
-		return nil, fmt.Errorf("get relationship: %w", err)
-	}
-	return domainrelationship.Rehydrate(row.snapshot()), nil
+	return r.getDirect(ctx, id, lockForUpdate)
 }
 
 func (r *relationshipRepository) FindLive(ctx context.Context, defID valueobjects.RelationshipDefinitionID, parent, child valueobjects.EntityID) (*domainrelationship.Relationship, error) {
@@ -854,7 +626,7 @@ func (r *relationshipRepository) FindLive(ctx context.Context, defID valueobject
 	var row relRow
 	if err := r.q.GetContext(ctx, &row, query, defID.String(), parent.String(), child.String()); err != nil {
 		if isNoRows(err) {
-			return nil, nil
+			return nil, nil //nolint:nilnil // Repository.FindLive contract: nil means no live link.
 		}
 		return nil, fmt.Errorf("find live relationship: %w", err)
 	}
@@ -865,24 +637,15 @@ func (r *relationshipRepository) FindLive(ctx context.Context, defID valueobject
 func (r *relationshipRepository) ListByEntity(ctx context.Context, key domainrelationship.EntityLinksKey) ([]*domainrelationship.Relationship, error) {
 	loaderKey := relEntityKey{Tenant: key.TenantID.String(), EntityID: key.EntityID.String()}
 
-	var snaps []domainrelationship.Snapshot
-	if r.inTx {
-		fetched, err := r.batchByEntity(ctx, []relEntityKey{loaderKey})
-		if err != nil {
-			return nil, err
-		}
-		snaps = fetched[loaderKey]
-	} else {
-		var err error
-		snaps, err = load(ctx, r.byEntity, loaderKey)
-		if err != nil {
-			return nil, err
-		}
+	snaps, err := pageFor(ctx, r.inTx, r.batchByEntity, r.byEntity, loaderKey)
+	if err != nil {
+		return nil, err
 	}
 
 	out := make([]*domainrelationship.Relationship, 0, len(snaps))
-	for _, snap := range snaps {
-		out = append(out, domainrelationship.Rehydrate(snap))
+	for i := range snaps {
+		snap := &snaps[i]
+		out = append(out, domainrelationship.Rehydrate(*snap))
 	}
 	return out, nil
 }
@@ -893,45 +656,24 @@ func (r *relationshipRepository) List(ctx context.Context, filter domainrelation
 		IncludeArchived: filter.IncludeArchived,
 		Limit:           page.Limit,
 		Cursor:          page.Cursor,
+		DefinitionID:    idString(filter.DefinitionID),
+		ParentEntityID:  idString(filter.ParentEntityID),
+		ChildEntityID:   idString(filter.ChildEntityID),
 	}
-	if !filter.DefinitionID.IsZero() {
-		f.DefinitionID = filter.DefinitionID.String()
-	}
-	if !filter.ParentEntityID.IsZero() {
-		f.ParentEntityID = filter.ParentEntityID.String()
-	}
-	if !filter.ChildEntityID.IsZero() {
-		f.ChildEntityID = filter.ChildEntityID.String()
-	}
-	key := f.key()
-
-	var result pagedResult[domainrelationship.Snapshot]
-	var err error
-	if r.inTx {
-		fetched, ferr := r.batchList(ctx, []string{key})
-		if ferr != nil {
-			return nil, 0, ferr
-		}
-		result = fetched[key]
-	} else {
-		result, err = load(ctx, r.byList, key)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-
-	out := make([]*domainrelationship.Relationship, 0, len(result.Items))
-	for _, snap := range result.Items {
-		out = append(out, domainrelationship.Rehydrate(snap))
-	}
-	total, err := countIf(ctx, r.q, page.WantTotal, f.countQuery)
+	key, err := f.key()
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, total, nil
+
+	result, err := pageFor(ctx, r.inTx, r.batchList, r.byList, key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return rehydratedPage(ctx, r.q, page, result, domainrelationship.Rehydrate, f.countQuery)
 }
 
-func (r *relationshipRepository) CountLiveLinks(ctx context.Context, defID valueobjects.RelationshipDefinitionID, entity valueobjects.EntityID) (int, int, error) {
+func (r *relationshipRepository) CountLiveLinks(ctx context.Context, defID valueobjects.RelationshipDefinitionID, entity valueobjects.EntityID) (asParent, asChild int, err error) {
 	var row struct {
 		AsParent int `db:"as_parent"`
 		AsChild  int `db:"as_child"`
@@ -947,7 +689,7 @@ func (r *relationshipRepository) CountLiveLinks(ctx context.Context, defID value
 	// link create and RelationshipRequirements runs it once per definition, so
 	// the cost tracked the tenant's total link volume rather than the entity's
 	// own fan-out.
-	err := r.q.GetContext(ctx, &row, bind(
+	err = r.q.GetContext(ctx, &row, bind(
 		`SELECT
 		   (SELECT count(*) FROM flexitype_relationship
 		     WHERE relationship_definition_id = ? AND parent_entity_id = ? AND archived_at IS NULL) AS as_parent,
@@ -1018,4 +760,209 @@ func (r *relationshipRepository) PurgeTenant(ctx context.Context, tenant valueob
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+func (r *relationshipRepository) batchByID(ctx context.Context, ids []string) (map[string]domainrelationship.Snapshot, error) {
+	var rows []relRow
+	query := bind(`SELECT ` + relColumns + ` FROM flexitype_relationship WHERE id = ANY(?)`)
+	if err := r.q.SelectContext(ctx, &rows, query, pq.Array(ids)); err != nil {
+		return nil, fmt.Errorf("batch relationships by id: %w", err)
+	}
+	out := make(map[string]domainrelationship.Snapshot, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		out[row.ID.String()] = row.snapshot()
+	}
+	return out, nil
+}
+
+// batchByEntity collapses per-entity link loads into one query covering
+// both sides.
+func (r *relationshipRepository) batchByEntity(ctx context.Context, keys []relEntityKey) (map[relEntityKey][]domainrelationship.Snapshot, error) {
+	tuples := make([]string, 0, len(keys))
+	args := make([]any, 0, len(keys)*2)
+	for _, k := range keys {
+		tuples = append(tuples, "(?, ?)")
+		args = append(args, k.Tenant, k.EntityID)
+	}
+	tupleList := strings.Join(tuples, ", ")
+	query := bind(`SELECT ` + relColumns + ` FROM flexitype_relationship
+	 WHERE archived_at IS NULL
+	   AND ((tenant_id, parent_entity_id) IN (` + tupleList + `)
+	     OR (tenant_id, child_entity_id) IN (` + tupleList + `))
+	 ORDER BY id`)
+	args = append(args, args...) // the tuple list appears twice
+
+	var rows []relRow
+	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, fmt.Errorf("batch relationships by entity: %w", err)
+	}
+
+	out := make(map[relEntityKey][]domainrelationship.Snapshot, len(keys))
+	wanted := make(map[relEntityKey]struct{}, len(keys))
+	for _, k := range keys {
+		wanted[k] = struct{}{}
+	}
+	for i := range rows {
+		row := &rows[i]
+		snap := row.snapshot()
+		parentKey := relEntityKey{Tenant: row.TenantID, EntityID: row.ParentEntityID}
+		childKey := relEntityKey{Tenant: row.TenantID, EntityID: row.ChildEntityID}
+		if _, ok := wanted[parentKey]; ok {
+			out[parentKey] = append(out[parentKey], snap)
+		}
+		if _, ok := wanted[childKey]; ok && childKey != parentKey {
+			out[childKey] = append(out[childKey], snap)
+		}
+	}
+	return out, nil
+}
+
+// batchList runs every unique filter key as one UNION ALL statement.
+func (r *relationshipRepository) batchList(ctx context.Context, keys []string) (map[string]pagedResult[domainrelationship.Snapshot], error) {
+	query, args, err := unionOfArms[relListFilter](keys)
+	if err != nil {
+		return nil, err
+	}
+	var rows []relRowKeyed
+	if err := r.q.SelectContext(ctx, &rows, bind(query), args...); err != nil {
+		return nil, fmt.Errorf("batch list relationships: %w", err)
+	}
+	return groupByLoaderKey[relRowKeyed, domainrelationship.Snapshot](rows, len(keys))
+}
+
+// relRowKeyed is one row of a batched list, tagged with the loader key it answers.
+type relRowKeyed struct {
+	relRow
+
+	LoaderKey string `db:"loader_key"`
+}
+
+func (r *relRowKeyed) loaderKey() string { return r.LoaderKey }
+
+func (r *relRowKeyed) loaded() (domainrelationship.Snapshot, error) { return r.snapshot(), nil }
+
+// batchWindowLinks resolves every window key by running one windowed query per
+// (def, side, limit, cursor, wantTotal) group. Each group over-fetches one row
+// per self (row_number() OVER (PARTITION BY self ...) filtered to limit+1) so
+// the caller can report hasNextPage without loading a parent's whole fan-out.
+func (r *relationshipRepository) batchWindowLinks(ctx context.Context, keys []relWindowKey) (map[relWindowKey]domainrelationship.LinkPage, error) {
+	out := make(map[relWindowKey]domainrelationship.LinkPage, len(keys))
+	for g, selves := range relWindowGroups(keys) {
+		pages, err := r.windowGroup(ctx, g, selves)
+		if err != nil {
+			return nil, err
+		}
+		for _, self := range selves {
+			out[relWindowKey{Tenant: g.Tenant, DefID: g.DefID, Side: g.Side, Self: self, Limit: g.Limit, Cursor: g.Cursor, WantTotal: g.WantTotal}] = pages[self]
+		}
+	}
+	return out, nil
+}
+
+// windowGroup runs one group's windowed page (and, when requested, a grouped
+// count for totals) and returns each self's page.
+func (r *relationshipRepository) windowGroup(ctx context.Context, g relWindowGroup, selves []string) (map[string]domainrelationship.LinkPage, error) {
+	arms, args, err := relWindowArms(g, selves, g.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	// The keyset predicate is applied INSIDE the window subquery (in the arms)
+	// so row_number restarts at 1 at the first row after the cursor; taking
+	// rn <= limit+1 yields one page plus the sentinel that drives hasNextPage.
+	// DISTINCT on (self, other) before the window numbers the rows.
+	//
+	// A window returns COUNTERPART IDS, not links, and one pair can produce
+	// several rows: a symmetric relationship holding both A->B and B->A
+	// yields other=B from each arm, and two links between one pair do the
+	// same on any side. The cursor is the opposite id alone, so those rows
+	// broke paging in both directions at once — B appeared twice inside a
+	// page, and when the pair straddled a page boundary the `other > cursor`
+	// predicate skipped the second B entirely, dropping a counterpart that
+	// was never listed. Collapsing to one row per pair makes the id unique
+	// per self, which is what the single-column cursor already assumed.
+	query := bind(`SELECT self, other FROM (
+	   SELECT self, other,
+	          row_number() OVER (PARTITION BY self ORDER BY other) AS rn
+	   FROM (SELECT DISTINCT self, other FROM (` + arms + `) a) n
+	 ) w
+	 WHERE rn <= ?
+	 ORDER BY self, rn`)
+	args = append(args, g.Limit+1)
+
+	var rows []struct {
+		Self  string `db:"self"`
+		Other string `db:"other"`
+	}
+	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, fmt.Errorf("window relationship links: %w", err)
+	}
+
+	pages := make(map[string]domainrelationship.LinkPage, len(selves))
+	for _, row := range rows {
+		p := pages[row.Self]
+		p.Others = append(p.Others, valueobjects.EntityID(row.Other))
+		pages[row.Self] = p
+	}
+	// Trim the over-fetched sentinel row and flag hasMore per self.
+	for self, p := range pages {
+		if len(p.Others) > g.Limit {
+			p.Others = p.Others[:g.Limit]
+			p.HasMore = true
+			pages[self] = p
+		}
+	}
+
+	if g.WantTotal {
+		if err := r.windowTotals(ctx, g, selves, pages); err != nil {
+			return nil, err
+		}
+	}
+	return pages, nil
+}
+
+// windowTotals fills each self's full fan-out count (ignoring the cursor) with
+// one grouped count query — run only when the caller selected totalCount.
+func (r *relationshipRepository) windowTotals(ctx context.Context, g relWindowGroup, selves []string, pages map[string]domainrelationship.LinkPage) error {
+	arms, args, err := relWindowArms(g, selves, "")
+	if err != nil {
+		return err
+	}
+	// count(DISTINCT other), matching the page: the window lists each
+	// counterpart once, so a total that counted the underlying links reported
+	// more than the pages can ever return.
+	query := bind(`SELECT self, count(DISTINCT other) AS total FROM (` + arms + `) n GROUP BY self`)
+	var rows []struct {
+		Self  string `db:"self"`
+		Total int    `db:"total"`
+	}
+	if err := r.q.SelectContext(ctx, &rows, query, args...); err != nil {
+		return fmt.Errorf("count relationship links: %w", err)
+	}
+	counted := make(map[string]int, len(rows))
+	for _, row := range rows {
+		counted[row.Self] = row.Total
+	}
+	// Every requested self carries a total (0 when it has no matching links),
+	// so a totalCount selection is always answered.
+	for _, self := range selves {
+		p := pages[self]
+		total := counted[self]
+		p.Total = &total
+		pages[self] = p
+	}
+	return nil
+}
+
+func (r *relationshipRepository) getDirect(ctx context.Context, id valueobjects.RelationshipID, lock rowLock) (*domainrelationship.Relationship, error) {
+	query := `SELECT ` + relColumns + ` FROM flexitype_relationship WHERE id = ?`
+	query += string(lock)
+	var row relRow
+	if err := r.q.GetContext(ctx, &row, bind(query), id.String()); err != nil {
+		if isNoRows(err) {
+			return nil, domainerrors.NewNotFound(domainrelationship.AggregateType, id.String())
+		}
+		return nil, fmt.Errorf("get relationship: %w", err)
+	}
+	return domainrelationship.Rehydrate(row.snapshot()), nil
 }

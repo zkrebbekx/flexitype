@@ -199,10 +199,7 @@ func (i *Interactor) assertUnreferenced(ctx context.Context, fam Family) error {
 	for _, a := range attrs {
 		names = append(names, a.InternalName())
 	}
-	count := total
-	if count < len(attrs) {
-		count = len(attrs)
-	}
+	count := max(total, len(attrs))
 	return domainerrors.NewConflict(
 		"the unit family is still pinned by quantity attributes; deleting it would strand their stored "+
 			"values, which stay readable but can never be written again. Repoint or remove those "+

@@ -12,6 +12,17 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
+// productType is the root product type; keyItems is the JSON key of a list response.
+const (
+	productType = "product"
+	keyItems    = "items"
+)
+
+// Errors that this file's tests inject.
+var (
+	errAttributeInternalNameAndData = errors.New("attribute internal_name and data_type are required")
+)
+
 // API is the merchant-facing surface the React console will call.
 //
 // It is deliberately thin. Every endpoint below proxies to that merchant's
@@ -86,17 +97,16 @@ func (a *API) authed(next http.HandlerFunc) http.Handler {
 }
 
 // merchantClient resolves the merchant in the path to its flexitype client.
-func (a *API) merchantClient(r *http.Request) (Merchant, *client.Client, error) {
+func (a *API) merchantClient(r *http.Request) (*client.Client, error) {
 	id := r.PathValue("id")
 	merchant, ok, err := a.store.Get(r.Context(), id)
 	if err != nil {
-		return Merchant{}, nil, err
+		return nil, err
 	}
 	if !ok {
-		return Merchant{}, nil, errNotFound
+		return nil, errNotFound
 	}
-	c, err := a.clients.get(merchant)
-	return merchant, c, err
+	return a.clients.get(merchant)
 }
 
 var errNotFound = errors.New("no such merchant")
@@ -124,7 +134,7 @@ func (a *API) listMerchants(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "list merchants", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": merchants})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: merchants})
 }
 
 func (a *API) onboardMerchant(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +154,7 @@ func (a *API) onboardMerchant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) listTypes(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "list types", err)
 		return
@@ -154,7 +164,7 @@ func (a *API) listTypes(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "list types", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": page.Items})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: page.Items})
 }
 
 // createSubtypeInput asks for one subtype and, optionally, the attributes that
@@ -186,13 +196,14 @@ type createAttributeBody struct {
 // still finds name, price and status on it while the merchant keeps whatever
 // else it needs.
 func (a *API) createSubtype(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "create subtype", err)
 		return
 	}
 	var in createSubtypeInput
-	if err := decode(w, r, &in); err != nil {
+	err = decode(w, r, &in)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad request body")
 		return
 	}
@@ -202,7 +213,7 @@ func (a *API) createSubtype(w http.ResponseWriter, r *http.Request) {
 	}
 	parentName := in.Extends
 	if parentName == "" {
-		parentName = "product"
+		parentName = productType
 	}
 	parent, err := typeByName(r.Context(), c, parentName)
 	if err != nil {
@@ -239,7 +250,7 @@ func (a *API) createSubtype(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) listAttributes(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "list attributes", err)
 		return
@@ -252,11 +263,11 @@ func (a *API) listAttributes(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "list attributes", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": attrs})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: attrs})
 }
 
 func (a *API) createAttribute(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "create attribute", err)
 		return
@@ -277,14 +288,14 @@ func (a *API) createAttribute(w http.ResponseWriter, r *http.Request) {
 // query returns every product of every subtype, because `name` is required on
 // the root type.
 func (a *API) listProducts(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "list products", err)
 		return
 	}
 	typeName := r.URL.Query().Get("type")
 	if typeName == "" {
-		typeName = "product"
+		typeName = productType
 	}
 	query := r.URL.Query().Get("q")
 	if query == "" {
@@ -297,13 +308,13 @@ func (a *API) listProducts(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "list products", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": page.Items, "page_info": page.PageInfo})
+	writeJSON(w, http.StatusOK, map[string]any{keyItems: page.Items, "page_info": page.PageInfo})
 }
 
 // getProduct returns one product's values keyed by attribute internal name,
 // which is the shape a form binds to.
 func (a *API) getProduct(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "read product", err)
 		return
@@ -324,7 +335,8 @@ func (a *API) getProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{}
-	for _, v := range values {
+	for i := range values {
+		v := &values[i]
 		key := names[v.AttributeDefinitionID]
 		if key == "" {
 			continue
@@ -354,18 +366,19 @@ type putProductInput struct {
 // does. That matters for the storefront, which would otherwise project a
 // half-written product.
 func (a *API) putProduct(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "write product", err)
 		return
 	}
 	var in putProductInput
-	if err := decode(w, r, &in); err != nil {
+	err = decode(w, r, &in)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad request body")
 		return
 	}
 	if in.Type == "" {
-		in.Type = "product"
+		in.Type = productType
 	}
 	typeDef, err := typeByName(r.Context(), c, in.Type)
 	if err != nil {
@@ -408,7 +421,7 @@ func (a *API) putProduct(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) deleteProduct(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "delete product", err)
 		return
@@ -428,7 +441,7 @@ func (a *API) deleteProduct(w http.ResponseWriter, r *http.Request) {
 // uploadImage streams a multipart upload straight through to flexitype, which
 // stores the bytes and writes the media value.
 func (a *API) uploadImage(w http.ResponseWriter, r *http.Request) {
-	_, c, err := a.merchantClient(r)
+	c, err := a.merchantClient(r)
 	if err != nil {
 		a.fail(w, "upload image", err)
 		return
@@ -479,7 +492,7 @@ func typeParam(r *http.Request) string {
 	if t := r.URL.Query().Get("type"); t != "" {
 		return t
 	}
-	return "product"
+	return productType
 }
 
 // typeByName resolves a type definition from its internal name. It returns a
@@ -506,7 +519,8 @@ func attributeNames(ctx context.Context, c *client.Client, typeID string) (map[s
 		return nil, err
 	}
 	out := make(map[string]string, len(attrs))
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		out[a.Attribute.ID] = a.Attribute.InternalName
 	}
 	return out, nil
@@ -519,7 +533,8 @@ func attributeIDs(ctx context.Context, c *client.Client, typeID string) (map[str
 		return nil, err
 	}
 	out := make(map[string]string, len(attrs))
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		out[a.Attribute.InternalName] = a.Attribute.ID
 	}
 	return out, nil
@@ -529,7 +544,7 @@ func attributeIDs(ctx context.Context, c *client.Client, typeID string) (map[str
 // the same name as success.
 func createAttribute(ctx context.Context, c *client.Client, typeID string, in createAttributeBody) error {
 	if in.InternalName == "" || in.DataType == "" {
-		return fmt.Errorf("attribute internal_name and data_type are required")
+		return errAttributeInternalNameAndData
 	}
 	display := in.DisplayName
 	if display == "" {
@@ -557,10 +572,17 @@ func decode(w http.ResponseWriter, r *http.Request, dst any) error {
 	return json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(dst)
 }
 
+// writeJSON encodes body before it writes the header, so a value that cannot be
+// encoded becomes a 500 and not a success status with a broken body.
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
+	raw, err := json.Marshal(body)
+	if err != nil {
+		status = http.StatusInternalServerError
+		raw = []byte(`{"error":"internal error"}`)
+	}
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = w.Write(append(raw, '\n'))
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

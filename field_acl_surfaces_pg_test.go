@@ -51,7 +51,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(ctx context.Context, attrID, entity string, v any) error {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: entity, TypeDefinitionID: typeID, Value: raw,
 			})
@@ -63,8 +63,8 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 		noCost := uow.WithAccess(admin, uow.Access{Attr: map[string]uow.Perm{"cost": uow.PermNone}})
 		readOnlyCost := uow.WithAccess(admin, uow.Access{Attr: map[string]uow.Perm{"cost": uow.PermRead}})
 
-		Convey("The values list applies the field ACL to a direct attribute filter", func() {
-			Convey("A restricted principal asking for cost by id gets nothing", func() {
+		Convey("When the values list applies the field ACL to a direct attribute filter", func() {
+			Convey("Then a restricted principal asking for cost by id gets nothing", func() {
 				out, err := svc.Interactors(noCost).Values().List(noCost, appvalue.ListInput{
 					AttributeDefinitionID: cost.ID.String(),
 				})
@@ -72,7 +72,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 				So(out.Items, ShouldBeEmpty)
 			})
 
-			Convey("A restricted principal listing the whole type sees only sku", func() {
+			Convey("Then a restricted principal listing the whole type sees only sku", func() {
 				out, err := svc.Interactors(noCost).Values().List(noCost, appvalue.ListInput{
 					TypeDefinitionID: typeID,
 				})
@@ -81,26 +81,26 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 				So(out.Items[0].AttributeDefinitionID.String(), ShouldEqual, sku.ID.String())
 			})
 
-			Convey("The admin still sees both values", func() {
+			Convey("Then the admin still sees both values", func() {
 				out, err := svc.Interactors(admin).Values().List(admin, appvalue.ListInput{TypeDefinitionID: typeID})
 				So(err, ShouldBeNil)
 				So(out.Items, ShouldHaveLength, 2)
 			})
 		})
 
-		Convey("Revisions apply the field ACL on read and stay complete for restore", func() {
+		Convey("When revisions apply the field ACL on read and stay complete for restore", func() {
 			rev, err := svc.Interactors(admin).Revisions().Create(admin, typeID, "p1", "baseline")
 			So(err, ShouldBeNil)
 			So(rev.Values, ShouldHaveLength, 2)
 
-			Convey("A restricted principal reading the revision sees only sku", func() {
+			Convey("Then a restricted principal reading the revision sees only sku", func() {
 				got, err := svc.Interactors(noCost).Revisions().Get(noCost, rev.ID.String())
 				So(err, ShouldBeNil)
 				So(got.Values, ShouldHaveLength, 1)
 				So(got.Values[0].InternalName, ShouldEqual, "sku")
 			})
 
-			Convey("A restricted principal diffing two revisions never sees a cost transition", func() {
+			Convey("Then a restricted principal diffing two revisions never sees a cost transition", func() {
 				So(set(admin, cost.ID.String(), "p1", 300.0), ShouldBeNil)
 				So(set(admin, sku.ID.String(), "p1", "XYZ"), ShouldBeNil)
 				rev2, err := svc.Interactors(admin).Revisions().Create(admin, typeID, "p1", "after")
@@ -120,7 +120,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 				So(adminDiff.Changes, ShouldHaveLength, 2)
 			})
 
-			Convey("The admin restore still replays every captured value", func() {
+			Convey("Then the admin restore still replays every captured value", func() {
 				So(set(admin, cost.ID.String(), "p1", 999.0), ShouldBeNil)
 				_, err := svc.Interactors(admin).Revisions().Restore(admin, rev.ID.String())
 				So(err, ShouldBeNil)
@@ -136,7 +136,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("The activity log masks the values of unreadable attributes", func() {
+		Convey("When the activity log masks the values of unreadable attributes", func() {
 			out, err := svc.Interactors(noCost).Activity().List(noCost, application.ActivityListInput{})
 			So(err, ShouldBeNil)
 			So(out.Items, ShouldNotBeEmpty)
@@ -155,7 +155,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 						if obj["value"] != nil {
 							sawCostValue = true
 						}
-						if obj["redacted"] == true {
+						if redacted, _ := obj["redacted"].(bool); redacted {
 							sawMask = true
 						}
 					case sku.ID.String():
@@ -193,7 +193,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("Media download is governed by the attribute's read permission", func() {
+		Convey("When media download is governed by the attribute's read permission", func() {
 			file, err := svc.Interactors(admin).Attributes().Create(admin, appattribute.CreateInput{
 				TypeDefinitionID: typeID, InternalName: "datasheet", DisplayName: "Datasheet", DataType: "media",
 			})
@@ -206,27 +206,27 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 
 			noFile := uow.WithAccess(admin, uow.Access{Attr: map[string]uow.Perm{"datasheet": uow.PermNone}})
 
-			Convey("A principal barred from the attribute cannot fetch the blob", func() {
+			Convey("Then a principal barred from the attribute cannot fetch the blob", func() {
 				ok, err := svc.Interactors(noFile).Values().MediaKeyReadable(noFile, key)
 				So(err, ShouldBeNil)
 				So(ok, ShouldBeFalse)
 			})
 
-			Convey("A principal who may read the attribute can", func() {
+			Convey("Then a principal who may read the attribute can", func() {
 				ok, err := svc.Interactors(noCost).Values().MediaKeyReadable(noCost, key)
 				So(err, ShouldBeNil)
 				So(ok, ShouldBeTrue)
 			})
 
-			Convey("An unknown key is unreadable for everyone", func() {
+			Convey("Then an unknown key is unreadable for everyone", func() {
 				ok, err := svc.Interactors(admin).Values().MediaKeyReadable(admin, "does-not-exist")
 				So(err, ShouldBeNil)
 				So(ok, ShouldBeFalse)
 			})
 		})
 
-		Convey("Duplicate detection requires read permission on the rule's attribute", func() {
-			Convey("A restricted principal cannot create a rule on cost", func() {
+		Convey("When duplicate detection requires read permission on the rule's attribute", func() {
+			Convey("Then a restricted principal cannot create a rule on cost", func() {
 				_, err := svc.Interactors(noCost).Dedup().CreateRule(noCost, appdedup.CreateRuleInput{
 					TypeDefinitionID:      typeID,
 					AttributeDefinitionID: cost.ID.String(),
@@ -235,7 +235,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 				So(domainerrors.IsNotFound(err), ShouldBeTrue)
 			})
 
-			Convey("A rule created by an admin is unscannable by a restricted principal", func() {
+			Convey("Then a rule created by an admin is unscannable by a restricted principal", func() {
 				rule, err := svc.Interactors(admin).Dedup().CreateRule(admin, appdedup.CreateRuleInput{
 					TypeDefinitionID:      typeID,
 					AttributeDefinitionID: cost.ID.String(),
@@ -251,8 +251,8 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("Removing an entity requires write permission on every attribute it holds", func() {
-			Convey("A principal who may only read cost cannot cascade-delete the entity", func() {
+		Convey("When removing an entity requires write permission on every attribute it holds", func() {
+			Convey("Then a principal who may only read cost cannot cascade-delete the entity", func() {
 				_, err := svc.Interactors(readOnlyCost).Values().RemoveEntity(readOnlyCost, typeID, "p1")
 				So(domainerrors.CodeOf(err), ShouldEqual, domainerrors.CodeForbidden)
 
@@ -261,7 +261,7 @@ func TestFieldACLReadSurfacesPostgres(t *testing.T) {
 				So(vals, ShouldHaveLength, 2)
 			})
 
-			Convey("The admin still removes it", func() {
+			Convey("Then the admin still removes it", func() {
 				out, err := svc.Interactors(admin).Values().RemoveEntity(admin, typeID, "p1")
 				So(err, ShouldBeNil)
 				So(out.ValuesRemoved, ShouldEqual, 2)

@@ -279,10 +279,10 @@ func (d *Dependency) Archive(now time.Time) ([]events.Event, error) {
 // facts for this evaluation only; nothing is stored.
 func (d *Dependency) MatchesAnyWithContext(sources []valueobjects.Value, ctxValues map[string]valueobjects.Value, now time.Time) (bool, error) {
 	if len(sources) == 0 {
-		return d.matches(valueobjects.Value{}, ctxValues, now)
+		return d.matchesWith(valueobjects.Value{}, ctxValues, now)
 	}
 	for _, v := range sources {
-		ok, err := d.matches(v, ctxValues, now)
+		ok, err := d.matchesWith(v, ctxValues, now)
 		if err != nil {
 			return false, err
 		}
@@ -295,57 +295,15 @@ func (d *Dependency) MatchesAnyWithContext(sources []valueobjects.Value, ctxValu
 
 // Matches reports whether one source value satisfies every condition.
 func (d *Dependency) Matches(source valueobjects.Value, now time.Time) (bool, error) {
-	return d.matches(source, nil, now)
-}
-
-func (d *Dependency) matches(source valueobjects.Value, ctxValues map[string]valueobjects.Value, now time.Time) (bool, error) {
-	for _, c := range d.conditions {
-		// A condition naming a context key tests the caller's fact instead
-		// of the rule's source attribute. An absent key does not match: a
-		// rule must not fire on a fact the caller did not supply, because
-		// "not supplied" and "supplied as the zero value" mean different
-		// things and only the caller knows which happened.
-		subject := source
-		if c.ContextKey != "" {
-			v, ok := ctxValues[c.ContextKey]
-			if !ok {
-				return false, nil
-			}
-			// A fact of the wrong type does not match, the same fail-safe as
-			// an absent fact. The fact's type is the embedder's choice at
-			// call time, so a mismatch is an input condition, not a rule
-			// defect — it must not surface as an error from every write to
-			// the target.
-			if c.ContextType != "" && v.DataType() != c.ContextType {
-				return false, nil
-			}
-			subject = v
-		}
-		ok, err := c.Matches(subject, now)
-		if err != nil {
-			// A comparison error on a caller-supplied fact is the same input
-			// condition as a declared-type mismatch (rules stored before
-			// context_type existed have no declared type to pre-filter on),
-			// so it is a non-match, not an error. Source-value comparisons
-			// keep reporting: their operands were validated against the
-			// attribute type, so an error there is a real defect.
-			if c.ContextKey != "" {
-				return false, nil
-			}
-			return false, err
-		}
-		if !ok {
-			return false, nil
-		}
-	}
-	return true, nil
+	return d.matchesWith(source, nil, now)
 }
 
 func validateRule(source, target *attribute.Definition, conditions []Condition, effect Effect) error {
 	if len(conditions) == 0 {
 		return domainerrors.NewValidation("at least one condition is required")
 	}
-	for _, c := range conditions {
+	for i := range conditions {
+		c := &conditions[i]
 		if err := c.Validate(source.DataType()); err != nil {
 			return err
 		}
@@ -388,10 +346,7 @@ func validateRule(source, target *attribute.Definition, conditions []Condition, 
 				"value_type", v.DataType().String(), "target_type", target.DataType().String())
 		}
 	}
-	if err := effect.Constraints.Validate(target.DataType()); err != nil {
-		return err
-	}
-	return nil
+	return effect.Constraints.Validate(target.DataType())
 }
 
 // ID returns the aggregate identifier.
@@ -460,6 +415,50 @@ func (d *Dependency) Snapshot() Snapshot {
 		UpdatedAt:         d.updatedAt,
 		ArchivedAt:        d.archivedAt,
 	}
+}
+
+func (d *Dependency) matchesWith(source valueobjects.Value, ctxValues map[string]valueobjects.Value, now time.Time) (bool, error) {
+	for i := range d.conditions {
+		c := &d.conditions[i]
+		// A condition naming a context key tests the caller's fact instead
+		// of the rule's source attribute. An absent key does not match: a
+		// rule must not fire on a fact the caller did not supply, because
+		// "not supplied" and "supplied as the zero value" mean different
+		// things and only the caller knows which happened.
+		subject := source
+		if c.ContextKey != "" {
+			v, ok := ctxValues[c.ContextKey]
+			if !ok {
+				return false, nil
+			}
+			// A fact of the wrong type does not match, the same fail-safe as
+			// an absent fact. The fact's type is the embedder's choice at
+			// call time, so a mismatch is an input condition, not a rule
+			// defect — it must not surface as an error from every write to
+			// the target.
+			if c.ContextType != "" && v.DataType() != c.ContextType {
+				return false, nil
+			}
+			subject = v
+		}
+		ok, err := c.Matches(subject, now)
+		if err != nil {
+			// A comparison error on a caller-supplied fact is the same input
+			// condition as a declared-type mismatch (rules stored before
+			// context_type existed have no declared type to pre-filter on),
+			// so it is a non-match, not an error. Source-value comparisons
+			// keep reporting: their operands were validated against the
+			// attribute type, so an error there is a real defect.
+			if c.ContextKey != "" {
+				return false, nil
+			}
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Rehydrate rebuilds the aggregate from a persisted snapshot. Repository

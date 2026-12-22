@@ -10,7 +10,6 @@ import (
 
 func TestRequireAuth(t *testing.T) {
 	Convey("Given the default (authentication required)", t, func() {
-
 		Convey("When no account source is configured", func() {
 			t.Setenv("FLEXITYPE_SERVICE_ACCOUNTS", "")
 			t.Setenv("FLEXITYPE_PROVISIONING", "false")
@@ -129,6 +128,7 @@ func TestSSLModeGuard(t *testing.T) {
 // about and passed.
 func TestDBParamsCannotBypassTheTLSGuard(t *testing.T) {
 	base := func(t *testing.T) {
+		t.Helper()
 		t.Setenv("FLEXITYPE_SERVICE_ACCOUNTS", "/etc/flexitype/accounts.json")
 		t.Setenv("FLEXITYPE_DEV_INSECURE", "")
 	}

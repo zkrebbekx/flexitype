@@ -182,10 +182,11 @@ func (r *Relay) drain(ctx context.Context) {
 		batchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.leaseTTL)
 
 		results := make([]Result, 0, len(envs))
-		for _, env := range envs {
+		for i := range envs {
+			env := &envs[i]
 			results = append(results, Result{
 				EnvelopeID: env.ID,
-				Err:        r.dispatcher.DispatchEnvelopes(batchCtx, env),
+				Err:        r.dispatcher.DispatchEnvelopes(batchCtx, *env),
 			})
 		}
 

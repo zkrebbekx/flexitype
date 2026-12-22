@@ -2,12 +2,17 @@ package db
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/jmoiron/sqlx"
 	. "github.com/smartystreets/goconvey/convey"
+)
+
+// Errors that this file's tests inject.
+var (
+	errDispatchFailed = errors.New("dispatch failed")
 )
 
 func newMockTransactor(t *testing.T) (Transactor, sqlmock.Sqlmock) {
@@ -39,7 +44,7 @@ func TestTransactorHooks(t *testing.T) {
 				// Pre-commit hooks run inside the transaction: this write
 				// must be part of it. The transactor is query-free at the
 				// interface; the concrete sqlx transactor is the executor.
-				_, execErr := tx.(QueryExecer).ExecContext(ctx, "INSERT INTO audit VALUES (1)")
+				_, execErr := as[QueryExecer](tx).ExecContext(ctx, "INSERT INTO audit VALUES (1)")
 				return execErr
 			})
 			tx.OnPostCommit(func(context.Context) error {
@@ -68,7 +73,7 @@ func TestTransactorHooks(t *testing.T) {
 			tx, err := transactor.Begin(ctx)
 			So(err, ShouldBeNil)
 
-			tx.OnPreCommit(func(context.Context) error { return fmt.Errorf("audit write failed") })
+			tx.OnPreCommit(func(context.Context) error { return errAuditWriteFailed })
 			tx.OnPostCommit(func(context.Context) error {
 				order = append(order, "post")
 				return nil
@@ -99,7 +104,7 @@ func TestTransactorHooks(t *testing.T) {
 					rolledBack = true
 					return nil
 				})
-				return fmt.Errorf("business rule violated")
+				return errBusinessRuleViolated
 			})
 
 			Convey("Then the transaction rolls back and the error propagates", func() {
@@ -117,7 +122,7 @@ func TestTransactorHooks(t *testing.T) {
 
 			tx, err := transactor.Begin(ctx)
 			So(err, ShouldBeNil)
-			tx.OnPostCommit(func(context.Context) error { return fmt.Errorf("dispatch failed") })
+			tx.OnPostCommit(func(context.Context) error { return errDispatchFailed })
 
 			commitErr := tx.Commit(ctx)
 

@@ -3,9 +3,17 @@ package blob
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errObject = errors.New("object")
 )
 
 // memStore is an in-memory Store for the playground and tests. Objects live
@@ -41,7 +49,7 @@ func (s *memStore) Open(_ context.Context, key string) (io.ReadCloser, string, e
 	obj, ok := s.objects[key]
 	s.mu.RUnlock()
 	if !ok {
-		return nil, "", fmt.Errorf("object %q not found", key)
+		return nil, "", xerr.New(errObject, "object %q not found", key)
 	}
 	return io.NopCloser(bytes.NewReader(obj.data)), obj.mime, nil
 }

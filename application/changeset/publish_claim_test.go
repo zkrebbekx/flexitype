@@ -14,6 +14,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
 )
 
+// Errors that this file's tests inject.
+var (
+	errAttributeWasArchived = errors.New("attribute was archived")
+)
+
 // ctxStore fails every write whose context has ended, the way a real store
 // does, and records the states it accepted.
 type ctxStore struct {
@@ -77,7 +82,7 @@ func TestPublishReleasesClaimOnADeadContext(t *testing.T) {
 		cs := store.cs
 
 		Convey("When the set is published", func() {
-			err := i.publish(ctx, &cs)
+			err := i.publishLoaded(ctx, &cs)
 
 			Convey("Then the claim is released and the set is approved again", func() {
 				So(errors.Is(err, boom), ShouldBeTrue)
@@ -109,7 +114,7 @@ func TestStalePublishClaimIsReclaimable(t *testing.T) {
 			store.cs.UpdatedAt = now.Add(-time.Minute)
 			i := &Interactor{store: store, values: &applier{}, now: func() time.Time { return now }}
 			cs := store.cs
-			err := i.publish(context.Background(), &cs)
+			err := i.publishLoaded(context.Background(), &cs)
 
 			Convey("Then publishing is refused and the message says when it can be retried", func() {
 				So(err, ShouldNotBeNil)
@@ -132,7 +137,7 @@ func TestStalePublishClaimIsReclaimable(t *testing.T) {
 
 			Convey("Then an explicit publish reclaims it and completes", func() {
 				cs := store.cs
-				err := i.publish(context.Background(), &cs)
+				err := i.publishLoaded(context.Background(), &cs)
 				So(err, ShouldBeNil)
 				So(store.states, ShouldResemble, []State{StatePublishing, StatePublished})
 			})
@@ -145,10 +150,12 @@ func TestStalePublishClaimIsReclaimable(t *testing.T) {
 			})
 
 			Convey("Then a reclaim that fails releases to approved, not to publishing", func() {
-				failing := &Interactor{store: store, now: func() time.Time { return now },
-					values: &applier{err: errors.New("attribute was archived")}}
+				failing := &Interactor{
+					store: store, now: func() time.Time { return now },
+					values: &applier{err: errAttributeWasArchived},
+				}
 				cs := store.cs
-				err := failing.publish(context.Background(), &cs)
+				err := failing.publishLoaded(context.Background(), &cs)
 				So(err, ShouldNotBeNil)
 				So(store.cs.State, ShouldEqual, StateApproved)
 			})

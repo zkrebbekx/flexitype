@@ -14,8 +14,6 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 )
 
-func cardIntp(n int) *int { return &n }
-
 // TestRelationshipCardinalityParityPostgres re-runs the cardinality suite
 // (infrastructure/memory/relationship_cardinality_test.go) against Postgres,
 // exercising the live-link counting SQL that backs max-child enforcement and
@@ -39,7 +37,7 @@ func TestRelationshipCardinalityParityPostgres(t *testing.T) {
 		def, err := it.Relationships().CreateDefinition(ctx, apprelationship.CreateDefinitionInput{
 			InternalName: "contains", DisplayName: "Contains",
 			ParentTypeID: item.ID.String(), ChildTypeID: item.ID.String(),
-			MaxChildren: cardIntp(2), MinChildren: cardIntp(1),
+			MaxChildren: new(2), MinChildren: new(1),
 		})
 		So(err, ShouldBeNil)
 

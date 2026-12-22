@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"time"
 )
 
@@ -64,12 +65,7 @@ func (p RetryPolicy) retries(method string, status int) bool {
 	if p.MaxAttempts < 2 || !idempotent(method) {
 		return false
 	}
-	for _, s := range p.RetryStatuses {
-		if s == status {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.RetryStatuses, status)
 }
 
 // retriesTransport reports whether a transport-level failure (a reset
@@ -111,7 +107,7 @@ func (p RetryPolicy) waitBefore(n int, serverHint time.Duration) time.Duration {
 	if p.Jitter > 0 {
 		// rand/v2's global source is safe for concurrent use.
 		spread := float64(delay) * p.Jitter
-		delay = time.Duration(float64(delay) - spread + rand.Float64()*2*spread)
+		delay = time.Duration(float64(delay) - spread + rand.Float64()*2*spread) //nolint:gosec // G404: retry jitter spreads load; it is not a secret.
 	}
 	if delay < 0 {
 		return 0
@@ -138,8 +134,7 @@ func sleep(ctx context.Context, d time.Duration) bool {
 
 // retryHint extracts the server's Retry-After from a typed API error.
 func retryHint(err error) time.Duration {
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
 		return apiErr.RetryAfter
 	}
 	return 0
@@ -147,8 +142,7 @@ func retryHint(err error) time.Duration {
 
 // statusOf extracts the HTTP status from a typed API error, or 0.
 func statusOf(err error) int {
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
 		return apiErr.Status
 	}
 	return 0

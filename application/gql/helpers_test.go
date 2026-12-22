@@ -422,8 +422,8 @@ func TestGQLTypeMapping(t *testing.T) {
 
 		Convey("When the attribute is multi-valued", func() {
 			Convey("Then the scalar is wrapped in a list", func() {
-				single := gqlType(valueobjects.DataTypeInteger, false)
-				multi := gqlType(valueobjects.DataTypeInteger, true)
+				single := gqlType(attrMeta{dataType: valueobjects.DataTypeInteger})
+				multi := gqlType(attrMeta{dataType: valueobjects.DataTypeInteger, multi: true})
 
 				So(single, ShouldEqual, graphql.Int)
 				list, ok := multi.(*graphql.List)
@@ -438,7 +438,7 @@ func TestConnectionShape(t *testing.T) {
 	Convey("Given edges assembled into a Relay connection", t, func() {
 		Convey("When the page is empty", func() {
 			conn := connection([]map[string]any{}, false, false, nil)
-			pi := conn["pageInfo"].(map[string]any)
+			pi := as[map[string]any](conn["pageInfo"])
 
 			Convey("Then the cursors are null and totalCount is omitted as null", func() {
 				So(pi["startCursor"], ShouldBeNil)
@@ -454,7 +454,7 @@ func TestConnectionShape(t *testing.T) {
 			conn := connection([]map[string]any{
 				{"cursor": "c1"}, {"cursor": "c2"}, {"cursor": "c3"},
 			}, true, true, &total)
-			pi := conn["pageInfo"].(map[string]any)
+			pi := as[map[string]any](conn["pageInfo"])
 
 			Convey("Then the boundary cursors bracket the page and the total is reported", func() {
 				So(pi["startCursor"], ShouldEqual, "c1")

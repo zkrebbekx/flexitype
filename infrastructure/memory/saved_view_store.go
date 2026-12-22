@@ -1,8 +1,9 @@
 package memory
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/zkrebbekx/flexitype/application/savedview"
@@ -56,10 +57,7 @@ func (s *savedViewStore) Update(_ context.Context, v savedview.View) error {
 			return domainerrors.NewConflict("a view with this name already exists", "name", v.Name)
 		}
 	}
-	want := v.Version
-	if want < 1 {
-		want = 1
-	}
+	want := max(v.Version, 1)
 	if stored.Version > 0 && stored.Version != want {
 		return domainerrors.NewConflict(
 			"the saved view was modified by someone else; re-read it and retry", "id", v.ID.String())
@@ -97,6 +95,8 @@ func (s *savedViewStore) List(_ context.Context, tenant valueobjects.TenantID) (
 			out = append(out, v)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b savedview.View) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 	return out, nil
 }

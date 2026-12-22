@@ -21,6 +21,7 @@
 //
 // Knobs: SAAS_ENTITIES (default 10_000_000), SAAS_FETCH_N (300),
 // SAAS_SEARCH_N (12), STRESS_OUT (profile/output dir).
+
 package flexitype_test
 
 import (
@@ -69,7 +70,7 @@ func TestStressSaaS(t *testing.T) {
 	if outDir == "" {
 		outDir = "stress-out"
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o755); err != nil { //nolint:gosec // G703: STRESS_OUT is the operator's own directory.
 		t.Fatalf("mkdir out: %v", err)
 	}
 	t.Logf("saas config: entities=%d (=%d value rows) fetchN=%d searchN=%d out=%s",
@@ -105,11 +106,11 @@ func TestStressSaaS(t *testing.T) {
 		)
 	}
 	for _, idx := range dropIdx {
-		if _, err := pool.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
+		if _, err := pool.ExecContext(context.Background(), "DROP INDEX IF EXISTS "+idx); err != nil {
 			t.Fatalf("drop index %s: %v", idx, err)
 		}
 	}
-	if _, err := pool.Exec("ALTER TABLE flexitype_attribute_value DISABLE TRIGGER USER"); err != nil {
+	if _, err := pool.ExecContext(context.Background(), "ALTER TABLE flexitype_attribute_value DISABLE TRIGGER USER"); err != nil {
 		t.Fatalf("disable triggers: %v", err)
 	}
 
@@ -201,9 +202,9 @@ func TestStressSaaS(t *testing.T) {
 			in.UnitFamilyID = family.ID.String()
 			in.DisplayUnit = "kg"
 		}
-		snap, err := it.Attributes().Create(ctx, in)
-		if err != nil {
-			t.Fatalf("create attr %s: %v", attrs[i].name, err)
+		snap, aerr := it.Attributes().Create(ctx, in)
+		if aerr != nil {
+			t.Fatalf("create attr %s: %v", attrs[i].name, aerr)
 		}
 		attrs[i].ref = attrRef{id: snap.ID.String(), dataType: attrs[i].dt, version: snap.Version}
 	}
@@ -213,39 +214,42 @@ func TestStressSaaS(t *testing.T) {
 	start := time.Now()
 	total := 0
 	rowsInBatch := 0
-	tx, err := pool.Begin()
+	tx, err := pool.BeginTx(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
 	//nolint:staticcheck // pq.CopyIn is the required bulk-load path (see stress_test.go).
-	stmt, err := tx.Prepare(pq.CopyIn("flexitype_attribute_value", valueCopyCols...))
+	stmt, err := tx.PrepareContext(context.Background(), pq.CopyIn("flexitype_attribute_value", valueCopyCols()...))
 	if err != nil {
 		t.Fatalf("prepare copy: %v", err)
 	}
 	flush := func(reopen bool) {
-		if _, err := stmt.Exec(); err != nil {
+		_, err = stmt.ExecContext(context.Background())
+		if err != nil {
 			t.Fatalf("copy flush: %v", err)
 		}
-		if err := stmt.Close(); err != nil {
+		err = stmt.Close()
+		if err != nil {
 			t.Fatalf("copy close: %v", err)
 		}
-		if err := tx.Commit(); err != nil {
+		err = tx.Commit()
+		if err != nil {
 			t.Fatalf("copy commit: %v", err)
 		}
 		if !reopen {
 			return
 		}
-		tx, err = pool.Begin()
+		tx, err = pool.BeginTx(context.Background(), nil)
 		if err != nil {
 			t.Fatalf("begin: %v", err)
 		}
-		//nolint:staticcheck // see above.
-		stmt, err = tx.Prepare(pq.CopyIn("flexitype_attribute_value", valueCopyCols...))
+		//nolint:staticcheck,sqlclosecheck // see above; flush closes the statement.
+		stmt, err = tx.PrepareContext(context.Background(), pq.CopyIn("flexitype_attribute_value", valueCopyCols()...))
 		if err != nil {
 			t.Fatalf("prepare copy: %v", err)
 		}
 	}
-	for n := 0; n < entities; n++ {
+	for n := range entities {
 		entityID := "e" + strconv.Itoa(n)
 		ts := base.Add(time.Duration(n) * time.Second)
 		for _, a := range attrs {
@@ -254,7 +258,8 @@ func TestStressSaaS(t *testing.T) {
 			setCol(row, "data_type", a.ref.dataType)
 			setCol(row, "definition_version", a.ref.version)
 			a.fill(row, n, base)
-			if _, err := stmt.Exec(row...); err != nil {
+			_, err = stmt.ExecContext(context.Background(), row...)
+			if err != nil {
 				t.Fatalf("copy exec: %v", err)
 			}
 			total++
@@ -273,23 +278,26 @@ func TestStressSaaS(t *testing.T) {
 	}
 	flush(false)
 
-	if _, err := pool.Exec("ALTER TABLE flexitype_attribute_value ENABLE TRIGGER USER"); err != nil {
+	_, err = pool.ExecContext(context.Background(), "ALTER TABLE flexitype_attribute_value ENABLE TRIGGER USER")
+	if err != nil {
 		t.Fatalf("enable triggers: %v", err)
 	}
 	t.Log("seed: backfilling flexitype_entity_summary...")
-	if _, err := pool.Exec(
+	_, ferr := pool.ExecContext(context.Background(),
 		`INSERT INTO flexitype_entity_summary
 		     (tenant_id, type_definition_id, entity_id, value_count, last_updated_at)
 		 SELECT tenant_id, type_definition_id, entity_id, count(*), max(updated_at)
 		   FROM flexitype_attribute_value
 		  WHERE archived_at IS NULL
 		  GROUP BY tenant_id, type_definition_id, entity_id
-		 ON CONFLICT (tenant_id, type_definition_id, entity_id) DO NOTHING`); err != nil {
-		t.Fatalf("backfill summary: %v", err)
+		 ON CONFLICT (tenant_id, type_definition_id, entity_id) DO NOTHING`)
+	if ferr != nil {
+		t.Fatalf("backfill summary: %v", ferr)
 	}
 	t.Log("seed: ANALYZE...")
 	for _, tbl := range []string{"flexitype_attribute_value", "flexitype_entity_summary"} {
-		if _, err := pool.Exec("ANALYZE " + tbl); err != nil {
+		_, err = pool.ExecContext(context.Background(), "ANALYZE "+tbl)
+		if err != nil {
 			t.Fatalf("analyze: %v", err)
 		}
 	}
@@ -299,22 +307,23 @@ func TestStressSaaS(t *testing.T) {
 	// ---- MEASURE (profiled) ----
 	cpuPath := filepath.Join(outDir, "saas-cpu.pprof")
 	heapPath := filepath.Join(outDir, "saas-heap.pprof")
-	cpuFile, err := os.Create(cpuPath)
+	cpuFile, err := os.Create(cpuPath) //nolint:gosec // G703: STRESS_OUT is the operator's own directory.
 	if err != nil {
 		t.Fatalf("create cpu profile: %v", err)
 	}
-	if err := pprof.StartCPUProfile(cpuFile); err != nil {
+	err = pprof.StartCPUProfile(cpuFile)
+	if err != nil {
 		t.Fatalf("start cpu profile: %v", err)
 	}
 
 	// Fetch: one entity's 20 attribute values, uniformly random entities.
 	t.Log("SCENARIO: fetch entity attributes (ListByEntity, random entities)")
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewSource(1)) //nolint:gosec // G404: seeded synthetic data; no security use.
 	fetch := timeN(fetchN, func() {
 		id := "e" + strconv.Itoa(rng.Intn(entities))
-		out, err := it.Values().ListByEntity(ctx, typeID, id)
-		if err != nil {
-			t.Fatalf("fetch: %v", err)
+		out, lerr := it.Values().ListByEntity(ctx, typeID, id)
+		if lerr != nil {
+			t.Fatalf("fetch: %v", lerr)
 		}
 		if len(out) != len(attrs) {
 			t.Fatalf("fetch: got %d values, want %d", len(out), len(attrs))
@@ -333,29 +342,30 @@ func TestStressSaaS(t *testing.T) {
 	// n seconds), so the ~1% selectivity holds at every SAAS_ENTITIES scale.
 	dtCutoff := base.Add(time.Duration(entities) * 99 / 100 * time.Second).Format(time.RFC3339)
 	cases := []searchCase{
-		{"bool", `bool_flag = true`},                      // ~50%
-		{"string", `name = "s5"`},                         // ~0.1%
-		{"integer", `count = 5`},                          // ~1%
-		{"integer-range", `range(count, 5, 14)`},          // ~10%
-		{"float", `score > 999.0`},                        // ~0.1%
-		{"decimal", `price = "12.12"`},                    // ~0.1%
-		{"date", `signup_date = "2020-01-06"`},            // ~1/365
-		{"time", `open_at = "01:23:20"`},                  // ~1/86400
-		{"datetime", `updated > "` + dtCutoff + `"`},      // ~1%
-		{"enum", `tier = gold`},                           // 25%
-		{"url", `website = "https://example.com/p5"`},     // ~0.001%
-		{"email", `contact = "u5@example.com"`},           // ~0.001%
-		{"json", `has(meta)`},                             // presence — equality is not expressible in FQL
-		{"media", `has(avatar)`},                          // presence — equality is not expressible in FQL
-		{"quantity", `weight > 4.9 kg`},                   // ~2%
+		{"bool", `bool_flag = true`},                  // ~50%
+		{"string", `name = "s5"`},                     // ~0.1%
+		{"integer", `count = 5`},                      // ~1%
+		{"integer-range", `range(count, 5, 14)`},      // ~10%
+		{"float", `score > 999.0`},                    // ~0.1%
+		{"decimal", `price = "12.12"`},                // ~0.1%
+		{"date", `signup_date = "2020-01-06"`},        // ~1/365
+		{"time", `open_at = "01:23:20"`},              // ~1/86400
+		{"datetime", `updated > "` + dtCutoff + `"`},  // ~1%
+		{"enum", `tier = gold`},                       // 25%
+		{"url", `website = "https://example.com/p5"`}, // ~0.001%
+		{"email", `contact = "u5@example.com"`},       // ~0.001%
+		{"json", `has(meta)`},                         // presence — equality is not expressible in FQL
+		{"media", `has(avatar)`},                      // presence — equality is not expressible in FQL
+		{"quantity", `weight > 4.9 kg`},               // ~2%
 	}
 	limit := 20
 	for _, c := range cases {
 		ti := timeN(searchN, func() {
-			if _, err := it.Query().Execute(ctx, appquery.ExecuteInput{
+			_, ferr := it.Query().Execute(ctx, appquery.ExecuteInput{
 				Type: "account", Query: c.query, Page: db.PageArgs{Limit: &limit},
-			}); err != nil {
-				t.Fatalf("search [%s] %q: %v", c.dt, c.query, err)
+			})
+			if ferr != nil {
+				t.Fatalf("search [%s] %q: %v", c.dt, c.query, ferr)
 			}
 		})
 		ti.report(t, fmt.Sprintf("[%s] %s", c.dt, c.query))
@@ -367,11 +377,11 @@ func TestStressSaaS(t *testing.T) {
 	for _, c := range cases {
 		var totalCount *int
 		ti := timeN(3, func() {
-			out, err := it.Query().Execute(ctx, appquery.ExecuteInput{
+			out, qerr := it.Query().Execute(ctx, appquery.ExecuteInput{
 				Type: "account", Query: c.query, Page: db.PageArgs{Limit: &limit, WantTotal: true},
 			})
-			if err != nil {
-				t.Fatalf("search+total [%s]: %v", c.dt, err)
+			if qerr != nil {
+				t.Fatalf("search+total [%s]: %v", c.dt, qerr)
 			}
 			totalCount = out.PageInfo.TotalCount
 		})
@@ -385,8 +395,9 @@ func TestStressSaaS(t *testing.T) {
 	pprof.StopCPUProfile()
 	_ = cpuFile.Close()
 
-	runtime.GC()
-	heapFile, err := os.Create(heapPath)
+	// The heap profile should show live memory only, so collect first.
+	runtime.GC()                         //nolint:revive // call-to-gc: deliberate, see above.
+	heapFile, err := os.Create(heapPath) //nolint:gosec // G703: STRESS_OUT is the operator's own directory.
 	if err != nil {
 		t.Fatalf("create heap profile: %v", err)
 	}

@@ -39,10 +39,11 @@ const (
 // memory repositories must treat it as "no transaction" rather than mis-cast.
 type plainTx struct{ db.TxMarker }
 
-var fixedTime = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+func fixedTime() time.Time { return time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC) }
 
-func archivedAt(offset time.Duration) *time.Time {
-	t := fixedTime.Add(offset)
+// archivedAt is an archive time one hour after fixedTime.
+func archivedAt() *time.Time {
+	t := fixedTime().Add(time.Hour)
 	return &t
 }
 
@@ -55,8 +56,8 @@ func typeSnap(id string, tenant valueobjects.TenantID, name string, kind domaint
 		InternalName: name,
 		DisplayName:  name,
 		Version:      1,
-		CreatedAt:    fixedTime,
-		UpdatedAt:    fixedTime,
+		CreatedAt:    fixedTime(),
+		UpdatedAt:    fixedTime(),
 		ArchivedAt:   archived,
 	}
 }
@@ -71,8 +72,8 @@ func attrSnap(id string, tenant valueobjects.TenantID, typeID, name string, dt v
 		DisplayName:      name,
 		DataType:         dt,
 		Version:          1,
-		CreatedAt:        fixedTime,
-		UpdatedAt:        fixedTime,
+		CreatedAt:        fixedTime(),
+		UpdatedAt:        fixedTime(),
 		ArchivedAt:       archived,
 	}
 }
@@ -87,7 +88,7 @@ func valueSnap(id string, tenant valueobjects.TenantID, typeID, attrID, entity s
 		EntityID:              valueobjects.EntityID(entity),
 		Value:                 v,
 		DefinitionVersion:     1,
-		CreatedAt:             fixedTime,
+		CreatedAt:             fixedTime(),
 		UpdatedAt:             updated,
 		ArchivedAt:            archived,
 	}
@@ -101,8 +102,8 @@ func depSnap(id string, tenant valueobjects.TenantID, source, target string, arc
 		SourceAttributeID: valueobjects.MustParseAttributeDefinitionID(source),
 		TargetAttributeID: valueobjects.MustParseAttributeDefinitionID(target),
 		Version:           1,
-		CreatedAt:         fixedTime,
-		UpdatedAt:         fixedTime,
+		CreatedAt:         fixedTime(),
+		UpdatedAt:         fixedTime(),
 		ArchivedAt:        archived,
 	}
 }
@@ -115,40 +116,45 @@ func relSnap(id string, tenant valueobjects.TenantID, defID, parent, child strin
 		DefinitionID:   valueobjects.MustParseRelationshipDefinitionID(defID),
 		ParentEntityID: valueobjects.EntityID(parent),
 		ChildEntityID:  valueobjects.EntityID(child),
-		CreatedAt:      fixedTime,
-		UpdatedAt:      fixedTime,
+		CreatedAt:      fixedTime(),
+		UpdatedAt:      fixedTime(),
 		ArchivedAt:     archived,
 	}
 }
 
 // seed persists a set of snapshots through the repositories under test.
 func seedTypes(ctx context.Context, repos application.Repositories, snaps ...domaintypedef.Snapshot) {
-	for _, s := range snaps {
-		So(repos.TypeDefinitions.Save(ctx, domaintypedef.Rehydrate(s)), ShouldBeNil)
+	for i := range snaps {
+		s := &snaps[i]
+		So(repos.TypeDefinitions.Save(ctx, domaintypedef.Rehydrate(*s)), ShouldBeNil)
 	}
 }
 
 func seedAttrs(ctx context.Context, repos application.Repositories, snaps ...domainattribute.Snapshot) {
-	for _, s := range snaps {
-		So(repos.Attributes.Save(ctx, domainattribute.Rehydrate(s)), ShouldBeNil)
+	for i := range snaps {
+		s := &snaps[i]
+		So(repos.Attributes.Save(ctx, domainattribute.Rehydrate(*s)), ShouldBeNil)
 	}
 }
 
 func seedValues(ctx context.Context, repos application.Repositories, snaps ...domainvalue.Snapshot) {
-	for _, s := range snaps {
-		So(repos.Values.Save(ctx, domainvalue.Rehydrate(s)), ShouldBeNil)
+	for i := range snaps {
+		s := &snaps[i]
+		So(repos.Values.Save(ctx, domainvalue.Rehydrate(*s)), ShouldBeNil)
 	}
 }
 
 func seedDeps(ctx context.Context, repos application.Repositories, snaps ...domaindependency.Snapshot) {
-	for _, s := range snaps {
-		So(repos.Dependencies.Save(ctx, domaindependency.Rehydrate(s)), ShouldBeNil)
+	for i := range snaps {
+		s := &snaps[i]
+		So(repos.Dependencies.Save(ctx, domaindependency.Rehydrate(*s)), ShouldBeNil)
 	}
 }
 
 func seedRels(ctx context.Context, repos application.Repositories, snaps ...domainrelationship.Snapshot) {
-	for _, s := range snaps {
-		So(repos.Relationships.Save(ctx, domainrelationship.Rehydrate(s)), ShouldBeNil)
+	for i := range snaps {
+		s := &snaps[i]
+		So(repos.Relationships.Save(ctx, domainrelationship.Rehydrate(*s)), ShouldBeNil)
 	}
 }
 
@@ -201,7 +207,7 @@ func TestTypeDefinitionRepositoryList(t *testing.T) {
 		seedTypes(ctx, repos,
 			typeSnap(ulidAt('1'), tenantA, "product", domaintypedef.KindEntity, nil),
 			typeSnap(ulidAt('2'), tenantA, "supplier", domaintypedef.KindEntity, nil),
-			typeSnap(ulidAt('3'), tenantA, "retired", domaintypedef.KindEntity, archivedAt(time.Hour)),
+			typeSnap(ulidAt('3'), tenantA, "retired", domaintypedef.KindEntity, archivedAt()),
 			typeSnap(ulidAt('4'), tenantA, "supplied_by_attrs", domaintypedef.KindRelationshipAttributes, nil),
 			typeSnap(ulidAt('5'), tenantB, "product", domaintypedef.KindEntity, nil),
 		)
@@ -323,7 +329,7 @@ func TestAttributeRepositoryList(t *testing.T) {
 		seedAttrs(ctx, repos,
 			attrSnap(ulidAt('A'), tenantA, productType, "name", valueobjects.DataTypeString, nil),
 			attrSnap(ulidAt('B'), tenantA, productType, "price", valueobjects.DataTypeInteger, nil),
-			attrSnap(ulidAt('C'), tenantA, productType, "legacy", valueobjects.DataTypeString, archivedAt(time.Hour)),
+			attrSnap(ulidAt('C'), tenantA, productType, "legacy", valueobjects.DataTypeString, archivedAt()),
 			attrSnap(ulidAt('D'), tenantA, supplierType, "region", valueobjects.DataTypeString, nil),
 			attrSnap(ulidAt('E'), tenantB, foreignType, "name", valueobjects.DataTypeString, nil),
 		)
@@ -427,17 +433,17 @@ func TestValueRepositoryList(t *testing.T) {
 
 		seedValues(ctx, repos,
 			valueSnap(ulidAt('1'), tenantA, productType, nameAttr, "sku-1",
-				valueobjects.NewStringValue("Trail"), fixedTime, nil),
+				valueobjects.NewStringValue("Trail"), fixedTime(), nil),
 			valueSnap(ulidAt('2'), tenantA, productType, priceAttr, "sku-1",
-				valueobjects.NewIntegerValue(1499), fixedTime, nil),
+				valueobjects.NewIntegerValue(1499), fixedTime(), nil),
 			valueSnap(ulidAt('3'), tenantA, productType, nameAttr, "sku-2",
-				valueobjects.NewStringValue("City"), fixedTime, nil),
+				valueobjects.NewStringValue("City"), fixedTime(), nil),
 			valueSnap(ulidAt('4'), tenantA, productType, nameAttr, "sku-3",
-				valueobjects.NewStringValue("Removed"), fixedTime, archivedAt(time.Hour)),
+				valueobjects.NewStringValue("Removed"), fixedTime(), archivedAt()),
 			valueSnap(ulidAt('5'), tenantA, supplierType, nameAttr, "acme",
-				valueobjects.NewStringValue("Acme"), fixedTime, nil),
+				valueobjects.NewStringValue("Acme"), fixedTime(), nil),
 			valueSnap(ulidAt('6'), tenantB, productType, nameAttr, "sku-1",
-				valueobjects.NewStringValue("Other tenant"), fixedTime, nil),
+				valueobjects.NewStringValue("Other tenant"), fixedTime(), nil),
 		)
 
 		Convey("When listing every live value of the tenant", func() {
@@ -538,11 +544,11 @@ func TestEntitySummaryKeysetOrdering(t *testing.T) {
 
 		seedValues(ctx, repos,
 			valueSnap(ulidAt('1'), tenantA, productType, nameAttr, "oldest",
-				valueobjects.NewStringValue("a"), fixedTime, nil),
+				valueobjects.NewStringValue("a"), fixedTime(), nil),
 			valueSnap(ulidAt('2'), tenantA, productType, nameAttr, "middle",
-				valueobjects.NewStringValue("b"), fixedTime.Add(time.Hour), nil),
+				valueobjects.NewStringValue("b"), fixedTime().Add(time.Hour), nil),
 			valueSnap(ulidAt('3'), tenantA, productType, nameAttr, "newest",
-				valueobjects.NewStringValue("c"), fixedTime.Add(2*time.Hour), nil),
+				valueobjects.NewStringValue("c"), fixedTime().Add(2*time.Hour), nil),
 		)
 
 		Convey("When listing entity summaries without a cursor", func() {
@@ -559,7 +565,7 @@ func TestEntitySummaryKeysetOrdering(t *testing.T) {
 
 		Convey("When resuming from the composite (updated-at desc, entity-id asc) cursor", func() {
 			cursor := db.EncodeKeyset(
-				db.KeysetTime(fixedTime.Add(2*time.Hour)), "newest")
+				db.KeysetTime(fixedTime().Add(2*time.Hour)), "newest")
 			got, total, err := repos.ValueReader.ListEntities(ctx, tenantA, typeIDs,
 				db.Page{Limit: 10, Cursor: cursor})
 			So(err, ShouldBeNil)
@@ -577,7 +583,7 @@ func TestEntitySummaryKeysetOrdering(t *testing.T) {
 			// tiebreaker column has no counterpart to compare against. The
 			// cursor cannot address a row, and the Postgres backend rejects
 			// it, so this backend rejects it too.
-			cursor := db.EncodeKeyset(db.KeysetTime(fixedTime.Add(2 * time.Hour)))
+			cursor := db.EncodeKeyset(db.KeysetTime(fixedTime().Add(2 * time.Hour)))
 			got, _, err := repos.ValueReader.ListEntities(ctx, tenantA, typeIDs,
 				db.Page{Limit: 10, Cursor: cursor})
 
@@ -600,7 +606,7 @@ func TestDependencyRepository(t *testing.T) {
 		seedDeps(ctx, repos,
 			depSnap(ulidAt('1'), tenantA, src, target, nil),
 			depSnap(ulidAt('2'), tenantA, other, target, nil),
-			depSnap(ulidAt('3'), tenantA, src, target, archivedAt(time.Hour)),
+			depSnap(ulidAt('3'), tenantA, src, target, archivedAt()),
 			depSnap(ulidAt('4'), tenantB, src, target, nil),
 		)
 
@@ -716,7 +722,7 @@ func TestRelationshipRepositoryList(t *testing.T) {
 			relSnap(ulidAt('1'), tenantA, defOne, "sku-1", "acme", nil),
 			relSnap(ulidAt('2'), tenantA, defOne, "sku-2", "acme", nil),
 			relSnap(ulidAt('3'), tenantA, defTwo, "sku-1", "globex", nil),
-			relSnap(ulidAt('4'), tenantA, defOne, "sku-9", "acme", archivedAt(time.Hour)),
+			relSnap(ulidAt('4'), tenantA, defOne, "sku-9", "acme", archivedAt()),
 			// The other tenant's link names its own entities. The uniqueness
 			// the store now enforces is (definition, parent, child), with no
 			// tenant column — exactly as uq_flexitype_relationship_pair
@@ -814,10 +820,10 @@ func TestActivityLogListFiltersAndCursor(t *testing.T) {
 			}
 		}
 
-		newest := entry(ulidAt('3'), tenantA, "attribute_value", "sku-2", "bob", fixedTime.Add(2*time.Hour))
-		middle := entry(ulidAt('2'), tenantA, "type_definition", "sku-1", "alice", fixedTime.Add(time.Hour))
-		oldest := entry(ulidAt('1'), tenantA, "attribute_value", "sku-1", "alice", fixedTime)
-		foreign := entry(ulidAt('4'), tenantB, "attribute_value", "sku-1", "alice", fixedTime.Add(3*time.Hour))
+		newest := entry(ulidAt('3'), tenantA, "attribute_value", "sku-2", "bob", fixedTime().Add(2*time.Hour))
+		middle := entry(ulidAt('2'), tenantA, "type_definition", "sku-1", "alice", fixedTime().Add(time.Hour))
+		oldest := entry(ulidAt('1'), tenantA, "attribute_value", "sku-1", "alice", fixedTime())
+		foreign := entry(ulidAt('4'), tenantB, "attribute_value", "sku-1", "alice", fixedTime().Add(3*time.Hour))
 
 		So(log.Write(ctx, nil, []activity.Entry{oldest, middle, newest, foreign}), ShouldBeNil)
 
@@ -872,7 +878,7 @@ func TestActivityLogListFiltersAndCursor(t *testing.T) {
 
 		Convey("When resuming from the (occurred-at, id) descending cursor", func() {
 			cursor := db.EncodeKeyset(
-				db.KeysetTime(fixedTime.Add(2*time.Hour)), ulidAt('3'))
+				db.KeysetTime(fixedTime().Add(2*time.Hour)), ulidAt('3'))
 			got, total, err := log.List(ctx, activity.Filter{TenantID: tenantA},
 				db.Page{Limit: 10, Cursor: cursor})
 			So(err, ShouldBeNil)
@@ -898,13 +904,13 @@ func TestActivityLogJournalledInsideTransaction(t *testing.T) {
 				Action: activity.ActionCreated, OccurredAt: at,
 			}
 		}
-		So(log.Write(ctx, nil, []activity.Entry{mk(ulidAt('1'), fixedTime)}), ShouldBeNil)
+		So(log.Write(ctx, nil, []activity.Entry{mk(ulidAt('1'), fixedTime())}), ShouldBeNil)
 
 		Convey("When a transaction appends two batches and then rolls back", func() {
 			tx, err := store.Transactor().Begin(ctx)
 			So(err, ShouldBeNil)
-			So(log.Write(ctx, tx, []activity.Entry{mk(ulidAt('2'), fixedTime.Add(time.Hour))}), ShouldBeNil)
-			So(log.Write(ctx, tx, []activity.Entry{mk(ulidAt('3'), fixedTime.Add(2*time.Hour))}), ShouldBeNil)
+			So(log.Write(ctx, tx, []activity.Entry{mk(ulidAt('2'), fixedTime().Add(time.Hour))}), ShouldBeNil)
+			So(log.Write(ctx, tx, []activity.Entry{mk(ulidAt('3'), fixedTime().Add(2*time.Hour))}), ShouldBeNil)
 
 			mid, _, err := log.List(ctx, activity.Filter{TenantID: tenantA}, db.Page{Limit: 10})
 			So(err, ShouldBeNil)
@@ -924,7 +930,7 @@ func TestActivityLogJournalledInsideTransaction(t *testing.T) {
 		Convey("When a transaction appends a batch and commits", func() {
 			tx, err := store.Transactor().Begin(ctx)
 			So(err, ShouldBeNil)
-			So(log.Write(ctx, tx, []activity.Entry{mk(ulidAt('2'), fixedTime.Add(time.Hour))}), ShouldBeNil)
+			So(log.Write(ctx, tx, []activity.Entry{mk(ulidAt('2'), fixedTime().Add(time.Hour))}), ShouldBeNil)
 			So(tx.Commit(ctx), ShouldBeNil)
 
 			Convey("Then the appended entry is durable", func() {

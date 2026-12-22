@@ -36,7 +36,7 @@ func TestHTTPValueRoutes(t *testing.T) {
 				So(obj["attribute_definition_id"], ShouldEqual, nameID)
 			})
 
-			Convey("And setting it again upserts rather than duplicating", func() {
+			Convey("Then setting it again upserts rather than duplicating", func() {
 				again := a.post("/api/v1/values", map[string]any{
 					"type_definition_id":      typeID,
 					"attribute_definition_id": nameID,
@@ -51,13 +51,13 @@ func TestHTTPValueRoutes(t *testing.T) {
 				So(len(list.items(t)), ShouldEqual, 1)
 			})
 
-			Convey("And it can be read back by value id", func() {
+			Convey("Then it can be read back by value id", func() {
 				got := a.get("/api/v1/values/" + resp.str(t, "id"))
 				So(got.Status, ShouldEqual, http.StatusOK)
 				So(got.object(t)["value"], ShouldEqual, "Widget")
 			})
 
-			Convey("And removing it archives the value", func() {
+			Convey("Then removing it archives the value", func() {
 				removed := a.delete("/api/v1/values/" + resp.str(t, "id"))
 				So(removed.Status, ShouldEqual, http.StatusOK)
 
@@ -210,8 +210,8 @@ func TestHTTPEntityRoutes(t *testing.T) {
 				So(len(items), ShouldEqual, 2)
 				counts := map[string]float64{}
 				for _, it := range items {
-					row := it.(map[string]any)
-					counts[row["entity_id"].(string)] = row["value_count"].(float64)
+					row := as[map[string]any](it)
+					counts[as[string](row["entity_id"])] = as[float64](row["value_count"])
 				}
 				So(counts["sku-1"], ShouldEqual, float64(2))
 				So(counts["sku-2"], ShouldEqual, float64(1))
@@ -297,7 +297,7 @@ func TestHTTPEntityRoutes(t *testing.T) {
 				So(obj["relationships_gone"], ShouldEqual, float64(0))
 			})
 
-			Convey("And the archived values are still recoverable", func() {
+			Convey("Then the archived values are still recoverable", func() {
 				list := a.get("/api/v1/values?entity_id=sku-1&include_archived=true")
 				So(len(list.items(t)), ShouldEqual, 2)
 			})
@@ -313,7 +313,7 @@ func TestHTTPEntityRoutes(t *testing.T) {
 				So(obj["values_purged"], ShouldEqual, float64(2))
 			})
 
-			Convey("And not even ?include_archived can see the values again", func() {
+			Convey("Then not even ?include_archived can see the values again", func() {
 				list := a.get("/api/v1/values?entity_id=sku-1&include_archived=true")
 				So(len(list.items(t)), ShouldEqual, 0)
 			})
@@ -351,15 +351,15 @@ func TestHTTPGridAndFacetRoutes(t *testing.T) {
 			Convey("Then the chosen attributes are the columns and rows carry their values", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
 				obj := resp.object(t)
-				cols := obj["columns"].([]any)
+				cols := as[[]any](obj["columns"])
 				So(cols, ShouldResemble, []any{"entity_id", "name", "price"})
 
-				rows := obj["rows"].([]any)
+				rows := as[[]any](obj["rows"])
 				So(len(rows), ShouldEqual, 2)
 				byEntity := map[string]map[string]any{}
 				for _, r := range rows {
-					row := r.(map[string]any)
-					byEntity[row["entity_id"].(string)] = row["values"].(map[string]any)
+					row := as[map[string]any](r)
+					byEntity[as[string](row["entity_id"])] = as[map[string]any](row["values"])
 				}
 				So(byEntity["sku-1"]["name"], ShouldEqual, "Widget")
 				So(byEntity["sku-1"]["price"], ShouldEqual, "9.5")
@@ -374,9 +374,9 @@ func TestHTTPGridAndFacetRoutes(t *testing.T) {
 
 			Convey("Then only matching entities are rows", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
-				rows := resp.object(t)["rows"].([]any)
+				rows := as[[]any](resp.object(t)["rows"])
 				So(len(rows), ShouldEqual, 1)
-				So(rows[0].(map[string]any)["entity_id"], ShouldEqual, "sku-1")
+				So(as[map[string]any](rows[0])["entity_id"], ShouldEqual, "sku-1")
 			})
 		})
 
@@ -402,7 +402,7 @@ func TestHTTPGridAndFacetRoutes(t *testing.T) {
 			resp := a.get("/api/v1/entities/" + typeID + "/grid?attributes=name&limit=1")
 
 			Convey("Then only one row comes back and page_info says more remain", func() {
-				So(len(resp.object(t)["rows"].([]any)), ShouldEqual, 1)
+				So(len(as[[]any](resp.object(t)["rows"])), ShouldEqual, 1)
 				So(resp.pageInfo(t)["has_next_page"], ShouldBeTrue)
 			})
 		})
@@ -412,13 +412,13 @@ func TestHTTPGridAndFacetRoutes(t *testing.T) {
 
 			Convey("Then each distinct value is counted across the result set", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
-				facets := resp.object(t)["facets"].(map[string]any)
-				buckets := facets["name"].([]any)
+				facets := as[map[string]any](resp.object(t)["facets"])
+				buckets := as[[]any](facets["name"])
 				So(len(buckets), ShouldEqual, 2)
 				counts := map[string]float64{}
 				for _, b := range buckets {
-					bucket := b.(map[string]any)
-					counts[bucket["value"].(string)] = bucket["count"].(float64)
+					bucket := as[map[string]any](b)
+					counts[as[string](bucket["value"])] = as[float64](bucket["count"])
 				}
 				So(counts["Widget"], ShouldEqual, float64(1))
 				So(counts["Gadget"], ShouldEqual, float64(1))
@@ -431,9 +431,9 @@ func TestHTTPGridAndFacetRoutes(t *testing.T) {
 
 			Convey("Then only the filtered result set is counted", func() {
 				So(resp.Status, ShouldEqual, http.StatusOK)
-				buckets := resp.object(t)["facets"].(map[string]any)["name"].([]any)
+				buckets := as[[]any](as[map[string]any](resp.object(t)["facets"])["name"])
 				So(len(buckets), ShouldEqual, 1)
-				So(buckets[0].(map[string]any)["value"], ShouldEqual, "Widget")
+				So(as[map[string]any](buckets[0])["value"], ShouldEqual, "Widget")
 			})
 		})
 
@@ -631,7 +631,7 @@ func TestHTTPMediaRoutes(t *testing.T) {
 
 			Convey("Then it is 201 with the media value's descriptor", func() {
 				So(resp.Status, ShouldEqual, http.StatusCreated)
-				media := resp.object(t)["value"].(map[string]any)
+				media := as[map[string]any](resp.object(t)["value"])
 				So(media["mime"], ShouldEqual, "image/png")
 				So(media["filename"], ShouldEqual, "hero.png")
 				So(media["size"], ShouldEqual, float64(len(png)))
@@ -639,16 +639,16 @@ func TestHTTPMediaRoutes(t *testing.T) {
 				So(media["checksum"], ShouldStartWith, "sha256:")
 			})
 
-			Convey("And the stored object downloads byte-for-byte", func() {
-				key := resp.object(t)["value"].(map[string]any)["object_key"].(string)
+			Convey("Then the stored object downloads byte-for-byte", func() {
+				key := as[string](as[map[string]any](resp.object(t)["value"])["object_key"])
 				got := a.get("/api/v1/media/" + key)
 
 				So(got.Status, ShouldEqual, http.StatusOK)
 				So(got.Body, ShouldResemble, png)
 			})
 
-			Convey("And the download is forced inert: attachment, nosniff, sandboxed CSP", func() {
-				key := resp.object(t)["value"].(map[string]any)["object_key"].(string)
+			Convey("Then the download is forced inert: attachment, nosniff, sandboxed CSP", func() {
+				key := as[string](as[map[string]any](resp.object(t)["value"])["object_key"])
 				got := a.get("/api/v1/media/" + key)
 
 				So(got.Header.Get("Content-Disposition"), ShouldEqual, "attachment")
@@ -734,9 +734,9 @@ func TestHTTPRevisionRoutes(t *testing.T) {
 				obj := first.object(t)
 				So(obj["label"], ShouldEqual, "v1")
 				So(obj["seq"], ShouldEqual, float64(1))
-				values := obj["values"].([]any)
+				values := as[[]any](obj["values"])
 				So(len(values), ShouldEqual, 1)
-				So(values[0].(map[string]any)["value"], ShouldEqual, "Widget")
+				So(as[map[string]any](values[0])["value"], ShouldEqual, "Widget")
 			})
 		})
 
@@ -767,7 +767,7 @@ func TestHTTPRevisionRoutes(t *testing.T) {
 				So(resp.Status, ShouldEqual, http.StatusOK)
 				items := resp.items(t)
 				So(len(items), ShouldEqual, 1)
-				So(items[0].(map[string]any)["id"], ShouldEqual, firstID)
+				So(as[map[string]any](items[0])["id"], ShouldEqual, firstID)
 			})
 		})
 
@@ -830,7 +830,7 @@ func TestHTTPRevisionRoutes(t *testing.T) {
 				Convey("Then a new revision is created and the live value reverts", func() {
 					So(resp.Status, ShouldEqual, http.StatusCreated)
 					live := a.get(entityBase + "/values")
-					So(live.items(t)[0].(map[string]any)["value"], ShouldEqual, "Widget")
+					So(as[map[string]any](live.items(t)[0])["value"], ShouldEqual, "Widget")
 				})
 			})
 

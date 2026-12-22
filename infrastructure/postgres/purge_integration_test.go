@@ -14,10 +14,9 @@ import (
 	domainvalue "github.com/zkrebbekx/flexitype/domain/value"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/infrastructure/postgres"
+	"github.com/zkrebbekx/flexitype/internal/testdb"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
-
-	"github.com/zkrebbekx/flexitype/internal/testdb"
 )
 
 // countValues reports how many value rows survive for the tenant.
@@ -65,8 +64,10 @@ func TestPurgeSkipsNothingIntegration(t *testing.T) {
 
 		tx, err := pool.Beginx()
 		So(err, ShouldBeNil)
-		_, err = tx.Exec(`UPDATE flexitype_attribute_value SET value_int = 99 WHERE id = $1`, victim)
+		_, err = tx.ExecContext(context.Background(), `UPDATE flexitype_attribute_value SET value_int = 99 WHERE id = $1`, victim)
 		So(err, ShouldBeNil)
+		var holder int
+		So(tx.Get(&holder, `SELECT pg_backend_pid()`), ShouldBeNil)
 
 		Convey("When the entity is purged while that transaction commits", func() {
 			type result struct {
@@ -85,7 +86,9 @@ func TestPurgeSkipsNothingIntegration(t *testing.T) {
 
 			// Let the DELETE reach the locked row before releasing it, so the
 			// purge observes the post-UPDATE tuple version.
-			time.Sleep(300 * time.Millisecond)
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			So(testdb.AwaitBlocked(waitCtx, pool, holder), ShouldBeNil)
+			waitCancel()
 			So(tx.Commit(), ShouldBeNil)
 			got := <-done
 
@@ -174,7 +177,7 @@ func TestPurgeTakesEntityOrderIntegration(t *testing.T) {
 
 		Convey("When a tenant purge runs concurrently with that writer, two rounds", func() {
 			var errs []string
-			for round := 0; round < 2; round++ {
+			for round := range 2 {
 				if round > 0 {
 					testdb.TruncateTablesCascade(t, pool, "flexitype_attribute_value", "flexitype_entity_summary")
 					pool.MustExec(`
@@ -197,17 +200,20 @@ func TestPurgeTakesEntityOrderIntegration(t *testing.T) {
 					mu.Unlock()
 				}
 
-				wg.Add(2)
-				go func() {
-					defer wg.Done()
-					// Let the writer take its first rows, so the two
-					// transactions genuinely overlap.
-					time.Sleep(20 * time.Millisecond)
+				// The writer signals once it holds its first row, so the two
+				// transactions genuinely overlap. It also signals if it fails
+				// first, so the purge never waits for ever.
+				firstRow := make(chan struct{})
+				var signalOnce sync.Once
+				signal := func() { signalOnce.Do(func() { close(firstRow) }) }
+
+				wg.Go(func() {
+					<-firstRow
 					_, _, err := repo.PurgeTenant(ctx, valueobjects.DefaultTenant)
 					record("purge", err)
-				}()
-				go func() {
-					defer wg.Done()
+				})
+				wg.Go(func() {
+					defer signal()
 					tx, err := pool.Beginx()
 					if err != nil {
 						record("begin", err)
@@ -218,18 +224,23 @@ func TestPurgeTakesEntityOrderIntegration(t *testing.T) {
 					// order. The writer updates rows the purge also deletes,
 					// which is what puts the two transactions in conflict.
 					for i := 1; i <= 60; i++ {
-						if _, err := tx.Exec(`
+						_, err := tx.ExecContext(context.Background(), `
 							UPDATE flexitype_attribute_value
 							   SET value_int = value_int + 1, updated_at = now()
-							 WHERE tenant_id = 'default' AND entity_id = 'e' || lpad($1::text, 6, '0')`, i); err != nil {
+							 WHERE tenant_id = 'default' AND entity_id = 'e' || lpad($1::text, 6, '0')`, i)
+						if err != nil {
 							_ = tx.Rollback()
 							record("batch write", err)
 							return
 						}
+						signal()
+						// It paces the writer so its transaction stays open
+						// while the purge runs; the sleep is the workload.
+						// ast-grep-ignore: no-sleep-in-tests
 						time.Sleep(time.Millisecond)
 					}
 					record("commit", tx.Commit())
-				}()
+				})
 				wg.Wait()
 			}
 

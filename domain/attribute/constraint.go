@@ -2,11 +2,25 @@ package attribute
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errUnknownConstraintKind = errors.New("unknown constraint kind")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errMinLengthMissingN = errors.New("min_length missing n")
+	errMaxLengthMissingN = errors.New("max_length missing n")
 )
 
 // ConstraintKind discriminates constraint types on the wire and in storage.
@@ -126,7 +140,7 @@ func (c MinValue) Check(v valueobjects.Value) error {
 	}
 	if cmp < 0 {
 		return domainerrors.NewValidation(
-			fmt.Sprintf("value must be at least %s", c.Min.String()),
+			"value must be at least "+c.Min.String(),
 			"constraint", string(KindMinValue),
 		)
 	}
@@ -161,7 +175,7 @@ func (c MaxValue) Check(v valueobjects.Value) error {
 	}
 	if cmp > 0 {
 		return domainerrors.NewValidation(
-			fmt.Sprintf("value must be at most %s", c.Max.String()),
+			"value must be at most "+c.Max.String(),
 			"constraint", string(KindMaxValue),
 		)
 	}
@@ -195,17 +209,6 @@ type Pattern struct {
 	compiled *regexp.Regexp
 }
 
-// pattern returns the expression to compile: anchored unless the author asked
-// for substring matching. The non-capturing group keeps a top-level
-// alternation from binding to only one end — `a|b` becomes \A(?:a|b)\z, not
-// \Aa|b\z.
-func (c Pattern) pattern() string {
-	if c.Substring {
-		return c.Expr
-	}
-	return `\A(?:` + c.Expr + `)\z`
-}
-
 // Kind implements Constraint.
 func (c Pattern) Kind() ConstraintKind { return KindPattern }
 
@@ -232,11 +235,22 @@ func (c Pattern) Check(v valueobjects.Value) error {
 	}
 	if !re.MatchString(v.Text()) {
 		return domainerrors.NewValidation(
-			fmt.Sprintf("value does not match pattern %s", c.Expr),
+			"value does not match pattern "+c.Expr,
 			"constraint", string(KindPattern),
 		)
 	}
 	return nil
+}
+
+// pattern returns the expression to compile: anchored unless the author asked
+// for substring matching. The non-capturing group keeps a top-level
+// alternation from binding to only one end — `a|b` becomes \A(?:a|b)\z, not
+// \Aa|b\z.
+func (c Pattern) pattern() string {
+	if c.Substring {
+		return c.Expr
+	}
+	return `\A(?:` + c.Expr + `)\z`
 }
 
 // OneOf restricts values to an allowed set. Mandatory for enum attributes.
@@ -263,10 +277,8 @@ func (c OneOf) Validate(dt valueobjects.DataType) error {
 
 // Check implements Constraint.
 func (c OneOf) Check(v valueobjects.Value) error {
-	for _, allowed := range c.Values {
-		if v.Equal(allowed) {
-			return nil
-		}
+	if slices.ContainsFunc(c.Values, v.Equal) {
+		return nil
 	}
 	return domainerrors.NewValidation("value is not in the allowed set",
 		"constraint", string(KindOneOf), "value", v.String())
@@ -298,13 +310,7 @@ func (c MediaConstraint) Validate(dt valueobjects.DataType) error {
 func (c MediaConstraint) Check(v valueobjects.Value) error {
 	m := v.Media()
 	if len(c.AllowedMIME) > 0 {
-		ok := false
-		for _, mime := range c.AllowedMIME {
-			if mime == m.MIME {
-				ok = true
-				break
-			}
-		}
+		ok := slices.Contains(c.AllowedMIME, m.MIME)
 		if !ok {
 			return domainerrors.NewValidation("media type is not allowed",
 				"constraint", string(KindMedia), "mime", m.MIME)
@@ -375,7 +381,7 @@ func (cs Constraints) MarshalJSON() ([]byte, error) {
 				cj.MaxSize = &size
 			}
 		default:
-			return nil, fmt.Errorf("unknown constraint kind %q", c.Kind())
+			return nil, xerr.New(errUnknownConstraintKind, "unknown constraint kind %q", c.Kind())
 		}
 		out = append(out, cj)
 	}
@@ -389,60 +395,69 @@ func (cs *Constraints) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	out := make(Constraints, 0, len(raw))
-	for _, cj := range raw {
-		switch cj.Kind {
-		case KindMinLength:
-			if cj.N == nil {
-				return fmt.Errorf("min_length missing n")
-			}
-			out = append(out, MinLength{N: *cj.N})
-		case KindMaxLength:
-			if cj.N == nil {
-				return fmt.Errorf("max_length missing n")
-			}
-			out = append(out, MaxLength{N: *cj.N})
-		case KindMinValue:
-			v, err := valueobjects.UnmarshalTypedValue(cj.Value)
-			if err != nil {
-				return fmt.Errorf("min_value operand: %w", err)
-			}
-			out = append(out, MinValue{Min: v})
-		case KindMaxValue:
-			v, err := valueobjects.UnmarshalTypedValue(cj.Value)
-			if err != nil {
-				return fmt.Errorf("max_value operand: %w", err)
-			}
-			out = append(out, MaxValue{Max: v})
-		case KindPattern:
-			p := Pattern{Expr: cj.Expr, Substring: cj.Substring}
-			compiled, err := regexp.Compile(p.pattern())
-			if err != nil {
-				return fmt.Errorf("pattern %q: %w", cj.Expr, err)
-			}
-			p.compiled = compiled
-			out = append(out, p)
-		case KindOneOf:
-			values := make([]valueobjects.Value, 0, len(cj.Values))
-			for _, rv := range cj.Values {
-				v, err := valueobjects.UnmarshalTypedValue(rv)
-				if err != nil {
-					return fmt.Errorf("one_of member: %w", err)
-				}
-				values = append(values, v)
-			}
-			out = append(out, OneOf{Values: values})
-		case KindMedia:
-			mc := MediaConstraint{AllowedMIME: cj.MIME}
-			if cj.MaxSize != nil {
-				mc.MaxSize = *cj.MaxSize
-			}
-			out = append(out, mc)
-		default:
-			return fmt.Errorf("unknown constraint kind %q", cj.Kind)
+	for i := range raw {
+		c, err := raw[i].constraint()
+		if err != nil {
+			return err
 		}
+		out = append(out, c)
 	}
 	*cs = out
 	return nil
+}
+
+// constraint decodes one wire constraint.
+func (cj *constraintJSON) constraint() (Constraint, error) {
+	switch cj.Kind {
+	case KindMinLength:
+		if cj.N == nil {
+			return nil, errMinLengthMissingN
+		}
+		return MinLength{N: *cj.N}, nil
+	case KindMaxLength:
+		if cj.N == nil {
+			return nil, errMaxLengthMissingN
+		}
+		return MaxLength{N: *cj.N}, nil
+	case KindMinValue:
+		v, err := valueobjects.UnmarshalTypedValue(cj.Value)
+		if err != nil {
+			return nil, fmt.Errorf("min_value operand: %w", err)
+		}
+		return MinValue{Min: v}, nil
+	case KindMaxValue:
+		v, err := valueobjects.UnmarshalTypedValue(cj.Value)
+		if err != nil {
+			return nil, fmt.Errorf("max_value operand: %w", err)
+		}
+		return MaxValue{Max: v}, nil
+	case KindPattern:
+		p := Pattern{Expr: cj.Expr, Substring: cj.Substring}
+		compiled, err := regexp.Compile(p.pattern())
+		if err != nil {
+			return nil, fmt.Errorf("pattern %q: %w", cj.Expr, err)
+		}
+		p.compiled = compiled
+		return p, nil
+	case KindOneOf:
+		values := make([]valueobjects.Value, 0, len(cj.Values))
+		for _, rv := range cj.Values {
+			v, err := valueobjects.UnmarshalTypedValue(rv)
+			if err != nil {
+				return nil, fmt.Errorf("one_of member: %w", err)
+			}
+			values = append(values, v)
+		}
+		return OneOf{Values: values}, nil
+	case KindMedia:
+		mc := MediaConstraint{AllowedMIME: cj.MIME}
+		if cj.MaxSize != nil {
+			mc.MaxSize = *cj.MaxSize
+		}
+		return mc, nil
+	default:
+		return nil, xerr.New(errUnknownConstraintKind, "unknown constraint kind %q", cj.Kind)
+	}
 }
 
 // Validate checks every constraint against the data type and rejects
@@ -469,4 +484,37 @@ func (cs Constraints) Check(v valueobjects.Value) error {
 		}
 	}
 	return nil
+}
+
+// RebaseConstraint returns c with every value it carries passed through
+// rebase. Only min_value, max_value and one_of carry values; any other
+// constraint is returned unchanged. The caller uses it to convert quantity
+// operands to a unit family's base unit.
+func RebaseConstraint(c Constraint, rebase func(valueobjects.Value) (valueobjects.Value, error)) (Constraint, error) {
+	switch cc := c.(type) {
+	case MinValue:
+		nv, err := rebase(cc.Min)
+		if err != nil {
+			return nil, err
+		}
+		return MinValue{Min: nv}, nil
+	case MaxValue:
+		nv, err := rebase(cc.Max)
+		if err != nil {
+			return nil, err
+		}
+		return MaxValue{Max: nv}, nil
+	case OneOf:
+		vals := make([]valueobjects.Value, len(cc.Values))
+		for i, v := range cc.Values {
+			nv, err := rebase(v)
+			if err != nil {
+				return nil, err
+			}
+			vals[i] = nv
+		}
+		return OneOf{Values: vals}, nil
+	default:
+		return c, nil
+	}
 }

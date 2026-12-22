@@ -16,7 +16,7 @@ import (
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 )
 
-// runAttributeLostUpdate is the regression for #597.
+// attributeLostUpdateScenario is the regression for #597.
 //
 // An attribute update is a FULL REPLACE with no field-presence tracking, and it
 // had no concurrency control at all. Two operators editing one attribute each
@@ -26,10 +26,8 @@ import (
 // Supplying the version read before the edit turns the silent loss into a 409.
 // Omitting it keeps last-write-wins, which is the contract a saved-view patch
 // already offers and what an existing caller depends on.
-func runAttributeLostUpdate(t *testing.T, label string, newService func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given an attribute two operators are about to edit ("+label+")", t, func() {
+func attributeLostUpdateScenario(newService func() *flexitype.Service) func() {
+	return func() {
 		svc := newService()
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		ia := svc.Interactors(ctx)
@@ -81,7 +79,7 @@ func runAttributeLostUpdate(t *testing.T, label string, newService func() *flexi
 				So(current.HelpText, ShouldEqual, "The vendor code.")
 			})
 
-			Convey("And re-reading lets the second operator re-apply on top", func() {
+			Convey("Then re-reading lets the second operator re-apply on top", func() {
 				current, gerr := svc.Interactors(ctx).Attributes().Get(ctx, sku.ID.String())
 				So(gerr, ShouldBeNil)
 				after, aerr := update("Stock code", "Printed on the label.", &current.Version)
@@ -131,12 +129,12 @@ func runAttributeLostUpdate(t *testing.T, label string, newService func() *flexi
 				So(domainerrors.CodeOf(serr), ShouldEqual, domainerrors.CodeConflict)
 			})
 		})
-	})
+	}
 }
 
 // TestAttributeLostUpdate runs the scenarios against the in-memory backend.
 func TestAttributeLostUpdate(t *testing.T) {
-	runAttributeLostUpdate(t, "memory", func() *flexitype.Service { return flexitype.NewInMemory() })
+	Convey("Given an attribute two operators are about to edit (memory)", t, attributeLostUpdateScenario(func() *flexitype.Service { return flexitype.NewInMemory() }))
 }
 
 // TestAttributeLostUpdatePostgres re-runs them against Postgres, where the
@@ -145,12 +143,12 @@ func TestAttributeLostUpdatePostgres(t *testing.T) {
 	pool := openTestDB(t)
 	defer func() { _ = pool.Close() }()
 
-	runAttributeLostUpdate(t, "postgres", func() *flexitype.Service {
+	Convey("Given an attribute two operators are about to edit (postgres)", t, attributeLostUpdateScenario(func() *flexitype.Service {
 		svc := flexitype.New(pool)
 		if err := svc.Migrate(context.Background()); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }

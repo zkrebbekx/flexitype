@@ -2,8 +2,8 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"net/url"
+	"slices"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -40,11 +40,12 @@ func seedCursorCatalog(ctx context.Context, t *testing.T, svc *flexitype.Service
 		t.Fatalf("create attribute: %v", err)
 	}
 	for _, entity := range []string{"e1", "e2", "e3", "e4", "e5"} {
-		raw, _ := json.Marshal(entity)
-		if _, err := it.Values().Set(ctx, appvalue.SetInput{
+		raw := mustJSON(entity)
+		_, err := it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: name.ID.String(), EntityID: entity,
 			TypeDefinitionID: widget.ID.String(), Value: raw,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("set %s: %v", entity, err)
 		}
 	}
@@ -100,7 +101,6 @@ func TestCursorValidationParity(t *testing.T) {
 		}
 
 		for _, backend := range backends {
-			backend := backend
 			typeID := seedCursorCatalog(ctx, t, backend.svc)
 			it := backend.svc.Interactors(ctx)
 			two := 2
@@ -117,7 +117,7 @@ func TestCursorValidationParity(t *testing.T) {
 						So(out, ShouldBeNil)
 					})
 
-					Convey("And the message does not repeat the cursor's contents", func() {
+					Convey("Then the message does not repeat the cursor's contents", func() {
 						So(err.Error(), ShouldNotContainSubstring, "not-a-time")
 					})
 				})
@@ -181,13 +181,13 @@ func TestCursorValidationParity(t *testing.T) {
 						So(page2, ShouldHaveLength, 2)
 
 						seen := map[string]int{}
-						for _, id := range append(append([]string{}, page1...), page2...) {
+						for _, id := range slices.Concat(page1, page2) {
 							seen[id]++
 						}
 						So(seen, ShouldHaveLength, 4) // no entity repeated
 					})
 
-					Convey("And they are exactly the first four of the unpaged listing — none skipped", func() {
+					Convey("Then they are exactly the first four of the unpaged listing — none skipped", func() {
 						all := 10
 						full, err := it.Values().ListEntities(ctx, typeID, false,
 							db.PageArgs{Limit: &all})
@@ -230,7 +230,7 @@ func TestCursorValidationHTTPStatus(t *testing.T) {
 				So(resp.errorCode(), ShouldEqual, "VALIDATION")
 			})
 
-			Convey("And the message does not repeat the cursor's contents", func() {
+			Convey("Then the message does not repeat the cursor's contents", func() {
 				So(resp.errorMessage(), ShouldNotContainSubstring, "not-a-time")
 			})
 		})

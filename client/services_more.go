@@ -3,13 +3,19 @@ package client
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"iter"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zkrebbekx/flexitype/client/internal/xerr"
+)
+
+// paramTenantName is the query parameter that names a tenant.
+const (
+	paramTenantName = "tenant_name"
 )
 
 // --- dependencies ------------------------------------------------------------
@@ -253,11 +259,12 @@ func (s *RevisionsService) Get(ctx context.Context, id string) (*EntityRevision,
 // "to (revision id) is required" on every call.
 func (s *RevisionsService) Diff(ctx context.Context, fromID, toID string) (json.RawMessage, error) {
 	if fromID == "" || toID == "" {
-		return nil, fmt.Errorf("flexitype: Diff requires both revision ids")
+		return nil, xerr.New(ErrMissingArgument, "flexitype: Diff requires both revision ids")
 	}
 	var out json.RawMessage
 	q := url.Values{"to": {toID}}
-	return out, s.c.do(ctx, http.MethodGet, "/revisions/"+fromID+"/diff", q, nil, &out)
+	err := s.c.do(ctx, http.MethodGet, "/revisions/"+fromID+"/diff", q, nil, &out)
+	return out, err
 }
 
 // Restore rolls the entity back to a revision (replayed as normal writes, so
@@ -301,7 +308,8 @@ type SchemaService struct{ c *Client }
 // Export gathers the caller's tenant schema into a portable, name-keyed bundle.
 func (s *SchemaService) Export(ctx context.Context) (json.RawMessage, error) {
 	var out json.RawMessage
-	return out, s.c.do(ctx, http.MethodGet, "/schema/export", nil, nil, &out)
+	err := s.c.do(ctx, http.MethodGet, "/schema/export", nil, nil, &out)
+	return out, err
 }
 
 // Import applies a bundle idempotently and reports what was created vs skipped.
@@ -436,6 +444,7 @@ type CreateRelationshipDefinitionInput struct {
 // ListRelationshipDefinitionsOptions filters a definition listing.
 type ListRelationshipDefinitionsOptions struct {
 	ListOptions
+
 	TypeDefinitionID string
 	IncludeArchived  bool
 }
@@ -540,6 +549,7 @@ type ActivityService struct{ c *Client }
 // ListActivityOptions filters the audit log.
 type ListActivityOptions struct {
 	ListOptions
+
 	Entity   string
 	EntityID string
 	Actor    string
@@ -808,9 +818,9 @@ func (s *AdminService) SetTenantActive(ctx context.Context, name string, active 
 // "tenant_name is required" whether or not a tenant was passed.
 func (s *AdminService) ListServiceAccounts(ctx context.Context, tenant string) ([]ServiceAccount, error) {
 	if tenant == "" {
-		return nil, fmt.Errorf("flexitype: ListServiceAccounts requires a tenant name")
+		return nil, xerr.New(ErrMissingArgument, "flexitype: ListServiceAccounts requires a tenant name")
 	}
-	return items[ServiceAccount](ctx, s.c, "/service-accounts", url.Values{"tenant_name": {tenant}})
+	return items[ServiceAccount](ctx, s.c, "/service-accounts", url.Values{paramTenantName: {tenant}})
 }
 
 // CreateServiceAccountInput provisions a credential. The returned Token is
@@ -857,8 +867,9 @@ func (s *AdminService) RevokeServiceAccount(ctx context.Context, id string) erro
 // UnresolvedRoles is a fault: such an account is denied every attribute.
 func (s *AdminService) EffectiveAccount(ctx context.Context, id string) (*EffectiveAccount, error) {
 	var out EffectiveAccount
-	if err := s.c.do(ctx, http.MethodGet,
-		"/service-accounts/"+url.PathEscape(id)+"/effective", nil, nil, &out); err != nil {
+	err := s.c.do(ctx, http.MethodGet,
+		"/service-accounts/"+url.PathEscape(id)+"/effective", nil, nil, &out)
+	if err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -944,9 +955,9 @@ func (s *AdminService) UpsertRole(ctx context.Context, in UpsertRoleInput) (*Rol
 // no cross-tenant listing.
 func (s *AdminService) ListRoles(ctx context.Context, tenant string) ([]Role, error) {
 	if tenant == "" {
-		return nil, fmt.Errorf("flexitype: ListRoles requires a tenant name")
+		return nil, xerr.New(ErrMissingArgument, "flexitype: ListRoles requires a tenant name")
 	}
-	return items[Role](ctx, s.c, "/roles", url.Values{"tenant_name": {tenant}})
+	return items[Role](ctx, s.c, "/roles", url.Values{paramTenantName: {tenant}})
 }
 
 // DeleteRole removes a role.
@@ -958,10 +969,10 @@ func (s *AdminService) ListRoles(ctx context.Context, tenant string) ([]Role, er
 // AssignRoles.
 func (s *AdminService) DeleteRole(ctx context.Context, tenant, name string) error {
 	if tenant == "" {
-		return fmt.Errorf("flexitype: DeleteRole requires a tenant name")
+		return xerr.New(ErrMissingArgument, "flexitype: DeleteRole requires a tenant name")
 	}
 	return s.c.do(ctx, http.MethodDelete, "/roles/"+url.PathEscape(name),
-		url.Values{"tenant_name": {tenant}}, nil, nil)
+		url.Values{paramTenantName: {tenant}}, nil, nil)
 }
 
 // AssignRolesInput replaces an account's roles and its own overrides. Both

@@ -49,7 +49,7 @@ func TestQuantityConstraintRebasingParityPostgres(t *testing.T) {
 			return e
 		}
 
-		Convey("A quantity one_of set is enforced on the base value", func() {
+		Convey("Then a quantity one_of set is enforced on the base value", func() {
 			w, err := it.Attributes().Create(ctx, appattribute.CreateInput{
 				TypeDefinitionID: typeID, InternalName: "weight", DisplayName: "Weight",
 				DataType: "quantity", UnitFamilyID: fam.ID.String(), DisplayUnit: "g",
@@ -63,7 +63,7 @@ func TestQuantityConstraintRebasingParityPostgres(t *testing.T) {
 			So(setW(w.ID.String(), "1500", "g"), ShouldNotBeNil) // 1.5 kg — not a member
 		})
 
-		Convey("A quantity default within min/max lets the attribute create", func() {
+		Convey("Then a quantity default within min/max lets the attribute create", func() {
 			_, err := it.Attributes().Create(ctx, appattribute.CreateInput{
 				TypeDefinitionID: typeID, InternalName: "shipwt", DisplayName: "Ship weight",
 				DataType: "quantity", UnitFamilyID: fam.ID.String(), DisplayUnit: "g",
@@ -73,7 +73,7 @@ func TestQuantityConstraintRebasingParityPostgres(t *testing.T) {
 			So(err, ShouldBeNil)
 		})
 
-		Convey("Equal quantities in different units fold to the same base", func() {
+		Convey("Then equal quantities in different units fold to the same base", func() {
 			w, err := it.Attributes().Create(ctx, appattribute.CreateInput{
 				TypeDefinitionID: typeID, InternalName: "exact", DisplayName: "Exact",
 				DataType: "quantity", UnitFamilyID: fam.ID.String(), DisplayUnit: "g",

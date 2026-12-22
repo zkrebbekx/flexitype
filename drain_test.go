@@ -40,7 +40,7 @@ func TestDrainWaitsForDetachedWork(t *testing.T) {
 			DisplayName: "Price", DataType: "decimal",
 		})
 		So(err, ShouldBeNil)
-		raw, _ := json.Marshal("10.00")
+		raw := mustJSON("10.00")
 		_, err = ia.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: price.ID.String(), EntityID: "p1",
 			TypeDefinitionID: product.ID.String(), Value: raw,

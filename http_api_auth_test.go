@@ -15,7 +15,7 @@ import (
 // account builds a file-backed service account and the bearer token that
 // authenticates as it. Secrets are stored as hex(sha256(secret)), exactly as
 // the JSON account file holds them.
-func account(id, name, tenant string, scopes []serviceaccount.Scope, fieldPerms map[string]string) (serviceaccount.Account, string) {
+func account(id, name, tenant string, scopes []serviceaccount.Scope, fieldPerms map[string]string) (acct serviceaccount.Account, token string) {
 	secret := "s3cret-" + id
 	return serviceaccount.Account{
 		ID:               id,
@@ -103,12 +103,12 @@ func TestHTTPAuthentication(t *testing.T) {
 				So(resp.object(t)["tenant_id"], ShouldEqual, "acme")
 			})
 
-			Convey("And the audit trail names the account, not the system", func() {
+			Convey("Then the audit trail names the account, not the system", func() {
 				log := a.as(writerToken).get("/api/v1/activity")
 				So(log.Status, ShouldEqual, http.StatusOK)
 				items := log.items(t)
 				So(len(items), ShouldEqual, 1)
-				So(items[0].(map[string]any)["actor"], ShouldContainSubstring, "writer")
+				So(as[map[string]any](items[0])["actor"], ShouldContainSubstring, "writer")
 			})
 		})
 
@@ -143,10 +143,10 @@ func TestHTTPAuthentication(t *testing.T) {
 				So(theirs.object(t)["tenant_id"], ShouldEqual, "globex")
 			})
 
-			Convey("And neither tenant can see the other's type", func() {
+			Convey("Then neither tenant can see the other's type", func() {
 				ours := multi.as(writerToken).get("/api/v1/type-definitions")
 				So(len(ours.items(t)), ShouldEqual, 1)
-				So(ours.items(t)[0].(map[string]any)["display_name"], ShouldEqual, "Ours")
+				So(as[map[string]any](ours.items(t)[0])["display_name"], ShouldEqual, "Ours")
 
 				So(multi.as(otherToken).get("/api/v1/type-definitions/"+mine.str(t, "id")).Status,
 					ShouldEqual, http.StatusNotFound)
@@ -197,7 +197,7 @@ func TestHTTPAdminScopedRoutes(t *testing.T) {
 				So(resp.errorMessage(), ShouldContainSubstring, "missing scope admin")
 			})
 
-			Convey("And the entity's data survives the refused call", func() {
+			Convey("Then the entity's data survives the refused call", func() {
 				values := a.as(writerToken).get("/api/v1/entities/" + typeID + "/sku-1/values")
 				So(len(values.items(t)), ShouldEqual, 1)
 			})
@@ -284,14 +284,14 @@ func TestHTTPFieldPermissions(t *testing.T) {
 				So(resp.Status, ShouldEqual, http.StatusOK)
 				visible := map[string]bool{}
 				for _, it := range resp.items(t) {
-					visible[it.(map[string]any)["attribute_definition_id"].(string)] = true
+					visible[as[string](as[map[string]any](it)["attribute_definition_id"])] = true
 				}
 				So(visible[nameID], ShouldBeTrue)
 				So(visible[notesID], ShouldBeTrue)
 				So(visible[costID], ShouldBeFalse)
 			})
 
-			Convey("And the hidden value never appears in the raw body", func() {
+			Convey("Then the hidden value never appears in the raw body", func() {
 				So(string(resp.Body), ShouldNotContainSubstring, "4.25")
 			})
 		})
@@ -309,7 +309,7 @@ func TestHTTPFieldPermissions(t *testing.T) {
 				So(string(resp.Body), ShouldContainSubstring, `"attribute":"name"`)
 
 				stored := admin.get("/api/v1/values?attribute_definition_id=" + nameID)
-				So(stored.items(t)[0].(map[string]any)["value"], ShouldEqual, "Widget")
+				So(as[map[string]any](stored.items(t)[0])["value"], ShouldEqual, "Widget")
 			})
 		})
 
@@ -401,7 +401,7 @@ func TestHTTPRateLimiting(t *testing.T) {
 			open := newAPI(t, flexitype.APIConfig{Accounts: accounts})
 
 			Convey("Then requests are never throttled", func() {
-				for i := 0; i < 5; i++ {
+				for range 5 {
 					So(open.as(firstToken).get("/api/v1/features").Status, ShouldEqual, http.StatusOK)
 				}
 			})
@@ -581,7 +581,7 @@ func TestFailedAuthIsRateLimited(t *testing.T) {
 
 		Convey("When a burst of bad credentials arrives", func() {
 			statuses := map[int]int{}
-			for i := 0; i < 20; i++ {
+			for range 20 {
 				statuses[a.as("ft_01KXREADER0000000000000000_wrong").get("/api/v1/type-definitions").Status]++
 			}
 
@@ -614,7 +614,7 @@ func TestFailedAuthIsRateLimited(t *testing.T) {
 
 		Convey("When a burst of authenticated requests arrives from one address", func() {
 			statuses := map[int]int{}
-			for i := 0; i < 20; i++ {
+			for range 20 {
 				statuses[a.as(readerToken).get("/api/v1/type-definitions").Status]++
 			}
 

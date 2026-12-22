@@ -4,10 +4,23 @@
 package valueobjects
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errInvalidTenantID = errors.New("invalid tenant ID")
+	errEntityIDExceeds = errors.New("entity ID exceeds")
+)
+
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errEntityIDMustNotBe = errors.New("entity ID must not be empty")
 )
 
 // TypeDefinitionID identifies a type definition.
@@ -226,7 +239,7 @@ func ParseTenantID(s string) (TenantID, error) {
 		return DefaultTenant, nil
 	}
 	if !tenantPattern.MatchString(s) {
-		return "", fmt.Errorf("invalid tenant ID %q: must match %s", s, tenantPattern)
+		return "", xerr.New(errInvalidTenantID, "invalid tenant ID %q: must match %s", s, tenantPattern)
 	}
 	return TenantID(s), nil
 }
@@ -247,10 +260,10 @@ const maxEntityIDLength = 255
 // ParseEntityID validates a consumer entity identifier.
 func ParseEntityID(s string) (EntityID, error) {
 	if s == "" {
-		return "", fmt.Errorf("entity ID must not be empty")
+		return "", errEntityIDMustNotBe
 	}
 	if len(s) > maxEntityIDLength {
-		return "", fmt.Errorf("entity ID exceeds %d characters", maxEntityIDLength)
+		return "", xerr.New(errEntityIDExceeds, "entity ID exceeds %d characters", maxEntityIDLength)
 	}
 	return EntityID(s), nil
 }

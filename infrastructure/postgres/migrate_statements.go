@@ -1,9 +1,10 @@
 package postgres
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
 )
 
 // extensionName bounds what requires-extension accepts. The name reaches a
@@ -54,7 +55,7 @@ type migrationDirectives struct {
 // default.
 func parseDirectives(name, body string) (migrationDirectives, error) {
 	var d migrationDirectives
-	for _, line := range strings.Split(body, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		line = strings.TrimSpace(line)
 		// STOP at the first statement. The contract above says directives
 		// live in the header, and scanning the whole file made any prose
@@ -71,7 +72,7 @@ func parseDirectives(name, body string) (migrationDirectives, error) {
 		if extension, ok := strings.CutPrefix(directive, "requires-extension"); ok {
 			extension = strings.TrimSpace(extension)
 			if !extensionName.MatchString(extension) {
-				return d, fmt.Errorf(
+				return d, xerr.New(errMigration,
 					"migration %s: requires-extension needs one plain extension name, got %q", name, extension)
 			}
 			d.RequiresExtension = extension
@@ -81,7 +82,7 @@ func parseDirectives(name, body string) (migrationDirectives, error) {
 		case "no-transaction":
 			d.NoTransaction = true
 		default:
-			return d, fmt.Errorf("migration %s: unknown directive %q", name, line)
+			return d, xerr.New(errMigration, "migration %s: unknown directive %q", name, line)
 		}
 	}
 	return d, nil
@@ -99,66 +100,23 @@ func parseDirectives(name, body string) (migrationDirectives, error) {
 // line comments.
 func splitStatements(body string) []string {
 	var (
-		out       []string
-		cur       strings.Builder
-		inSingle  bool
-		inComment bool
-		dollarTag string // non-empty while inside a dollar-quoted body
+		out []string
+		cur strings.Builder
 	)
-	runes := []rune(body)
-	for i := 0; i < len(runes); i++ {
-		c := runes[i]
-
-		if inComment {
-			cur.WriteRune(c)
-			if c == '\n' {
-				inComment = false
-			}
-			continue
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
 		}
-		if dollarTag != "" {
-			if tag, ok := dollarQuoteAt(runes, i); ok && tag == dollarTag {
-				cur.WriteString(tag)
-				i += len([]rune(tag)) - 1
-				dollarTag = ""
-				continue
-			}
-			cur.WriteRune(c)
-			continue
-		}
-		if inSingle {
-			cur.WriteRune(c)
-			if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-
-		switch {
-		case c == '-' && i+1 < len(runes) && runes[i+1] == '-':
-			inComment = true
-			cur.WriteRune(c)
-		case c == '\'':
-			inSingle = true
-			cur.WriteRune(c)
-		case c == ';':
-			if s := strings.TrimSpace(cur.String()); s != "" {
-				out = append(out, s)
-			}
-			cur.Reset()
-		default:
-			if tag, ok := dollarQuoteAt(runes, i); ok {
-				dollarTag = tag
-				cur.WriteString(tag)
-				i += len([]rune(tag)) - 1
-				continue
-			}
-			cur.WriteRune(c)
-		}
+		cur.Reset()
 	}
-	if s := strings.TrimSpace(cur.String()); s != "" {
-		out = append(out, s)
-	}
+	scanSQL(body, func(kind sqlSpanKind, text string) {
+		if kind == spanSeparator {
+			flush()
+			return
+		}
+		cur.WriteString(text)
+	})
+	flush()
 	return out
 }
 
@@ -173,59 +131,74 @@ func splitStatements(body string) []string {
 // It shares the scanner's rules: a line comment ends at the newline, and
 // neither a single-quoted literal nor a dollar-quoted body starts one.
 func stripComments(body string) string {
-	var (
-		out       strings.Builder
-		inSingle  bool
-		inComment bool
-		dollarTag string
-	)
+	var out strings.Builder
+	scanSQL(body, func(kind sqlSpanKind, text string) {
+		if kind != spanComment {
+			out.WriteString(text)
+		}
+	})
+	return out.String()
+}
+
+// sqlSpanKind is the kind of one span of SQL text.
+type sqlSpanKind int
+
+const (
+	// spanCode is SQL text: one rune, a whole single-quoted literal, or a
+	// whole dollar-quoted body.
+	spanCode sqlSpanKind = iota
+	// spanComment is a line comment, from "--" up to but not including the
+	// newline that ends it.
+	spanComment
+	// spanSeparator is a top-level semicolon.
+	spanSeparator
+)
+
+// scanSQL cuts body into spans and calls emit for each span in order. The
+// spans together are exactly body.
+//
+// A semicolon is a separator only at the top level: not in a single-quoted
+// literal, a dollar-quoted body (including a tagged one such as $fn$) or a
+// line comment. A literal or a dollar-quoted body does not start a comment.
+func scanSQL(body string, emit func(kind sqlSpanKind, text string)) {
 	runes := []rune(body)
-	for i := 0; i < len(runes); i++ {
-		c := runes[i]
+	for i := 0; i < len(runes); {
+		n, kind := sqlSpanAt(runes, i)
+		emit(kind, string(runes[i:i+n]))
+		i += n
+	}
+}
 
-		if inComment {
-			if c == '\n' {
-				inComment = false
-				out.WriteRune(c)
-			}
-			continue
+// sqlSpanAt returns the length and kind of the span that starts at i. An
+// unterminated literal, body or comment runs to the end of the text.
+func sqlSpanAt(runes []rune, i int) (int, sqlSpanKind) {
+	switch c := runes[i]; {
+	case c == '-' && i+1 < len(runes) && runes[i+1] == '-':
+		end := i + 2
+		for end < len(runes) && runes[end] != '\n' {
+			end++
 		}
-		if dollarTag != "" {
-			if tag, ok := dollarQuoteAt(runes, i); ok && tag == dollarTag {
-				out.WriteString(tag)
-				i += len([]rune(tag)) - 1
-				dollarTag = ""
-				continue
-			}
-			out.WriteRune(c)
-			continue
+		return end - i, spanComment
+	case c == '\'':
+		end := i + 1
+		for end < len(runes) && runes[end] != '\'' {
+			end++
 		}
-		if inSingle {
-			out.WriteRune(c)
-			if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-
-		switch {
-		case c == '-' && i+1 < len(runes) && runes[i+1] == '-':
-			inComment = true
-			i++
-		case c == '\'':
-			inSingle = true
-			out.WriteRune(c)
-		default:
-			if tag, ok := dollarQuoteAt(runes, i); ok {
-				dollarTag = tag
-				out.WriteString(tag)
-				i += len([]rune(tag)) - 1
-				continue
-			}
-			out.WriteRune(c)
+		return min(end+1, len(runes)) - i, spanCode
+	case c == ';':
+		return 1, spanSeparator
+	}
+	tag, ok := dollarQuoteAt(runes, i)
+	if !ok {
+		return 1, spanCode
+	}
+	width := len([]rune(tag))
+	for end := i + width; end < len(runes); end++ {
+		if closing, ok := dollarQuoteAt(runes, end); ok && closing == tag {
+			return end + width - i, spanCode
 		}
 	}
-	return out.String()
+	return len(runes) - i, spanCode
 }
 
 // dollarQuoteAt reports whether a dollar-quote delimiter starts at i, and
@@ -256,7 +229,7 @@ func dollarQuoteAt(runes []rune, i int) (string, bool) {
 // comments and whitespace. Sending one is harmless but produces a confusing
 // "empty query" in logs, so the runner skips it.
 func statementIsEmpty(stmt string) bool {
-	for _, line := range strings.Split(stmt, "\n") {
+	for line := range strings.SplitSeq(stmt, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" && !strings.HasPrefix(line, "--") {
 			return false

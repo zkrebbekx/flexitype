@@ -19,7 +19,7 @@ func Ancestors(ctx context.Context, repo domaintypedef.Repository, t *domaintype
 	seen := map[string]bool{t.ID().String(): true}
 
 	current := t
-	for depth := 0; depth < maxHierarchyDepth; depth++ {
+	for range maxHierarchyDepth {
 		parentID := current.ExtendsID()
 		if parentID == nil {
 			return out, nil

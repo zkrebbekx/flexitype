@@ -42,7 +42,7 @@ func newTestStore(t *testing.T) *Store {
 		t.Fatalf("open database: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if _, err := db.Exec("DROP SCHEMA IF EXISTS " + testSchema + " CASCADE"); err != nil {
+	if _, err := db.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+testSchema+" CASCADE"); err != nil {
 		t.Fatalf("drop test schema: %v", err)
 	}
 	store := NewStore(db, testSchema)
@@ -65,7 +65,7 @@ type merchantAccount struct {
 // Real accounts rather than anonymous access: a token IS a tenant in
 // flexitype, and tenant separation is the property these tests are about. An
 // anonymous service would put every merchant in one tenant and prove nothing.
-func newFlexitype(t *testing.T, tenants ...string) (string, map[string]merchantAccount) {
+func newFlexitype(t *testing.T, tenants ...string) (baseURL string, merchants map[string]merchantAccount) {
 	t.Helper()
 	accounts := make([]serviceaccount.Account, 0, len(tenants))
 	out := map[string]merchantAccount{}
@@ -100,7 +100,8 @@ func seedMerchant(t *testing.T, store *Store, baseURL string, acct merchantAccou
 	if err != nil {
 		t.Fatalf("build client: %v", err)
 	}
-	if _, err := c.Schema().ApplyTemplate(context.Background(), "ecommerce"); err != nil {
+	_, err = c.Schema().ApplyTemplate(context.Background(), "ecommerce")
+	if err != nil {
 		t.Fatalf("apply template to %s: %v", acct.tenant, err)
 	}
 	err = store.UpsertMerchant(context.Background(), Merchant{
@@ -141,7 +142,8 @@ func typeID(t *testing.T, c *client.Client, internalName string) string {
 	if err != nil {
 		t.Fatalf("list types: %v", err)
 	}
-	for _, item := range page.Items {
+	for i := range page.Items {
+		item := &page.Items[i]
 		if item.InternalName == internalName {
 			return item.ID
 		}
@@ -158,7 +160,8 @@ func attrID(t *testing.T, c *client.Client, typeDefID, name string) string {
 	if err != nil {
 		t.Fatalf("effective attributes: %v", err)
 	}
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		if a.Attribute.InternalName == name {
 			return a.Attribute.ID
 		}

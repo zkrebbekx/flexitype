@@ -2,7 +2,6 @@ package flexitype_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -50,7 +49,7 @@ func TestScopedValuesParityPostgres(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		set := func(entity, locale, channel, v string) error {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: desc.ID.String(), EntityID: entity, TypeDefinitionID: typeID,
 				Locale: locale, Channel: channel, Value: raw,
@@ -79,7 +78,7 @@ func TestScopedValuesParityPostgres(t *testing.T) {
 		})
 
 		Convey("When a scope is set on a non-localizable attribute", func() {
-			raw, _ := json.Marshal("ABC")
+			raw := mustJSON("ABC")
 			_, err := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: sku.ID.String(), EntityID: "p1", TypeDefinitionID: typeID,
 				Locale: "en", Value: raw,
@@ -119,7 +118,7 @@ func TestScopedValuesParityPostgres(t *testing.T) {
 			})
 			So(err, ShouldBeNil)
 			setCode := func(entity, locale, v string) error {
-				raw, _ := json.Marshal(v)
+				raw := mustJSON(v)
 				_, e := it.Values().Set(ctx, appvalue.SetInput{
 					AttributeDefinitionID: code.ID.String(), EntityID: entity, TypeDefinitionID: typeID,
 					Locale: locale, Value: raw,

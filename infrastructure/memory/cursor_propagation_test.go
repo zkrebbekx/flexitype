@@ -44,7 +44,7 @@ func TestCursorRejectionPropagatesInMemory(t *testing.T) {
 	Convey("Given an empty in-memory store and a cursor no list can use", t, func() {
 		store := memory.NewStore()
 		repos := store.Repositories()
-		values := repos.Values.(application.ValueReader)
+		values := as[application.ValueReader](repos.Values)
 
 		Convey("When each id-ordered list is asked for a page", func() {
 			Convey("Then every one of them returns a validation error", func() {
@@ -107,7 +107,7 @@ func TestCursorRejectionPropagatesInMemory(t *testing.T) {
 				rejected(err)
 			})
 
-			Convey("And the activity log rejects it too", func() {
+			Convey("Then the activity log rejects it too", func() {
 				_, _, err := store.ActivityLog().List(ctx,
 					activity.Filter{TenantID: tenantA}, badTime)
 				rejected(err)

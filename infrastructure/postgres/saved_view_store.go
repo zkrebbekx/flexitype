@@ -57,8 +57,11 @@ func (r savedViewRow) toView() (savedview.View, error) {
 }
 
 func (s *savedViewStore) Create(ctx context.Context, v savedview.View) error {
-	cols, _ := json.Marshal(v.Columns)
-	_, err := s.q.ExecContext(ctx, bind(
+	cols, err := json.Marshal(v.Columns)
+	if err != nil {
+		return fmt.Errorf("encode columns: %w", err)
+	}
+	_, err = s.q.ExecContext(ctx, bind(
 		`INSERT INTO flexitype_saved_view
 		   (id, tenant_id, name, root_type, query, columns, sort, created_at, updated_at, version)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
@@ -83,7 +86,10 @@ func (s *savedViewStore) Create(ctx context.Context, v savedview.View) error {
 // Update is a compare-and-swap on version: a caller holding a stale read gets
 // a conflict rather than overwriting whatever landed in between.
 func (s *savedViewStore) Update(ctx context.Context, v savedview.View) error {
-	cols, _ := json.Marshal(v.Columns)
+	cols, err := json.Marshal(v.Columns)
+	if err != nil {
+		return fmt.Errorf("encode columns: %w", err)
+	}
 	res, err := s.q.ExecContext(ctx, bind(
 		`UPDATE flexitype_saved_view
 		    SET name = ?, root_type = ?, query = ?, columns = ?, sort = ?, updated_at = ?,
@@ -149,13 +155,15 @@ func (s *savedViewStore) Get(ctx context.Context, tenant valueobjects.TenantID, 
 
 func (s *savedViewStore) List(ctx context.Context, tenant valueobjects.TenantID) ([]savedview.View, error) {
 	var rows []savedViewRow
-	if err := s.q.SelectContext(ctx, &rows, bind(
+	err := s.q.SelectContext(ctx, &rows, bind(
 		`SELECT id, tenant_id, name, root_type, query, columns, sort, created_at, updated_at, version
-		 FROM flexitype_saved_view WHERE tenant_id = ? ORDER BY name`), tenant.String()); err != nil {
+		 FROM flexitype_saved_view WHERE tenant_id = ? ORDER BY name`), tenant.String())
+	if err != nil {
 		return nil, fmt.Errorf("list saved views: %w", err)
 	}
 	out := make([]savedview.View, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		v, err := r.toView()
 		if err != nil {
 			return nil, err

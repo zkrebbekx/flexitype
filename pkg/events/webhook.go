@@ -7,10 +7,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errWebhook = errors.New("webhook")
 )
 
 // Signature headers sent with every webhook delivery. The signature is
@@ -44,6 +52,9 @@ type webhookHandler struct {
 	name   string
 	cfg    WebhookConfig
 	client *http.Client
+	// now stamps the signature timestamp, which a receiver checks for
+	// freshness, so it is the real wall clock.
+	now func() time.Time
 }
 
 // NewWebhookHandler delivers envelopes as signed JSON POSTs. Consumers
@@ -53,7 +64,7 @@ func NewWebhookHandler(name string, cfg WebhookConfig) Handler {
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &webhookHandler{name: name, cfg: cfg, client: client}
+	return &webhookHandler{name: name, cfg: cfg, client: client, now: time.Now}
 }
 
 func (w *webhookHandler) Name() string { return w.name }
@@ -75,7 +86,7 @@ func (w *webhookHandler) Handle(ctx context.Context, env Envelope) error {
 		req.Header.Set(k, v)
 	}
 	if w.cfg.Secret != "" {
-		ts := time.Now().UTC().Format(time.RFC3339)
+		ts := w.now().UTC().Format(time.RFC3339)
 		req.Header.Set(HeaderTimestamp, ts)
 		req.Header.Set(HeaderSignature, Sign(w.cfg.Secret, ts, body))
 	}
@@ -90,7 +101,7 @@ func (w *webhookHandler) Handle(ctx context.Context, env Envelope) error {
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("webhook %s returned status %d", w.cfg.URL, resp.StatusCode)
+		return xerr.New(errWebhook, "webhook %s returned status %d", w.cfg.URL, resp.StatusCode)
 	}
 	return nil
 }
@@ -99,9 +110,9 @@ func (w *webhookHandler) Handle(ctx context.Context, env Envelope) error {
 // The timestamp is the RFC 3339 value sent in HeaderTimestamp.
 func Sign(secret, timestamp string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(timestamp))
-	mac.Write([]byte("."))
-	mac.Write(body)
+	_, _ = mac.Write([]byte(timestamp))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write(body)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 

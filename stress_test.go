@@ -25,6 +25,7 @@
 // House style is goconvey Given/When/Then, but this is a load harness rather
 // than a behavioural unit test: a plain testing.T with timing and logging is
 // the right shape here, so it is deliberately NOT expressed as G/W/T.
+
 package flexitype_test
 
 import (
@@ -37,7 +38,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
-	"sort"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -174,7 +175,7 @@ func TestStress(t *testing.T) {
 		"idx_flexitype_attribute_value_trgm",
 		"idx_flexitype_attribute_value_trgm_lower",
 	} {
-		if _, err := pool.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
+		if _, err := pool.ExecContext(context.Background(), "DROP INDEX IF EXISTS "+idx); err != nil {
 			t.Fatalf("drop index %s: %v", idx, err)
 		}
 	}
@@ -184,14 +185,15 @@ func TestStress(t *testing.T) {
 	// once per value row and would dominate the seed, so disable it for the load
 	// and rebuild the projection in one grouped INSERT afterwards — the same
 	// trade-off as dropping the trigram GIN indexes above.
-	if _, err := pool.Exec(
+	_, ferr := pool.ExecContext(context.Background(),
 		// Migration 000022 replaced the one row-level trigger with three
 		// statement-level ones, and this harness still named the old one — so
 		// it has failed at startup ever since, which is why no measured
 		// numbers were ever published. ALL disables every user trigger on the
 		// table, which is what the seed wants and does not go stale again.
-		"ALTER TABLE flexitype_attribute_value DISABLE TRIGGER USER"); err != nil {
-		t.Fatalf("disable entity-summary trigger: %v", err)
+		"ALTER TABLE flexitype_attribute_value DISABLE TRIGGER USER")
+	if ferr != nil {
+		t.Fatalf("disable entity-summary trigger: %v", ferr)
 	}
 
 	// ---- SEED ----
@@ -206,20 +208,22 @@ func TestStress(t *testing.T) {
 
 	// Re-enable the trigger (so post-seed CRUD scenarios keep the projection in
 	// sync) and backfill the summary once over the freshly loaded values.
-	if _, err := pool.Exec(
-		"ALTER TABLE flexitype_attribute_value ENABLE TRIGGER USER"); err != nil {
-		t.Fatalf("enable entity-summary trigger: %v", err)
+	_, ferr = pool.ExecContext(context.Background(),
+		"ALTER TABLE flexitype_attribute_value ENABLE TRIGGER USER")
+	if ferr != nil {
+		t.Fatalf("enable entity-summary trigger: %v", ferr)
 	}
 	t.Log("seed: backfilling flexitype_entity_summary...")
-	if _, err := pool.Exec(
+	_, ferr = pool.ExecContext(context.Background(),
 		`INSERT INTO flexitype_entity_summary
 		     (tenant_id, type_definition_id, entity_id, value_count, last_updated_at)
 		 SELECT tenant_id, type_definition_id, entity_id, count(*), max(updated_at)
 		   FROM flexitype_attribute_value
 		  WHERE archived_at IS NULL
 		  GROUP BY tenant_id, type_definition_id, entity_id
-		 ON CONFLICT (tenant_id, type_definition_id, entity_id) DO NOTHING`); err != nil {
-		t.Fatalf("backfill entity summary: %v", err)
+		 ON CONFLICT (tenant_id, type_definition_id, entity_id) DO NOTHING`)
+	if ferr != nil {
+		t.Fatalf("backfill entity summary: %v", ferr)
 	}
 
 	t.Log("seed: ANALYZE...")
@@ -229,7 +233,7 @@ func TestStress(t *testing.T) {
 		"flexitype_attribute_value",
 		"flexitype_entity_summary",
 	} {
-		if _, err := pool.Exec("ANALYZE " + tbl); err != nil {
+		if _, err := pool.ExecContext(context.Background(), "ANALYZE "+tbl); err != nil {
 			t.Fatalf("analyze %s: %v", tbl, err)
 		}
 	}
@@ -266,7 +270,8 @@ func TestStress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cpu profile: %v", err)
 	}
-	if err := pprof.StartCPUProfile(cpuFile); err != nil {
+	err = pprof.StartCPUProfile(cpuFile)
+	if err != nil {
 		t.Fatalf("start cpu profile: %v", err)
 	}
 
@@ -279,7 +284,8 @@ func TestStress(t *testing.T) {
 	pprof.StopCPUProfile()
 	_ = cpuFile.Close()
 
-	runtime.GC()
+	// The heap profile should show live memory only, so collect first.
+	runtime.GC() //nolint:revive // call-to-gc: deliberate, see above.
 	heapFile, err := os.Create(heapPath)
 	if err != nil {
 		t.Fatalf("create heap profile: %v", err)
@@ -311,14 +317,9 @@ func TestStress(t *testing.T) {
 // several chains reach cfg.Depth levels. Each root also gets the canonical
 // attribute set, inherited by its whole subtree.
 func buildTypeGraph(ctx context.Context, t *testing.T, svc *flexitype.Service, cfg stressConfig) typeGraph {
+	t.Helper()
 	it := svc.Interactors(ctx)
-	numRoots := 20
-	if cfg.Types < numRoots {
-		numRoots = cfg.Types
-	}
-	if numRoots < 1 {
-		numRoots = 1
-	}
+	numRoots := max(min(cfg.Types, 20), 1)
 
 	g := typeGraph{}
 	mkType := func(idx int, extendsID string, depth, rootIndex int) int {
@@ -338,7 +339,7 @@ func buildTypeGraph(ctx context.Context, t *testing.T, svc *flexitype.Service, c
 	}
 
 	// Roots (depth 1) + their canonical attributes.
-	for r := 0; r < numRoots; r++ {
+	for r := range numRoots {
 		ri := mkType(r, "", 1, r)
 		g.roots = append(g.roots, ri)
 		g.canon = append(g.canon, makeCanonical(ctx, t, it, g.nodes[ri].id))
@@ -372,6 +373,7 @@ func buildTypeGraph(ctx context.Context, t *testing.T, svc *flexitype.Service, c
 
 // makeCanonical creates the 7 canonical attributes on a root type.
 func makeCanonical(ctx context.Context, t *testing.T, it *application.Interactors, typeID string) rootCanon {
+	t.Helper()
 	mk := func(name, dt string) attrRef {
 		snap, err := it.Attributes().Create(ctx, appattribute.CreateInput{
 			TypeDefinitionID: typeID, InternalName: name, DisplayName: name, DataType: dt,
@@ -397,6 +399,7 @@ func makeCanonical(ctx context.Context, t *testing.T, it *application.Interactor
 // not written as values; they widen the effective-attribute sets that the bind
 // / GraphQL-schema-build paths must walk.
 func seedAttributes(ctx context.Context, t *testing.T, svc *flexitype.Service, cfg stressConfig, g typeGraph) {
+	t.Helper()
 	it := svc.Interactors(ctx)
 	canonicalCount := len(g.roots) * 7
 	extra := cfg.Attrs - canonicalCount
@@ -404,27 +407,34 @@ func seedAttributes(ctx context.Context, t *testing.T, svc *flexitype.Service, c
 		return
 	}
 	dtypes := []string{"string", "integer", "float", "bool", "decimal", "date"}
-	for i := 0; i < extra; i++ {
+	for i := range extra {
 		node := g.nodes[i%len(g.nodes)]
 		dt := dtypes[i%len(dtypes)]
-		if _, err := it.Attributes().Create(ctx, appattribute.CreateInput{
+		_, ferr := it.Attributes().Create(ctx, appattribute.CreateInput{
 			TypeDefinitionID: node.id,
 			InternalName:     "x" + strconv.Itoa(i),
 			DisplayName:      "X" + strconv.Itoa(i),
 			DataType:         dt,
-		}); err != nil {
-			t.Fatalf("create extra attr %d: %v", i, err)
+		})
+		if ferr != nil {
+			t.Fatalf("create extra attr %d: %v", i, ferr)
 		}
 	}
 }
 
 // ---- seeding: entities via COPY ----
 
-var valueCopyCols = []string{
-	"id", "tenant_id", "type_definition_id", "attribute_definition_id", "entity_id",
-	"data_type", "value_bool", "value_int", "value_float", "value_text", "value_time",
-	"value_json", "definition_version", "created_at", "updated_at",
+// valueCopyCols is the column list of the COPY, in row order.
+func valueCopyCols() []string {
+	return []string{
+		"id", "tenant_id", "type_definition_id", "attribute_definition_id", "entity_id",
+		"data_type", "value_bool", "value_int", "value_float", "value_text", "value_time",
+		"value_json", "definition_version", "created_at", "updated_at",
+	}
 }
+
+// valueColCount is len(valueCopyCols()).
+const valueColCount = 15
 
 const copyBatchRows = 100_000
 
@@ -434,7 +444,9 @@ const copyBatchRows = 100_000
 // generated deterministically so predicate selectivity is known.
 func bulkSeedEntities(t *testing.T, pool interface {
 	Begin() (*sql.Tx, error)
-}, cfg stressConfig, g typeGraph) int {
+}, cfg stressConfig, g typeGraph,
+) int {
+	t.Helper()
 	if len(g.leaves) == 0 || cfg.Entities <= 0 || cfg.ValuesPerEntity <= 0 {
 		return 0
 	}
@@ -449,14 +461,14 @@ func bulkSeedEntities(t *testing.T, pool interface {
 		if err != nil {
 			t.Fatalf("begin copy txn: %v", err)
 		}
-		//nolint:staticcheck // pq.CopyIn (the COPY query builder) is the required bulk-load path for this harness (issue #212).
-		stmt, err = txn.Prepare(pq.CopyIn("flexitype_attribute_value", valueCopyCols...))
+		//nolint:staticcheck,sqlclosecheck // pq.CopyIn (the COPY query builder) is the required bulk-load path for this harness (issue #212); flush closes the statement.
+		stmt, err = txn.PrepareContext(context.Background(), pq.CopyIn("flexitype_attribute_value", valueCopyCols()...))
 		if err != nil {
 			t.Fatalf("prepare copy: %v", err)
 		}
 	}
 	flush := func() {
-		if _, err := stmt.Exec(); err != nil { // no-arg Exec flushes the COPY
+		if _, err := stmt.ExecContext(context.Background()); err != nil { // no-arg Exec flushes the COPY
 			t.Fatalf("copy flush: %v", err)
 		}
 		if err := stmt.Close(); err != nil {
@@ -473,7 +485,7 @@ func bulkSeedEntities(t *testing.T, pool interface {
 		if rowsInBatch == 0 {
 			openBatch()
 		}
-		if _, err := stmt.Exec(row...); err != nil {
+		if _, err := stmt.ExecContext(context.Background(), row...); err != nil {
 			t.Fatalf("copy exec: %v", err)
 		}
 		rowsInBatch++
@@ -545,7 +557,7 @@ func bulkSeedEntities(t *testing.T, pool interface {
 // baseRow builds a value row with the always-present columns filled and every
 // typed value column NULL; callers set the one column matching the data type.
 func baseRow(typeID, entityID string, ts time.Time) []any {
-	row := make([]any, len(valueCopyCols))
+	row := make([]any, valueColCount)
 	setCol(row, "id", ulid.New().String())
 	setCol(row, "tenant_id", string(valueobjects.DefaultTenant))
 	setCol(row, "type_definition_id", typeID)
@@ -555,16 +567,46 @@ func baseRow(typeID, entityID string, ts time.Time) []any {
 	return row
 }
 
-var valueColIndex = func() map[string]int {
-	m := make(map[string]int, len(valueCopyCols))
-	for i, c := range valueCopyCols {
-		m[c] = i
+// valueColIndex is the position of col in valueCopyCols. A switch keeps the
+// per-cell lookup free of allocation: the seed calls it for every value.
+func valueColIndex(col string) int {
+	switch col {
+	case "id":
+		return 0
+	case "tenant_id":
+		return 1
+	case "type_definition_id":
+		return 2
+	case "attribute_definition_id":
+		return 3
+	case "entity_id":
+		return 4
+	case "data_type":
+		return 5
+	case "value_bool":
+		return 6
+	case "value_int":
+		return 7
+	case "value_float":
+		return 8
+	case "value_text":
+		return 9
+	case "value_time":
+		return 10
+	case "value_json":
+		return 11
+	case "definition_version":
+		return 12
+	case "created_at":
+		return 13
+	case "updated_at":
+		return 14
 	}
-	return m
-}()
+	panic("stress: unknown column " + col)
+}
 
 func setCol(row []any, col string, v any) {
-	row[valueColIndex[col]] = v
+	row[valueColIndex(col)] = v
 }
 
 // ---- timed scenarios ----
@@ -575,11 +617,12 @@ type timing struct {
 }
 
 func (ti timing) report(t *testing.T, extra string) {
+	t.Helper()
 	if len(ti.durs) == 0 {
 		return
 	}
 	sorted := append([]time.Duration(nil), ti.durs...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	slices.Sort(sorted)
 	p50 := sorted[len(sorted)*50/100]
 	p95 := sorted[min(len(sorted)-1, len(sorted)*95/100)]
 	if len(sorted) == 1 {
@@ -594,7 +637,7 @@ func (ti timing) report(t *testing.T, extra string) {
 
 func timeN(n int, fn func()) timing {
 	ti := timing{durs: make([]time.Duration, 0, n)}
-	for i := 0; i < n; i++ {
+	for range n {
 		s := time.Now()
 		fn()
 		ti.durs = append(ti.durs, time.Since(s))
@@ -603,6 +646,7 @@ func timeN(n int, fn func()) timing {
 }
 
 func runCRUD(ctx context.Context, t *testing.T, svc *flexitype.Service, g typeGraph, leaf typeNode) {
+	t.Helper()
 	t.Log("SCENARIO: CRUD (create / read / update / delete a single entity)")
 	it := svc.Interactors(ctx)
 	canon := g.canon[leaf.rootIndex]
@@ -613,13 +657,14 @@ func runCRUD(ctx context.Context, t *testing.T, svc *flexitype.Service, g typeGr
 	// canonical attributes are declared on the root).
 	create := timeN(20, func() {
 		for i, ref := range []attrRef{canon.intA, canon.intB} {
-			if _, err := it.Values().Set(ctx, appvalue.SetInput{
+			_, ferr := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: ref.id,
 				TypeDefinitionID:      leaf.id,
 				EntityID:              entity,
 				Value:                 json.RawMessage(strconv.Itoa(7 + i)),
-			}); err != nil {
-				t.Fatalf("crud create set: %v", err)
+			})
+			if ferr != nil {
+				t.Fatalf("crud create set: %v", ferr)
 			}
 		}
 	})
@@ -633,13 +678,14 @@ func runCRUD(ctx context.Context, t *testing.T, svc *flexitype.Service, g typeGr
 	read.report(t, "(ListByEntity)")
 
 	update := timeN(50, func() {
-		if _, err := it.Values().Set(ctx, appvalue.SetInput{
+		_, ferr := it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: canon.intA.id,
 			TypeDefinitionID:      leaf.id,
 			EntityID:              entity,
 			Value:                 json.RawMessage("42"),
-		}); err != nil {
-			t.Fatalf("crud update: %v", err)
+		})
+		if ferr != nil {
+			t.Fatalf("crud update: %v", ferr)
 		}
 	})
 	update.report(t, "(Set existing)")
@@ -649,11 +695,12 @@ func runCRUD(ctx context.Context, t *testing.T, svc *flexitype.Service, g typeGr
 			t.Fatalf("crud delete: %v", err)
 		}
 		// Re-create so the next delete iteration has something to remove.
-		if _, err := it.Values().Set(ctx, appvalue.SetInput{
+		_, ferr := it.Values().Set(ctx, appvalue.SetInput{
 			AttributeDefinitionID: canon.intA.id, TypeDefinitionID: leaf.id,
 			EntityID: entity, Value: json.RawMessage("1"),
-		}); err != nil {
-			t.Fatalf("crud delete re-seed: %v", err)
+		})
+		if ferr != nil {
+			t.Fatalf("crud delete re-seed: %v", ferr)
 		}
 	})
 	del.report(t, "(RemoveEntity+reseed)")
@@ -661,6 +708,7 @@ func runCRUD(ctx context.Context, t *testing.T, svc *flexitype.Service, g typeGr
 }
 
 func runDeepRead(ctx context.Context, t *testing.T, svc *flexitype.Service, leaf typeNode, entityID string) {
+	t.Helper()
 	t.Log("SCENARIO: deep-hierarchy single-entity read")
 	it := svc.Interactors(ctx)
 
@@ -685,6 +733,7 @@ func runDeepRead(ctx context.Context, t *testing.T, svc *flexitype.Service, leaf
 }
 
 func runListEntities(ctx context.Context, t *testing.T, svc *flexitype.Service, leaf typeNode) {
+	t.Helper()
 	t.Log("SCENARIO: entity listing (per-page aggregation hot path)")
 	it := svc.Interactors(ctx)
 	limit := 20
@@ -717,6 +766,7 @@ func runListEntities(ctx context.Context, t *testing.T, svc *flexitype.Service, 
 }
 
 func runFQL(ctx context.Context, t *testing.T, svc *flexitype.Service, leaf typeNode, rootName string) {
+	t.Helper()
 	t.Log("SCENARIO: FQL (it.Query().Execute)")
 	it := svc.Interactors(ctx)
 
@@ -757,6 +807,7 @@ func runFQL(ctx context.Context, t *testing.T, svc *flexitype.Service, leaf type
 }
 
 func runGraphQL(ctx context.Context, t *testing.T, svc *flexitype.Service, leaf typeNode) {
+	t.Helper()
 	t.Log("SCENARIO: GraphQL (top-level connection, first:20, nested selection)")
 	it := svc.Interactors(ctx)
 	gctx := application.WithInteractors(ctx, it)
@@ -799,12 +850,13 @@ func runGraphQL(ctx context.Context, t *testing.T, svc *flexitype.Service, leaf 
 // ---- pprof helpers ----
 
 func pprofTop(t *testing.T, profile, sampleIndex string) string {
+	t.Helper()
 	args := []string{"tool", "pprof", "-top", "-nodecount=20"}
 	if sampleIndex != "" {
 		args = append(args, "-sample_index="+sampleIndex)
 	}
 	args = append(args, profile)
-	cmd := exec.Command("go", args...)
+	cmd := exec.CommandContext(context.Background(), "go", args...) //nolint:gosec // G702: the operator's own profile path, in an opt-in harness.
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Logf("go tool pprof %v failed: %v\n%s", args, err, out)
@@ -814,7 +866,8 @@ func pprofTop(t *testing.T, profile, sampleIndex string) string {
 }
 
 func writeOut(t *testing.T, path, content string) {
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil { //nolint:gosec // G703: STRESS_OUT is the operator's own directory.
 		t.Logf("write %s: %v", path, err)
 	}
 }

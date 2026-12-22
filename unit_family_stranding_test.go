@@ -28,10 +28,8 @@ import (
 //     omits the omitempty unit_family_id field sends the empty string, which
 //     makes an ordinary edit unpin the family.
 //   - Deleting the family itself, which checked only that it existed.
-func runUnitFamilyStranding(t *testing.T, label string, setup func() *flexitype.Service) {
-	t.Helper()
-
-	Convey("Given a quantity attribute holding a value in a mass family ("+label+")", t, func() {
+func unitFamilyStrandingScenario(setup func() *flexitype.Service) func() {
+	return func() {
 		svc := setup()
 		ctx := uow.WithTenant(context.Background(), valueobjects.DefaultTenant)
 		it := svc.Interactors(ctx)
@@ -66,7 +64,7 @@ func runUnitFamilyStranding(t *testing.T, label string, setup func() *flexitype.
 				So(uerr.Error(), ShouldContainSubstring, "clear the unit family")
 			})
 
-			Convey("And the value is still writable afterwards", func() {
+			Convey("Then the value is still writable afterwards", func() {
 				_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 					AttributeDefinitionID: weight.ID.String(), EntityID: "p1",
 					TypeDefinitionID: product.ID.String(),
@@ -88,7 +86,7 @@ func runUnitFamilyStranding(t *testing.T, label string, setup func() *flexitype.
 				So(de.Details["example_attributes"], ShouldEqual, "weight")
 			})
 
-			Convey("And the value is still writable afterwards", func() {
+			Convey("Then the value is still writable afterwards", func() {
 				_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 					AttributeDefinitionID: weight.ID.String(), EntityID: "p1",
 					TypeDefinitionID: product.ID.String(),
@@ -119,14 +117,14 @@ func runUnitFamilyStranding(t *testing.T, label string, setup func() *flexitype.
 				So(svc.Interactors(ctx).Units().Delete(ctx, spare.ID.String()), ShouldBeNil)
 			})
 		})
-	})
+	}
 }
 
 // TestUnitFamilyStranding runs the scenarios against the in-memory backend.
 func TestUnitFamilyStranding(t *testing.T) {
-	runUnitFamilyStranding(t, "memory", func() *flexitype.Service {
+	Convey("Given a quantity attribute holding a value in a mass family (memory)", t, unitFamilyStrandingScenario(func() *flexitype.Service {
 		return flexitype.NewInMemory()
-	})
+	}))
 }
 
 // TestUnitFamilyStrandingPostgres re-runs them against Postgres, where the
@@ -139,8 +137,8 @@ func TestUnitFamilyStrandingPostgres(t *testing.T) {
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runUnitFamilyStranding(t, "postgres", func() *flexitype.Service {
+	Convey("Given a quantity attribute holding a value in a mass family (postgres)", t, unitFamilyStrandingScenario(func() *flexitype.Service {
 		truncateAll(t, pool)
 		return svc
-	})
+	}))
 }

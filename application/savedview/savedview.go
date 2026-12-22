@@ -15,7 +15,8 @@ import (
 
 func tenantOf(ctx context.Context) valueobjects.TenantID { return uow.TenantFromContext(ctx) }
 
-var namePattern = func(s string) bool { return len(s) >= 1 && len(s) <= 120 }
+// validName reports whether a view name has 1 to 120 bytes.
+func validName(s string) bool { return len(s) >= 1 && len(s) <= 120 }
 
 // View is a saved query over a root type.
 type View struct {
@@ -71,7 +72,7 @@ type Input struct {
 }
 
 func (in Input) validate() error {
-	if !namePattern(in.Name) {
+	if !validName(in.Name) {
 		return domainerrors.NewValidation("name is required (1-120 chars)")
 	}
 	if in.RootType == "" {
@@ -112,34 +113,7 @@ func (i *Interactor) Update(ctx context.Context, rawID string, in Input) (*View,
 	if err != nil {
 		return nil, domainerrors.NewValidation(err.Error())
 	}
-	return i.update(ctx, id, in, 0)
-}
-
-// update writes a view. expectVersion of 0 means "whatever is stored now",
-// which is what a full replace does; Patch passes the version it merged
-// against, so a concurrent write is reported rather than discarded.
-func (i *Interactor) update(ctx context.Context, id ulid.ID, in Input, expectVersion int) (*View, error) {
-	if err := in.validate(); err != nil {
-		return nil, err
-	}
-	existing, err := i.store.Get(ctx, tenantOf(ctx), id)
-	if err != nil {
-		return nil, err
-	}
-	if expectVersion > 0 {
-		existing.Version = expectVersion
-	}
-	existing.Name = in.Name
-	existing.RootType = in.RootType
-	existing.Query = in.Query
-	existing.Columns = normalizeColumns(in.Columns)
-	existing.Sort = in.Sort
-	existing.UpdatedAt = i.now()
-	if err := i.store.Update(ctx, existing); err != nil {
-		return nil, err
-	}
-	existing.Version++
-	return &existing, nil
+	return i.write(ctx, id, in, 0)
 }
 
 // PatchInput is a sparse update: a nil field is left unchanged.
@@ -213,7 +187,7 @@ func (i *Interactor) Patch(ctx context.Context, rawID string, in PatchInput) (*V
 	if in.Version != nil {
 		expect = *in.Version
 	}
-	return i.update(ctx, id, merged, expect)
+	return i.write(ctx, id, merged, expect)
 }
 
 // Get loads one view.
@@ -253,6 +227,33 @@ func (i *Interactor) Delete(ctx context.Context, rawID string) error {
 		return err
 	}
 	return i.store.Delete(ctx, tenantOf(ctx), id)
+}
+
+// write writes a view. expectVersion of 0 means "whatever is stored now",
+// which is what a full replace does; Patch passes the version it merged
+// against, so a concurrent write is reported rather than discarded.
+func (i *Interactor) write(ctx context.Context, id ulid.ID, in Input, expectVersion int) (*View, error) {
+	if err := in.validate(); err != nil {
+		return nil, err
+	}
+	existing, err := i.store.Get(ctx, tenantOf(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	if expectVersion > 0 {
+		existing.Version = expectVersion
+	}
+	existing.Name = in.Name
+	existing.RootType = in.RootType
+	existing.Query = in.Query
+	existing.Columns = normalizeColumns(in.Columns)
+	existing.Sort = in.Sort
+	existing.UpdatedAt = i.now()
+	if err := i.store.Update(ctx, existing); err != nil {
+		return nil, err
+	}
+	existing.Version++
+	return &existing, nil
 }
 
 func normalizeColumns(cols []string) []string {

@@ -82,7 +82,7 @@ func TestProjectorIsIdempotentAndOrderIndependent(t *testing.T) {
 				So(items, ShouldBeEmpty)
 			})
 
-			Convey("And projecting it again is still a no-op", func() {
+			Convey("Then projecting it again is still a no-op", func() {
 				So(projector.Project(ctx, "merchant-a", apparel, "tee-1"), ShouldBeNil)
 			})
 		})
@@ -157,7 +157,7 @@ func TestBackfillIsRerunnable(t *testing.T) {
 				So(items, ShouldHaveLength, 3)
 			})
 
-			Convey("And running it again projects the same three, not six", func() {
+			Convey("Then running it again projects the same three, not six", func() {
 				again, err := projector.Backfill(ctx, "merchant-b")
 				So(err, ShouldBeNil)
 				So(again, ShouldEqual, 3)

@@ -2,11 +2,13 @@ package value
 
 import (
 	"context"
+	"time"
 
 	apptypedef "github.com/zkrebbekx/flexitype/application/typedef"
 	"github.com/zkrebbekx/flexitype/application/uow"
 	domainattribute "github.com/zkrebbekx/flexitype/domain/attribute"
 	domainerrors "github.com/zkrebbekx/flexitype/domain/errors"
+	domaintypedef "github.com/zkrebbekx/flexitype/domain/typedef"
 	"github.com/zkrebbekx/flexitype/domain/valueobjects"
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
@@ -69,56 +71,29 @@ func (i *Interactor) ApplyDefaults(ctx context.Context, rawTypeDefID, rawEntityI
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeDefID); err != nil {
-		return nil, err
-	}
-
-	// The whole chain's attributes, nearest declaration first, so a subtype
-	// that redeclares a name keeps its own default.
-	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeDefID)
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	var candidates []domainattribute.Snapshot
-	for _, link := range chain {
-		attrs, aerr := domainattribute.ListAllForType(ctx, i.attrs, link.ID())
-		if aerr != nil {
-			return nil, aerr
-		}
-		for _, a := range attrs {
-			s := a.Snapshot()
-			if seen[s.InternalName] {
-				continue
-			}
-			seen[s.InternalName] = true
-			if s.DefaultValue == nil || s.Computed != nil {
-				continue
-			}
-			candidates = append(candidates, s)
-		}
-	}
 
-	current, err := i.reads.ListByEntities(ctx, t.TenantID(), []valueobjects.EntityID{entityID})
+	candidates, err := i.defaultCandidates(ctx, t)
 	if err != nil {
 		return nil, err
 	}
-	held := map[string]bool{}
-	for _, av := range current {
-		// The base scope only: a scoped value does not satisfy the base one.
-		if av.Scope().Locale == "" && av.Scope().Channel == "" {
-			held[av.AttributeDefinitionID().String()] = true
-		}
+	held, err := i.heldBaseValues(ctx, t.TenantID(), entityID)
+	if err != nil {
+		return nil, err
 	}
 
 	out := &ApplyDefaultsOutput{EntityID: rawEntityID, Applied: []AppliedDefault{}}
 	var pending []domainattribute.Snapshot
-	for _, s := range candidates {
+	for i := range candidates {
+		s := &candidates[i]
 		if held[s.ID.String()] {
 			out.Skipped++
 			continue
 		}
-		pending = append(pending, s)
+		pending = append(pending, *s)
 	}
 	if len(pending) == 0 {
 		return out, nil
@@ -127,33 +102,14 @@ func (i *Interactor) ApplyDefaults(ctx context.Context, rawTypeDefID, rawEntityI
 	now := i.now()
 	err = i.uow.Execute(ctx, func(tx db.Transactor, c *uow.Collector) error {
 		out.Applied = out.Applied[:0]
-		for _, s := range pending {
-			def := domainattribute.Rehydrate(s)
-			v, derr := def.DefaultFor(now)
-			if derr != nil {
-				return domainerrors.NewValidation("cannot resolve the default",
-					"attribute", s.InternalName, "error", derr.Error())
+		for k := range pending {
+			applied, ok, aerr := i.applyDefault(ctx, tx, c, &pending[k], now, rawEntityID, rawTypeDefID)
+			if aerr != nil {
+				return aerr
 			}
-			if v.IsZero() {
-				continue
+			if ok {
+				out.Applied = append(out.Applied, applied)
 			}
-			raw, merr := v.MarshalJSON()
-			if merr != nil {
-				return merr
-			}
-			if _, serr := i.setWithin(ctx, tx, c, SetInput{
-				AttributeDefinitionID: s.ID.String(),
-				EntityID:              rawEntityID,
-				TypeDefinitionID:      rawTypeDefID,
-				Value:                 raw,
-			}); serr != nil {
-				return serr
-			}
-			out.Applied = append(out.Applied, AppliedDefault{
-				AttributeDefinitionID: s.ID.String(),
-				InternalName:          s.InternalName,
-				Value:                 v.String(),
-			})
 		}
 		return nil
 	})
@@ -161,4 +117,81 @@ func (i *Interactor) ApplyDefaults(ctx context.Context, rawTypeDefID, rawEntityI
 		return nil, err
 	}
 	return out, nil
+}
+
+// defaultCandidates is the type's attributes that declare a default and are
+// not computed. It covers the whole chain, nearest declaration first, so a
+// subtype that redeclares a name keeps its own default.
+func (i *Interactor) defaultCandidates(ctx context.Context, t *domaintypedef.TypeDefinition) ([]domainattribute.Snapshot, error) {
+	chain, err := apptypedef.Chain(ctx, i.typeDefs, t)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var candidates []domainattribute.Snapshot
+	for _, link := range chain {
+		attrs, err := domainattribute.ListAllForType(ctx, i.attrs, link.ID())
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range attrs {
+			s := a.Snapshot()
+			if seen[s.InternalName] {
+				continue
+			}
+			seen[s.InternalName] = true
+			if s.DefaultValue != nil && s.Computed == nil {
+				candidates = append(candidates, s)
+			}
+		}
+	}
+	return candidates, nil
+}
+
+// heldBaseValues is the set of attribute ids the entity holds a base-scope
+// value for. A scoped value does not satisfy the base one.
+func (i *Interactor) heldBaseValues(ctx context.Context, tenant valueobjects.TenantID, entityID valueobjects.EntityID) (map[string]bool, error) {
+	current, err := i.reads.ListByEntities(ctx, tenant, []valueobjects.EntityID{entityID})
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, av := range current {
+		if av.Scope().Locale == "" && av.Scope().Channel == "" {
+			held[av.AttributeDefinitionID().String()] = true
+		}
+	}
+	return held, nil
+}
+
+// applyDefault writes one attribute's default. It reports false when the
+// default resolves to no value.
+func (i *Interactor) applyDefault(ctx context.Context, tx db.Transactor, c *uow.Collector, s *domainattribute.Snapshot, now time.Time, rawEntityID, rawTypeDefID string) (AppliedDefault, bool, error) {
+	def := domainattribute.Rehydrate(*s)
+	v, err := def.DefaultFor(now)
+	if err != nil {
+		return AppliedDefault{}, false, domainerrors.NewValidation("cannot resolve the default",
+			"attribute", s.InternalName, "error", err.Error())
+	}
+	if v.IsZero() {
+		return AppliedDefault{}, false, nil
+	}
+	raw, err := v.MarshalJSON()
+	if err != nil {
+		return AppliedDefault{}, false, err
+	}
+	_, err = i.setWithin(ctx, tx, c, SetInput{
+		AttributeDefinitionID: s.ID.String(),
+		EntityID:              rawEntityID,
+		TypeDefinitionID:      rawTypeDefID,
+		Value:                 raw,
+	})
+	if err != nil {
+		return AppliedDefault{}, false, err
+	}
+	return AppliedDefault{
+		AttributeDefinitionID: s.ID.String(),
+		InternalName:          s.InternalName,
+		Value:                 v.String(),
+	}, true, nil
 }

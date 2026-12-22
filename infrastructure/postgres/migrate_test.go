@@ -10,6 +10,11 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 )
 
+// Errors that this file's tests inject.
+var (
+	errConnectionRefused = errors.New("connection refused")
+)
+
 // TestMigrationsPaired keeps every up-migration matched by a down-migration
 // so MigrateDown can revert the full chain. It needs no database — it
 // guards the embedded file set that reversibility depends on.
@@ -56,7 +61,7 @@ func TestIsConcurrentCreate(t *testing.T) {
 			Convey("Then it is NOT swallowed: only a concurrent create passes", func() {
 				So(isConcurrentCreate(&pq.Error{Code: "42501"}), ShouldBeFalse) // insufficient_privilege
 				So(isConcurrentCreate(&pq.Error{Code: "53300"}), ShouldBeFalse) // too_many_connections
-				So(isConcurrentCreate(errors.New("connection refused")), ShouldBeFalse)
+				So(isConcurrentCreate(errConnectionRefused), ShouldBeFalse)
 				So(isConcurrentCreate(nil), ShouldBeFalse)
 			})
 		})

@@ -64,7 +64,7 @@ func TestDependencyUpdateLocksTargetPostgres(t *testing.T) {
 		lockRow := func() (release func()) {
 			tx, terr := pool.Beginx()
 			So(terr, ShouldBeNil)
-			_, terr = tx.Exec(`SELECT id FROM flexitype_attribute_definition WHERE id = $1 FOR UPDATE`, shipping)
+			_, terr = tx.ExecContext(context.Background(), `SELECT id FROM flexitype_attribute_definition WHERE id = $1 FOR UPDATE`, shipping)
 			So(terr, ShouldBeNil)
 			return func() { _ = tx.Rollback() }
 		}

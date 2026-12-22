@@ -60,7 +60,7 @@ func TestComputedAttributesParityPostgres(t *testing.T) {
 		// Each Set is its own unit of work; the read-back below likewise runs on a
 		// fresh Interactors so it reflects the just-materialized margin.
 		setF := func(attrID string, v float64) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, serr := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: attrID, EntityID: "p1", TypeDefinitionID: typeID, Value: raw,
 			})
@@ -98,7 +98,7 @@ func TestComputedAttributesParityPostgres(t *testing.T) {
 		})
 
 		Convey("When a computed value is written through the values API", func() {
-			raw, _ := json.Marshal(0.99)
+			raw := mustJSON(0.99)
 			_, err := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: margin.ID.String(), EntityID: "p1", TypeDefinitionID: typeID, Value: raw,
 			})
@@ -244,7 +244,7 @@ func TestComputedUpdateCycleAndEdgesParityPostgres(t *testing.T) {
 			return s.ID.String()
 		}
 		setV := func(attrID string, v any) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := svc.Interactors(ctx).Values().Set(ctx, appvalue.SetInput{AttributeDefinitionID: attrID, EntityID: "p1", TypeDefinitionID: typeID, Value: raw})
 			So(e, ShouldBeNil)
 		}
@@ -273,7 +273,7 @@ func TestComputedUpdateCycleAndEdgesParityPostgres(t *testing.T) {
 			})
 		})
 
-		Convey("An integer computed value rounds to nearest", func() {
+		Convey("Then an integer computed value rounds to nearest", func() {
 			half := mk("half", "integer", `{"kind":"formula","formula":"xx / 2"}`)
 			setV(xx, 5.0) // 2.5 -> 3
 			v, ok := read(half)
@@ -281,7 +281,7 @@ func TestComputedUpdateCycleAndEdgesParityPostgres(t *testing.T) {
 			So(v.Int(), ShouldEqual, 3)
 		})
 
-		Convey("An overflowing (infinite) result clears the value rather than storing it stale", func() {
+		Convey("Then an overflowing (infinite) result clears the value rather than storing it stale", func() {
 			big := mk("big", "float", `{"kind":"formula","formula":"xx * xx"}`)
 			setV(xx, 2.0) // big = 4
 			v, ok := read(big)
@@ -293,7 +293,7 @@ func TestComputedUpdateCycleAndEdgesParityPostgres(t *testing.T) {
 			So(ok, ShouldBeFalse) // cleared, not left at 4
 		})
 
-		Convey("A bool operand participates in arithmetic as 0/1", func() {
+		Convey("Then a bool operand participates in arithmetic as 0/1", func() {
 			active := mk("active", "bool", "")
 			score := mk("score", "float", "")
 			weighted := mk("weighted", "float", `{"kind":"formula","formula":"active * score"}`)

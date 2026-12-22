@@ -82,7 +82,7 @@ func TestEngineSchemaCacheLRUBound(t *testing.T) {
 		})
 
 		Convey("When far more keys than the cap are inserted", func() {
-			for i := 0; i < 100; i++ {
+			for i := range 100 {
 				put(fmt.Sprintf("k%d", i))
 			}
 

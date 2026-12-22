@@ -8,6 +8,12 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 )
 
+// Errors that this file returns. Test for them with errors.Is.
+var (
+	errMemoryTransactionAlreadyFinished      = errors.New("memory: transaction already finished")
+	errMemoryRollbackInsideNestedTransaction = errors.New("memory: rollback inside nested transaction")
+)
+
 // transactor satisfies db.Transactor without a database. It honours the
 // commit-hook contract (pre-commit before commit, post-commit after,
 // rollback hooks on abort) and — via a per-transaction undo journal — restores
@@ -16,6 +22,7 @@ import (
 // committed writes of any interleaved transaction.
 type transactor struct {
 	db.TxMarker
+
 	store *Store
 }
 
@@ -48,14 +55,23 @@ func (t *transactor) InTransaction(ctx context.Context, fn func(tx db.Transactor
 	return tx.Commit(ctx)
 }
 
-func (t *transactor) OnPreCommit(db.Hook)  { panic("memory: OnPreCommit outside transaction") }
+// A hook outside a transaction is a programming defect; db.Tx has no error here.
+// ast-grep-ignore: no-panic-in-library
+func (t *transactor) OnPreCommit(db.Hook) { panic("memory: OnPreCommit outside transaction") }
+
+// A hook outside a transaction is a programming defect; db.Tx has no error here.
+// ast-grep-ignore: no-panic-in-library
 func (t *transactor) OnPostCommit(db.Hook) { panic("memory: OnPostCommit outside transaction") }
-func (t *transactor) OnRollback(db.Hook)   { panic("memory: OnRollback outside transaction") }
+
+// A hook outside a transaction is a programming defect; db.Tx has no error here.
+// ast-grep-ignore: no-panic-in-library
+func (t *transactor) OnRollback(db.Hook) { panic("memory: OnRollback outside transaction") }
 
 // memTx is one logical transaction: hook bookkeeping plus the undo journal
 // that reverses the data mutations its bound repositories make on rollback.
 type memTx struct {
 	db.TxMarker
+
 	store    *Store
 	journal  *undoJournal
 	depth    int
@@ -67,7 +83,7 @@ type memTx struct {
 
 func (t *memTx) Begin(context.Context) (db.Transactor, error) {
 	if t.done {
-		return nil, errors.New("memory: transaction already finished")
+		return nil, errMemoryTransactionAlreadyFinished
 	}
 	t.depth++
 	return t, nil
@@ -75,7 +91,7 @@ func (t *memTx) Begin(context.Context) (db.Transactor, error) {
 
 func (t *memTx) Commit(ctx context.Context) error {
 	if t.done {
-		return errors.New("memory: transaction already finished")
+		return errMemoryTransactionAlreadyFinished
 	}
 	if t.depth > 0 {
 		t.depth--
@@ -112,7 +128,7 @@ func (t *memTx) Rollback(ctx context.Context) error {
 	// the snapshot-based memTx used to ignore.
 	if t.depth > 0 {
 		t.depth--
-		return errors.New("memory: rollback inside nested transaction")
+		return errMemoryRollbackInsideNestedTransaction
 	}
 	t.done = true
 	// Undo only the keys this transaction wrote (its journal), then run the

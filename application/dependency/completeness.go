@@ -1,8 +1,9 @@
 package dependency
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 
 	apptypedef "github.com/zkrebbekx/flexitype/application/typedef"
 	"github.com/zkrebbekx/flexitype/application/uow"
@@ -52,7 +53,8 @@ func (i *Interactor) Completeness(ctx context.Context, rawTypeID, rawEntityID st
 	if err != nil {
 		return nil, err
 	}
-	if err := uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID); err != nil {
+	err = uow.EnsureTenant(ctx, t.TenantID(), "type_definition", rawTypeID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -144,39 +146,44 @@ func (i *Interactor) scoreEntity(
 			if !access.CanRead(a.InternalName()) {
 				continue
 			}
-
-			required, err := i.attributeRequired(ctx, a, filled)
-			if err != nil {
+			if err := i.tally(ctx, out, a, filled); err != nil {
 				return nil, err
 			}
-			if !required {
-				continue
-			}
-			out.Required++
-			if _, ok := filled[a.ID()]; ok {
-				out.Filled++
-				continue
-			}
-			s := a.Snapshot()
-			out.Missing = append(out.Missing, MissingAttribute{
-				AttributeDefinitionID: s.ID.String(),
-				InternalName:          s.InternalName,
-				DisplayName:           s.DisplayName,
-				Group:                 s.Group,
-			})
 		}
 	}
-	sort.SliceStable(out.Missing, func(x, y int) bool {
-		if out.Missing[x].Group != out.Missing[y].Group {
-			return out.Missing[x].Group < out.Missing[y].Group
-		}
-		return out.Missing[x].InternalName < out.Missing[y].InternalName
+	slices.SortStableFunc(out.Missing, func(a, b MissingAttribute) int {
+		return cmp.Or(
+			cmp.Compare(a.Group, b.Group),
+			cmp.Compare(a.InternalName, b.InternalName),
+		)
 	})
 	out.Score = 1
 	if out.Required > 0 {
 		out.Score = float64(out.Filled) / float64(out.Required)
 	}
 	return out, nil
+}
+
+// tally counts one attribute into the completeness output: required or not,
+// and filled or missing.
+func (i *Interactor) tally(ctx context.Context, out *CompletenessOutput, a *domainattribute.Definition, filled map[valueobjects.AttributeDefinitionID][]valueobjects.Value) error {
+	required, err := i.attributeRequired(ctx, a, filled)
+	if err != nil || !required {
+		return err
+	}
+	out.Required++
+	if _, ok := filled[a.ID()]; ok {
+		out.Filled++
+		return nil
+	}
+	s := a.Snapshot()
+	out.Missing = append(out.Missing, MissingAttribute{
+		AttributeDefinitionID: s.ID.String(),
+		InternalName:          s.InternalName,
+		DisplayName:           s.DisplayName,
+		Group:                 s.Group,
+	})
+	return nil
 }
 
 // EntityScore is one entity's completeness within a type aggregate.
@@ -244,32 +251,12 @@ func (i *Interactor) TypeCompleteness(ctx context.Context, rawTypeID string) (*T
 			page.WantTotal = false
 		}
 		for _, s := range summaries {
-			et, ok := types[s.TypeDefinitionID]
-			if !ok {
-				et, err = i.typeDefs.Get(ctx, s.TypeDefinitionID)
-				if err != nil {
-					return nil, err
-				}
-				types[s.TypeDefinitionID] = et
-			}
-			filled, err := i.entityFilled(ctx, t.TenantID(), s.TypeDefinitionID, s.EntityID)
+			score, err := i.scoreSummary(ctx, t.TenantID(), types, s)
 			if err != nil {
 				return nil, err
 			}
-			score, err := i.scoreEntity(ctx, et, s.EntityID, filled)
-			if err != nil {
-				return nil, err
-			}
-			out.Entities = append(out.Entities, EntityScore{
-				EntityID: score.EntityID, Score: score.Score,
-				Filled: score.Filled, Required: score.Required,
-			})
+			out.add(score)
 			sum += score.Score
-			if score.Score >= 1 {
-				out.Complete++
-			} else {
-				out.Incomplete++
-			}
 		}
 		if len(out.Entities) >= maxCompletenessScan {
 			out.Truncated = true
@@ -287,6 +274,38 @@ func (i *Interactor) TypeCompleteness(ctx context.Context, rawTypeID string) (*T
 		out.AverageScore = sum / float64(out.Scored)
 	}
 	return out, nil
+}
+
+// add records one entity's score.
+func (out *TypeCompletenessOutput) add(score *CompletenessOutput) {
+	out.Entities = append(out.Entities, EntityScore{
+		EntityID: score.EntityID, Score: score.Score,
+		Filled: score.Filled, Required: score.Required,
+	})
+	if score.Score >= 1 {
+		out.Complete++
+	} else {
+		out.Incomplete++
+	}
+}
+
+// scoreSummary scores one listed entity against its own type. types caches
+// the types already read.
+func (i *Interactor) scoreSummary(ctx context.Context, tenant valueobjects.TenantID, types map[valueobjects.TypeDefinitionID]*domaintypedef.TypeDefinition, s domainvalue.EntitySummary) (*CompletenessOutput, error) {
+	et, ok := types[s.TypeDefinitionID]
+	if !ok {
+		var err error
+		et, err = i.typeDefs.Get(ctx, s.TypeDefinitionID)
+		if err != nil {
+			return nil, err
+		}
+		types[s.TypeDefinitionID] = et
+	}
+	filled, err := i.entityFilled(ctx, tenant, s.TypeDefinitionID, s.EntityID)
+	if err != nil {
+		return nil, err
+	}
+	return i.scoreEntity(ctx, et, s.EntityID, filled)
 }
 
 // attributeRequired resolves whether an attribute is required for an entity

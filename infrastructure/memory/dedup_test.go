@@ -2,7 +2,6 @@ package memory_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -37,7 +36,7 @@ func TestDuplicateDetection(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		setName := func(entity, v string) {
-			raw, _ := json.Marshal(v)
+			raw := mustJSON(v)
 			_, e := it.Values().Set(ctx, appvalue.SetInput{
 				AttributeDefinitionID: name.ID.String(), EntityID: entity, TypeDefinitionID: typeID, Value: raw,
 			})

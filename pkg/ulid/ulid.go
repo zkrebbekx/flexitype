@@ -7,23 +7,37 @@ package ulid
 import (
 	"crypto/rand"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	oulid "github.com/oklog/ulid/v2"
+
+	"github.com/zkrebbekx/flexitype/internal/xerr"
+)
+
+// Error kinds that this file returns. Test for them with errors.Is.
+var (
+	errCannotScan = errors.New("cannot scan")
 )
 
 // ID is a ULID: lexicographically sortable, timestamp-prefixed and
 // collision-resistant. The zero value is treated as "absent" and maps to
 // SQL NULL.
-type ID struct {
+//
+// Scan and UnmarshalText have pointer receivers because they write the ID;
+// every other method has a value receiver, so an ID value satisfies
+// fmt.Stringer, driver.Valuer and encoding.TextMarshaler.
+type ID struct { //nolint:recvcheck // See the paragraph above.
 	u oulid.ULID
 }
 
+// The package-level New needs one shared monotonic source: two sources
+// could mint out-of-order IDs within the same millisecond.
 var (
-	entropyMu sync.Mutex
-	entropy   = oulid.Monotonic(rand.Reader, 0)
+	entropyMu sync.Mutex                        //nolint:gochecknoglobals // Guards the shared source below.
+	entropy   = oulid.Monotonic(rand.Reader, 0) //nolint:gochecknoglobals // One source keeps IDs monotonic.
 )
 
 // New generates a new ID. Generation is safe for concurrent use and
@@ -31,6 +45,8 @@ var (
 func New() ID {
 	entropyMu.Lock()
 	defer entropyMu.Unlock()
+	// An ID records when it was made, so it reads the real clock, not a pinned one.
+	// ast-grep-ignore: no-time-now-in-library
 	return ID{u: oulid.MustNew(oulid.Timestamp(time.Now()), entropy)}
 }
 
@@ -75,7 +91,7 @@ func (id ID) Compare(other ID) int {
 // Value implements driver.Valuer. Zero IDs map to NULL.
 func (id ID) Value() (driver.Value, error) {
 	if id.IsZero() {
-		return nil, nil
+		return nil, nil //nolint:nilnil // driver.Valuer contract: a nil value is SQL NULL.
 	}
 	return id.String(), nil
 }
@@ -100,7 +116,7 @@ func (id *ID) Scan(src any) error {
 	case []byte:
 		return id.Scan(string(v))
 	default:
-		return fmt.Errorf("cannot scan %T into ulid.ID", src)
+		return xerr.New(errCannotScan, "cannot scan %T into ulid.ID", src)
 	}
 }
 

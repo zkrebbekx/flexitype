@@ -2,8 +2,7 @@ package application
 
 import (
 	"context"
-	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -205,9 +204,9 @@ func featureWiringErrors(cfg FactoryConfig) []string {
 			}
 		}
 		if len(missing) > 0 {
-			sort.Strings(missing)
+			slices.Sort(missing)
 			problems = append(problems,
-				fmt.Sprintf("Features.EventDelivery requires the outbox and webhook/feed stores; missing: %s", strings.Join(missing, ", ")))
+				"Features.EventDelivery requires the outbox and webhook/feed stores; missing: "+strings.Join(missing, ", "))
 		}
 	}
 	return problems

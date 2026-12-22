@@ -21,6 +21,7 @@ import (
 // rollback hooks on rollback.
 type fakeTransactor struct {
 	db.TxMarker
+
 	committed  bool
 	rolledBack bool
 	pre        []db.Hook

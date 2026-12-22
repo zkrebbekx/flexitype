@@ -9,6 +9,12 @@ import (
 	"github.com/zkrebbekx/flexitype/client"
 )
 
+// The errors that this file returns. Test for them with errors.Is.
+var (
+	errNoRelationship = errors.New("no relationship named")
+	errMassFamilyLost = errors.New("the " + unitFamilyMass + " unit family exists but could not be found")
+)
+
 // Every helper here is IDEMPOTENT. The service runs them on every start, so a
 // restart repairs a schema that was half-created when a previous start failed,
 // and an operator can re-run them without thinking about it.
@@ -43,7 +49,7 @@ func ensureUnitFamily(ctx context.Context, c *client.Client) (string, error) {
 				return family.ID, nil
 			}
 		}
-		return "", fmt.Errorf("the %s unit family exists but could not be found", unitFamilyMass)
+		return "", errMassFamilyLost
 	default:
 		return "", fmt.Errorf("create the mass unit family: %w", err)
 	}
@@ -79,7 +85,8 @@ func ensureRelationship(ctx context.Context, c *client.Client, name, parentTypeI
 	if err != nil {
 		return fmt.Errorf("list relationship definitions: %w", err)
 	}
-	for _, def := range page.Items {
+	for i := range page.Items {
+		def := &page.Items[i]
 		if def.InternalName == name {
 			return nil
 		}
@@ -99,7 +106,8 @@ func ensureAttribute(ctx context.Context, c *client.Client, in client.CreateAttr
 	if err != nil {
 		return fmt.Errorf("read attributes of %s: %w", in.TypeDefinitionID, err)
 	}
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		if a.Attribute.InternalName == in.InternalName {
 			return nil
 		}
@@ -117,7 +125,8 @@ func attributeIDs(ctx context.Context, c *client.Client, typeID string) (map[str
 		return nil, fmt.Errorf("read attributes: %w", err)
 	}
 	out := make(map[string]string, len(attrs))
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		out[a.Attribute.InternalName] = a.Attribute.ID
 	}
 	return out, nil
@@ -146,12 +155,13 @@ func relationshipByName(ctx context.Context, c *client.Client, internalName stri
 	if err != nil {
 		return "", fmt.Errorf("list relationship definitions: %w", err)
 	}
-	for _, def := range page.Items {
+	for i := range page.Items {
+		def := &page.Items[i]
 		if def.InternalName == internalName {
 			return def.ID, nil
 		}
 	}
-	return "", fmt.Errorf("no relationship named %q", internalName)
+	return "", fmt.Errorf("%w %q", errNoRelationship, internalName)
 }
 
 // ensureDependency creates one dependency rule, tolerating one that is there.

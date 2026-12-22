@@ -3,8 +3,9 @@ package query
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 
 	apptypedef "github.com/zkrebbekx/flexitype/application/typedef"
@@ -18,6 +19,11 @@ import (
 	"github.com/zkrebbekx/flexitype/pkg/db"
 	"github.com/zkrebbekx/flexitype/pkg/fql"
 	"github.com/zkrebbekx/flexitype/pkg/ulid"
+)
+
+// unitPlaceholder stands in for a base unit that cannot be resolved.
+const (
+	unitPlaceholder = "<unit>"
 )
 
 // maxTraversalDepth bounds nested relationship crossings per query.
@@ -85,9 +91,9 @@ func (b *binder) scopeFor(ctx context.Context, root *domaintypedef.TypeDefinitio
 			continue
 		}
 		typeIDs = append(typeIDs, t.ID())
-		attrs, err := domainattribute.ListAllForType(ctx, b.attrs, t.ID())
-		if err != nil {
-			return nil, nil, err
+		attrs, aerr := domainattribute.ListAllForType(ctx, b.attrs, t.ID())
+		if aerr != nil {
+			return nil, nil, aerr
 		}
 		for _, a := range attrs {
 			if a.IsArchived() {
@@ -126,7 +132,7 @@ func (b *binder) scopeFor(ctx context.Context, root *domaintypedef.TypeDefinitio
 func (b *binder) linkAttrsFor(ctx context.Context, def domainrelationship.DefinitionSnapshot) (map[string]domainattribute.Snapshot, error) {
 	out := make(map[string]domainattribute.Snapshot)
 	current := def
-	for depth := 0; depth < maxTraversalDepth*2; depth++ {
+	for range maxTraversalDepth * 2 {
 		attrs, err := domainattribute.ListAllForType(ctx, b.attrs, current.AttributeSetID)
 		if err != nil {
 			return nil, err
@@ -162,15 +168,7 @@ func (b *binder) linkAttrsFor(ctx context.Context, def domainrelationship.Defini
 func (b *binder) bind(ctx context.Context, node fql.Node, s *scope) (BoundNode, error) {
 	switch n := node.(type) {
 	case *fql.Logical:
-		out := &BoundLogical{Op: n.Op}
-		for _, e := range n.Exprs {
-			bound, err := b.bind(ctx, e, s)
-			if err != nil {
-				return nil, err
-			}
-			out.Exprs = append(out.Exprs, bound)
-		}
-		return out, nil
+		return b.bindLogical(ctx, n, s)
 
 	case *fql.Not:
 		inner, err := b.bind(ctx, n.Expr, s)
@@ -181,7 +179,7 @@ func (b *binder) bind(ctx context.Context, node fql.Node, s *scope) (BoundNode, 
 
 	case *fql.Compare:
 		if n.Field.Scope == fql.ScopeType {
-			return b.bindTypeCompare(n)
+			return b.bindTypeCompare(ctx, n)
 		}
 		return b.bindCompare(ctx, n, s)
 
@@ -202,38 +200,10 @@ func (b *binder) bind(ctx context.Context, node fql.Node, s *scope) (BoundNode, 
 		return &BoundHas{Attr: attr, Link: link}, nil
 
 	case *fql.StringMatch:
-		attr, link, err := b.resolveField(n.Field, s)
-		if err != nil {
-			return nil, err
-		}
-		if !attr.DataType.IsTextual() {
-			return nil, positioned(n.Pos, "%s requires a textual attribute; %q is %s", n.Kind, attr.InternalName, attr.DataType)
-		}
-		return &BoundStringMatch{Attr: attr, Link: link, Kind: n.Kind, Value: n.Value.Text}, nil
+		return b.bindStringMatch(n, s)
 
 	case *fql.Matches:
-		if !b.searchIndex {
-			return nil, positioned(n.Pos, "matches() requires the search-index feature, which is disabled in this deployment")
-		}
-		// The search is per attribute, so a field-restricted principal
-		// searches the attributes it may read and nothing else. It used to
-		// fail closed here: the document was one flattening of every textual
-		// value, which could not be filtered, and serving it recovered
-		// restricted content word by word.
-		//
-		// A principal that reads everything carries no name list and
-		// searches the whole document, which is one row rather than one per
-		// attribute.
-		out := &BoundMatches{Query: n.Query}
-		if !b.access.ReadsEverything() {
-			names := make([]string, 0, len(s.attrs))
-			for name := range s.attrs {
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			out.Attrs = names
-		}
-		return out, nil
+		return b.bindMatches(n, s)
 
 	case *fql.Traversal:
 		return b.bindTraversal(ctx, n, s)
@@ -241,6 +211,56 @@ func (b *binder) bind(ctx context.Context, node fql.Node, s *scope) (BoundNode, 
 	default:
 		return nil, domainerrors.NewValidation("unsupported query construct")
 	}
+}
+
+// bindLogical binds an AND or OR and each of its operands.
+func (b *binder) bindLogical(ctx context.Context, n *fql.Logical, s *scope) (BoundNode, error) {
+	out := &BoundLogical{Op: n.Op}
+	for _, e := range n.Exprs {
+		bound, err := b.bind(ctx, e, s)
+		if err != nil {
+			return nil, err
+		}
+		out.Exprs = append(out.Exprs, bound)
+	}
+	return out, nil
+}
+
+// bindStringMatch binds a string match, which needs a textual attribute.
+func (b *binder) bindStringMatch(n *fql.StringMatch, s *scope) (BoundNode, error) {
+	attr, link, err := b.resolveField(n.Field, s)
+	if err != nil {
+		return nil, err
+	}
+	if !attr.DataType.IsTextual() {
+		return nil, positioned(n.Pos, "%s requires a textual attribute; %q is %s", n.Kind, attr.InternalName, attr.DataType)
+	}
+	return &BoundStringMatch{Attr: attr, Link: link, Kind: n.Kind, Value: n.Value.Text}, nil
+}
+
+// bindMatches binds a full-text search.
+//
+// The search is per attribute, so a field-restricted principal searches the
+// attributes it may read and nothing else. It used to fail closed here: the
+// document was one flattening of every textual value, which could not be
+// filtered, and serving it recovered restricted content word by word.
+//
+// A principal that reads everything carries no name list and searches the
+// whole document, which is one row rather than one per attribute.
+func (b *binder) bindMatches(n *fql.Matches, s *scope) (BoundNode, error) {
+	if !b.searchIndex {
+		return nil, positioned(n.Pos, "matches() requires the search-index feature, which is disabled in this deployment")
+	}
+	out := &BoundMatches{Query: n.Query}
+	if !b.access.ReadsEverything() {
+		names := make([]string, 0, len(s.attrs))
+		for name := range s.attrs {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		out.Attrs = names
+	}
+	return out, nil
 }
 
 func (b *binder) resolveField(f fql.Field, s *scope) (domainattribute.Snapshot, bool, error) {
@@ -284,16 +304,16 @@ func (b *binder) bindCompare(ctx context.Context, n *fql.Compare, s *scope) (Bou
 		if !attr.DataType.IsTextual() {
 			return nil, positioned(n.Pos, "length() requires a textual attribute; %q is %s", attr.InternalName, attr.DataType)
 		}
-		v, err := intLiteral(n.Literal)
-		if err != nil {
-			return nil, err
+		v, vErr := intLiteral(n.Literal)
+		if vErr != nil {
+			return nil, vErr
 		}
 		return &BoundCompare{Attr: attr, Link: link, Func: n.Func, Op: n.Op, Value: v}, nil
 
 	case fql.FuncCount:
-		v, err := intLiteral(n.Literal)
-		if err != nil {
-			return nil, err
+		v, cerr := intLiteral(n.Literal)
+		if cerr != nil {
+			return nil, cerr
 		}
 		return &BoundCompare{Attr: attr, Link: link, Func: n.Func, Op: n.Op, Value: v}, nil
 
@@ -355,7 +375,7 @@ func (b *binder) bindRange(ctx context.Context, n *fql.Range, s *scope) (BoundNo
 	return &BoundRange{Attr: attr, Link: link, Lo: lo, Hi: hi}, nil
 }
 
-func (b *binder) bindTypeCompare(n *fql.Compare) (BoundNode, error) {
+func (b *binder) bindTypeCompare(ctx context.Context, n *fql.Compare) (BoundNode, error) {
 	if n.Func != fql.FuncNone {
 		return nil, positioned(n.Pos, "aggregate functions do not apply to the type field")
 	}
@@ -369,11 +389,11 @@ func (b *binder) bindTypeCompare(n *fql.Compare) (BoundNode, error) {
 		return &BoundType{TypeIDs: []valueobjects.TypeDefinitionID{t.ID}, Negate: n.Op == fql.CmpNeq}, nil
 	case fql.CmpIsa:
 		// The type or any of its descendants.
-		root, err := b.typeDefs.Get(context.Background(), t.ID)
+		root, err := b.typeDefs.Get(ctx, t.ID)
 		if err != nil {
 			return nil, err
 		}
-		descendants, err := apptypedef.Descendants(context.Background(), b.typeDefs, root)
+		descendants, err := apptypedef.Descendants(ctx, b.typeDefs, root)
 		if err != nil {
 			return nil, err
 		}
@@ -470,26 +490,26 @@ func (b *binder) traversalScope(ctx context.Context, n *fql.Traversal, def domai
 	if err != nil {
 		return nil, err
 	}
-	for name, a := range other.attrs {
+	for name := range other.attrs {
 		existing, exists := merged.attrs[name]
 		if !exists {
-			merged.attrs[name] = a
+			merged.attrs[name] = other.attrs[name]
 			continue
 		}
 		// Same name, DIFFERENT declaration: the two endpoints each declare
 		// it. Keeping the parent's silently made the condition unmatchable
 		// from the parent side. A name both endpoints inherit from one
 		// ancestor has the same id and stays usable.
-		if !existing.ID.Equals(a.ID) {
+		if !existing.ID.Equals(other.attrs[name].ID) {
 			if merged.ambiguous == nil {
 				merged.ambiguous = map[string]bool{}
 			}
 			merged.ambiguous[name] = true
 		}
 	}
-	for name, r := range other.rels {
+	for name := range other.rels {
 		if _, exists := merged.rels[name]; !exists {
-			merged.rels[name] = r
+			merged.rels[name] = other.rels[name]
 		}
 	}
 	return merged, nil
@@ -536,7 +556,7 @@ func (b *binder) coerceQuantity(ctx context.Context, attr domainattribute.Snapsh
 	}
 	base, err := family.ToBase(lit.Text, lit.Unit)
 	if err != nil {
-		if verr, ok := err.(*domainerrors.Error); ok {
+		if verr, ok := errors.AsType[*domainerrors.Error](err); ok {
 			return valueobjects.Value{}, positioned(lit.Pos, "%s", verr.Message)
 		}
 		return valueobjects.Value{}, err
@@ -548,15 +568,15 @@ func (b *binder) coerceQuantity(ctx context.Context, attr domainattribute.Snapsh
 // generic placeholder when it cannot be resolved.
 func (b *binder) baseUnitHint(ctx context.Context, attr domainattribute.Snapshot) string {
 	if b.units == nil || attr.UnitFamilyID == "" {
-		return "<unit>"
+		return unitPlaceholder
 	}
 	famID, err := ulid.Parse(attr.UnitFamilyID)
 	if err != nil {
-		return "<unit>"
+		return unitPlaceholder
 	}
 	family, err := b.units.Get(ctx, b.tenant, famID)
 	if err != nil || family.BaseUnit == "" {
-		return "<unit>"
+		return unitPlaceholder
 	}
 	return family.BaseUnit
 }
@@ -565,14 +585,15 @@ func (b *binder) baseUnitHint(ctx context.Context, attr domainattribute.Snapshot
 func coerce(dt valueobjects.DataType, lit fql.Literal) (valueobjects.Value, error) {
 	var raw json.RawMessage
 	switch lit.Kind {
-	case fql.LitNumber:
-		raw = json.RawMessage(lit.Text)
-	case fql.LitBool:
+	case fql.LitNumber, fql.LitBool:
 		raw = json.RawMessage(lit.Text)
 	default:
 		// Strings and bare identifiers (enum members) quote as JSON strings;
 		// decimals accept the string form.
-		raw, _ = json.Marshal(lit.Text)
+		var err error
+		if raw, err = json.Marshal(lit.Text); err != nil {
+			return valueobjects.Value{}, positioned(lit.Pos, "value %q cannot be encoded: %s", lit.Text, err.Error())
+		}
 	}
 	v, err := valueobjects.ParseValue(dt, raw)
 	if err != nil {

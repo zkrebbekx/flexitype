@@ -77,7 +77,7 @@ func TestAttributeValue(t *testing.T) {
 				So(err, ShouldBeNil)
 				So(av.DefinitionVersion(), ShouldEqual, 2)
 				So(evts, ShouldHaveLength, 1)
-				updated := evts[0].(Updated)
+				updated := as[Updated](evts[0])
 				So(updated.OldValue.Text(), ShouldEqual, "SN-001")
 				So(updated.NewValue.Text(), ShouldEqual, "SN-002")
 			})

@@ -1,3 +1,48 @@
+## [1.12.0] — 2026-12-22
+
+### Changed — The client module also needs Go 1.26
+
+The `client` module now declares `go 1.26`, the same as every other module.
+CI tests on Go 1.26 and Go 1.27, and runs lint and the vulnerability scan on
+Go 1.27 (#679).
+
+### Security
+
+- The disk blob store opens its root directory with `os.Root`, and every file
+  operation goes through it. A key cannot reach a file outside the root, also
+  not through a symlink. Before, a lexical path check guarded the root (#679).
+
+### Fixed
+
+- A materializer write of a computed value under an archived type failed with
+  "type_definition <id> is archived". The documented exemption never applied,
+  because the guard read the internal flag before it was resolved. Regression
+  from 1.9.0 (78461c3). No new query or lock (#679).
+- A negative stored schema version returns an error. Before, the conversion to
+  `uint64` turned it into a very large version (#679).
+- The `Cache-Control` max-age of a signed media URL reads the server clock,
+  the same clock that verifies the token. Before, a pinned clock gave a wrong
+  max-age (#679).
+- `flexitype healthcheck` returns an error when `FLEXITYPE_PORT` is not a port
+  number. Before, it built the probe URL from the raw value (#679).
+- An attribute update checks a formula for a cycle before it checks scalar
+  sources, the same as create. Only a formula that fails both checks gets a
+  different error (#679).
+- Examples: `writeJSON` encodes before it writes the header, so an encode
+  failure is a 500 and not a 200 with a broken body. The marketplace platform
+  quotes its configured schema name as an identifier (#679).
+
+### Development
+
+- golangci-lint (strict configuration) runs on every module, and on js/wasm
+  for the root. ast-grep rules enforce Given/When/Then tests and keep
+  `os.Getenv`, `log`, `context.Background`, `panic` and `time.Now` out of
+  library code. CONTRIBUTING.md lists the checks and each exception (#679).
+- Tests wait on conditions, not on sleeps: `testdb.AwaitBlocked` waits for a
+  Postgres lock wait on the holder's own transaction (#679).
+- `examples/kitchen/api/api`, a 9.2 MB binary committed by mistake, is no
+  longer tracked (#679).
+
 ## [1.11.0] — 2026-12-21
 
 ### Changed — Go 1.26 is the minimum
@@ -3207,6 +3252,7 @@ cross-backend FQL parity corpus). SemVer applies from this release.
   different units compare equal.
 
 [Unreleased]: https://github.com/zkrebbekx/flexitype/compare/v1.11.0...HEAD
+[1.12.0]: https://github.com/zkrebbekx/flexitype/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/zkrebbekx/flexitype/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/zkrebbekx/flexitype/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/zkrebbekx/flexitype/compare/v1.8.0...v1.9.0
